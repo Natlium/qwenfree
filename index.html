@@ -231,6 +231,7 @@
   #op-model-state { display: inline-block; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
   .op-panel { display: none; padding: 2px 2px 6px; }
   .op-panel.open { display: block; }
+  #op-model-panel.open { max-height: 168px; overflow-y: auto; }
   .op-panel .op-note { color: #999999; font-size: 12.5px; line-height: 1.6; padding: 4px 8px; }
   .op-choices { display: flex; flex-wrap: wrap; gap: 2px; }
   .op-choice {
@@ -324,7 +325,7 @@
         <div class="op-choices" id="op-think-choices"></div>
       </div>
       <div class="composer-bar">
-        <button class="op-btn" id="attach-btn" type="button">添付</button>
+        <button class="op-btn" id="attach-btn" type="button" title="画像・動画・ファイルを添付" aria-label="添付" style="font-size:18px; line-height:1; padding:4px 12px">+</button>
         <button class="op-btn" id="op-model" type="button">モデル<span class="op-state" id="op-model-state"></span></button>
         <button class="op-btn" id="op-thinklevel" type="button">思考レベル<span class="op-state" id="op-thinklevel-state">中</span></button>
         <input type="file" id="file-input" multiple accept="image/*,video/*,*/*" hidden />
@@ -393,6 +394,25 @@
       </div>
       <button class="btn" id="reset-tuning" style="width:100%">生成・思考の調整をリセット</button>
 
+      <h3>口調</h3>
+      <div class="field">
+        <label>AIと起動時メッセージの口調</label>
+        <select id="s-tone">
+          <option value="standard">標準</option>
+          <option value="polite">丁寧</option>
+          <option value="frank">フランク</option>
+          <option value="kansai">関西弁</option>
+          <option value="butler">執事</option>
+          <option value="gal">ギャル</option>
+          <option value="professor">博士</option>
+          <option value="custom">カスタム</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>カスタム口調（カスタム選択時）</label>
+        <input type="text" id="s-tone-custom" placeholder="例: 昭和の刑事ドラマ風に話す" />
+      </div>
+
       <h3>アカウント</h3>
       <div class="field">
         <label>XアカウントID（@付きでも可）</label>
@@ -418,7 +438,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "2.9";
+const APP_VERSION = "3.0";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -434,6 +454,8 @@ const defaults = {
   repeat: 1.0,
   x: "",
   pixiv: "",
+  tone: "standard",
+  toneCustom: "",
   search: true
 };
 let S = Object.assign({}, defaults);
@@ -447,6 +469,19 @@ S.think = S.thinkLevel !== "none";
 S.search = true; // 検索は常時ON
 if (!["ollama", "openai"].includes(S.apiFormat)) S.apiFormat = "ollama";
 function save() { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
+function tonePrompt() {
+  const tones = {
+    standard: "",
+    polite: "丁寧で落ち着いた口調で話してください。",
+    frank: "友達同士のようなフランクな口調で話してください。",
+    kansai: "関西弁で話してください。",
+    butler: "執事のように慇懃で上品な口調で話してください。",
+    gal: "ギャルのような明るく砕けた口調で話してください。",
+    professor: "老博士のように、じゃ・のう等の語尾で話してください。"
+  };
+  if (S.tone === "custom") return S.toneCustom ? "次の口調で話してください: " + S.toneCustom : "";
+  return tones[S.tone] || "";
+}
 
 let history = [];   // {role, content} 注入分は含めない
 let sending = false;
@@ -1124,6 +1159,7 @@ async function send() {
     "検索結果が渡された場合は「検索できない」と言わず、結果をそのまま貼り付けずに自分の言葉で要約・統合して答えてください。" +
     "検索結果が渡されていない場合も「検索できない」と断言せず、最新情報が必要なら検索モードの利用を案内してよいです。" +
     "画像を送る場合は ![説明](画像URL) 形式、動画を送る場合は [説明](動画URL) 形式で書くと、アプリ内に表示されます。" +
+    (tonePrompt() ? "\n" + tonePrompt() : "") +
     (levelPrompt ? "\n" + levelPrompt : "");
   let userContent = injected || text;
   const fileTexts = atts.filter(a => a.kind === "file" && a.text)
@@ -1284,6 +1320,8 @@ function bindSettings() {
   $("s-topp").value = S.topp;
   $("s-predict").value = S.predict;
   $("s-repeat").value = S.repeat;
+  $("s-tone").value = S.tone || "standard";
+  $("s-tone-custom").value = S.toneCustom || "";
   $("s-x").value = S.x;
   $("s-pixiv").value = S.pixiv;
   $("app-version").textContent = "v" + APP_VERSION;
@@ -1438,6 +1476,8 @@ $("reset-tuning").addEventListener("click", () => {
   S.predict = defaults.predict; S.repeat = defaults.repeat;
   save(); bindSettings();
 });
+$("s-tone").addEventListener("change", e => { S.tone = e.target.value; save(); });
+$("s-tone-custom").addEventListener("input", e => { S.toneCustom = e.target.value.trim(); save(); });
 $("s-x").addEventListener("input", e => { S.x = e.target.value.trim(); save(); });
 $("s-pixiv").addEventListener("input", e => { S.pixiv = e.target.value.trim(); save(); });
 $("refresh-models").addEventListener("click", () => refreshModels(true));
@@ -1474,15 +1514,20 @@ $("input").addEventListener("input", e => {
 
 /* ---------- 起動時の問いかけ（履歴には含めない） ---------- */
 const GREETING_FONTS = [
-  '"Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif',
-  '"Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif',
-  '"SF Mono", "Cascadia Code", Consolas, "Noto Sans Mono CJK JP", monospace',
-  '"Hiragino Maru Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif',
-  'Georgia, "Times New Roman", "Hiragino Mincho ProN", serif',
-  '"Helvetica Neue", Arial, "Hiragino Kaku Gothic ProN", sans-serif',
-  '"Courier New", Courier, "Noto Sans Mono CJK JP", monospace',
-  '"Yu Kyokasho", "Hiragino Mincho ProN", "Noto Serif JP", serif'
+  { family: '"Noto Serif JP", "Hiragino Mincho ProN", "Yu Mincho", serif', weight: "400", spacing: ".02em" },
+  { family: '"Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif', weight: "800", spacing: "0" },
+  { family: 'monospace', weight: "400", spacing: ".08em" },
+  { family: '"sans-serif-condensed", "Noto Sans JP", sans-serif', weight: "600", spacing: ".04em" },
+  { family: '"sans-serif-light", "Noto Sans JP", sans-serif', weight: "300", spacing: ".12em" },
+  { family: 'serif', weight: "700", spacing: ".06em" },
+  { family: 'cursive, "Noto Serif JP", serif', weight: "400", spacing: ".02em" },
+  { family: '"sans-serif-black", "Noto Sans JP", sans-serif', weight: "900", spacing: "-.01em" }
 ];
+function applyGreetingFont(el, f) {
+  el.style.fontFamily = f.family;
+  el.style.fontWeight = f.weight;
+  el.style.letterSpacing = f.spacing;
+}
 let greetingFontTimer = null;
 let greetingDismissed = false;
 let greetingAbort = null;
@@ -1504,7 +1549,7 @@ function dismissGreeting() {
 }
 function startGreetingFontCycle(el) {
   let cur = Math.floor(Math.random() * GREETING_FONTS.length);
-  el.style.fontFamily = GREETING_FONTS[cur];
+  applyGreetingFont(el, GREETING_FONTS[cur]);
   stopGreetingFontCycle();
   greetingFontTimer = setInterval(() => {
     if (!document.contains(el)) { stopGreetingFontCycle(); return; }
@@ -1514,7 +1559,7 @@ function startGreetingFontCycle(el) {
       let next = cur;
       while (next === cur) next = Math.floor(Math.random() * GREETING_FONTS.length);
       cur = next;
-      el.style.fontFamily = GREETING_FONTS[cur];
+      applyGreetingFont(el, GREETING_FONTS[cur]);
       el.classList.remove("fading");
     }, 460);
   }, 2800);
@@ -1558,7 +1603,7 @@ async function startupGreeting() {
         maxTokens: 128,
         signal: ctrl.signal,
         messages: [
-          { role: "system", content: "あなたはQwenFreeというAIです。挨拶や説明は不要です。" },
+          { role: "system", content: "あなたはQwenFreeというAIです。挨拶や説明は不要です。" + (tonePrompt() ? tonePrompt() : "") },
           { role: "user", content: "ユーザーに、今日何を探したいか、何を考えたいかを問いかける短い一文を、日本語で1つだけ出力してください。前置きや引用符は付けないでください。" }
         ],
         onContent: c => {
