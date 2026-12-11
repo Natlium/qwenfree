@@ -492,7 +492,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.9";
+const APP_VERSION = "4.0";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -972,7 +972,7 @@ function addThinkTile(topic) {
     },
     setCommand(text) {
       if (finished || !text) return;
-      baseLabel = String(text).trim().slice(0, 40);
+      baseLabel = String(text).trim().replace(/^["\u201c]|["\u201d]$/g, "").slice(0, 40);
       renderLabel();
     },
     addIcon(kind, title) {
@@ -997,7 +997,7 @@ function addThinkTile(topic) {
       textEl.innerHTML = renderMarkdown(displayRaw, true);
       // ラベルが変わるのは %%%%%%コマンド%%%%%% が来たときだけ
       if (!finished && cmds.length) {
-        baseLabel = cmds[cmds.length - 1][1].trim().slice(0, 40);
+        baseLabel = cmds[cmds.length - 1][1].trim().replace(/^["\u201c]|["\u201d]$/g, "").slice(0, 40);
         renderLabel();
       }
       body.scrollTop = body.scrollHeight;
@@ -1548,7 +1548,7 @@ async function send() {
     "検索結果が渡されていない場合も「検索できない」と断言せず、最新情報が必要なら検索モードの利用を案内してよいです。" +
     "画像を送る場合は ![説明](画像URL) 形式、動画を送る場合は [説明](動画URL) 形式で書くと、アプリ内に表示されます。" +
     "Markdown（見出し・太字・リスト・表・コードブロック等）はアプリで描画されます。" +
-    "重要: 思考の中に、説明ではなく %%%%%%質問を確認しています%%%%%% のような宣言文字列そのものを必ず書いてください。作業が進んだら %%%%%%ファイルを作成しています%%%%%%、%%%%%%回答を作成しています%%%%%% のように、その都度%%%%%%で囲んだ宣言文字列そのものを書いてください。宣言について考えるだけでは不十分で、文字列自体を出力しなければアプリの表示は更新されません。" +
+    "ステータス表示コマンド: %%%%%%\"title\"%%%%%% の形式で、titleの部分にいま何をしているかを短く入れて書くと、アプリのステータス表示がその文に変わります。作業の段階が変わるたびに、titleを今の作業に置き換えて書いてください。例: %%%%%%\"質問を確認しています\"%%%%%%、%%%%%%\"ファイルを作成しています\"%%%%%%。titleという文字そのものや、同じ文の繰り返しは避け、今の作業に合わせて毎回変えてください。" +
     "グラフを作る場合は ```chart コードブロックに {\"type\":\"bar|line|pie\",\"title\":\"題\",\"labels\":[...],\"data\":[...]} のJSONを書いてください。" +
     "動くWebページや図を作る場合は ```artifact:html タイトル コードブロックに完全なHTMLを、SVG図は ```artifact:svg タイトル にSVGを書いてください。アプリ内でアーティファクトとして表示されます。" +
     (tonePrompt() ? "\n" + tonePrompt() : "") +
