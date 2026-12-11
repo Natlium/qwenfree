@@ -20,6 +20,10 @@ import android.webkit.ValueCallback;
 import android.webkit.JavascriptInterface;
 import android.speech.RecognizerIntent;
 import android.speech.tts.TextToSpeech;
+import android.speech.tts.Voice;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.util.Set;
 import java.util.ArrayList;
 import java.util.Locale;
 import android.widget.Toast;
@@ -269,6 +273,44 @@ public class MainActivity extends Activity {
                     }
                 }
             });
+        }
+
+        @JavascriptInterface
+        public String getVoices() {
+            JSONArray arr = new JSONArray();
+            if (tts != null) {
+                try {
+                    Set<Voice> voices = tts.getVoices();
+                    if (voices != null) {
+                        for (Voice v : voices) {
+                            JSONObject o = new JSONObject();
+                            o.put("name", v.getName());
+                            o.put("locale", v.getLocale() != null
+                                    ? v.getLocale().toLanguageTag() : "");
+                            o.put("quality", v.getQuality());
+                            arr.put(o);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            return arr.toString();
+        }
+
+        @JavascriptInterface
+        public void setVoice(String name) {
+            if (tts == null || name == null) return;
+            try {
+                Set<Voice> voices = tts.getVoices();
+                if (voices == null) return;
+                for (Voice v : voices) {
+                    if (name.equals(v.getName())) {
+                        tts.setVoice(v);
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
         }
 
         @JavascriptInterface

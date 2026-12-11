@@ -335,6 +335,15 @@
     <button id="send" title="送信" aria-label="送信"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h15M13 5l7 7-7 7" stroke="#000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/></svg></button>
   </div>
 
+  <div id="voice-picker-wrap" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,.7); z-index:50; align-items:center; justify-content:center;">
+    <div style="background:#111111; border:1px solid #333333; border-radius:12px; padding:18px; width:min(92vw, 420px); max-height:80dvh; display:flex; flex-direction:column;">
+      <div style="font-weight:700; margin-bottom:6px;">読み上げボイスを選んでください</div>
+      <div style="color:#a3a3a3; font-size:12.5px; margin-bottom:12px;">タップすると試聴して選択します。あとから設定でも変えられます。</div>
+      <div id="voice-picker-list" style="overflow-y:auto; display:flex; flex-direction:column; gap:6px;"></div>
+      <button class="btn" id="voice-picker-skip" style="width:100%; margin-top:14px;">あとで選ぶ</button>
+    </div>
+  </div>
+
   <div id="settings-wrap">
     <section id="settings" aria-label="設定">
       <h2>設定</h2>
@@ -395,6 +404,13 @@
       </div>
       <button class="btn" id="reset-tuning" style="width:100%">生成・思考の調整をリセット</button>
 
+      <div class="field">
+        <label>読み上げボイス</label>
+        <div class="row2">
+          <select id="s-voice"></select>
+          <button class="btn" id="voice-preview" style="flex:none">試聴</button>
+        </div>
+      </div>
       <div class="switch-row">
         <span>回答を読み上げる</span>
         <label class="switch"><input type="checkbox" id="s-readaloud" /><span class="track"></span></label>
@@ -444,7 +460,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.2";
+const APP_VERSION = "3.3";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -462,6 +478,8 @@ const defaults = {
   pixiv: "",
   tone: "standard",
   readAloud: false,
+  voiceName: "",
+  voiceChosen: false,
   toneCustom: "",
   search: true
 };
@@ -1047,7 +1065,96 @@ async function addFiles(fileList) {
   renderAttachPreview();
 }
 $("attach-btn").addEventListener("click", () => $("file-input").click());
+function fetchVoices() {
+  if (!window.AndroidBridge) return [];
+  try {
+    const list = JSON.parse(AndroidBridge.getVoices() || "[]");
+    // 日本語ボイスを先に、高品質順
+    return list.sort((a, b) => {
+      const ja = (a.locale || "").startsWith("ja") ? 0 : 1;
+      const jb = (b.locale || "").startsWith("ja") ? 0 : 1;
+      return ja - jb || (b.quality || 0) - (a.quality || 0);
+    });
+  } catch (e) { return []; }
+}
+function voiceLabel(v) {
+  return v.name + (v.locale ? "（" + v.locale + "）" : "");
+}
+function applyVoice(name) {
+  S.voiceName = name || "";
+  S.voiceChosen = true;
+  save();
+  if (window.AndroidBridge && S.voiceName) {
+    try { AndroidBridge.setVoice(S.voiceName); } catch (e) {}
+  }
+  const sel = $("s-voice");
+  if (sel && [...sel.options].some(o => o.value === S.voiceName)) sel.value = S.voiceName;
+}
+function fillVoiceSelect() {
+  const sel = $("s-voice");
+  const voices = fetchVoices();
+  sel.innerHTML = "";
+  const def = document.createElement("option");
+  def.value = "";
+  def.textContent = voices.length ? "端末の既定ボイス" : "ボイスを取得できません（アプリ版のみ）";
+  sel.appendChild(def);
+  for (const v of voices) {
+    const o = document.createElement("option");
+    o.value = v.name;
+    o.textContent = voiceLabel(v);
+    sel.appendChild(o);
+  }
+  sel.value = S.voiceName || "";
+}
+let voicePickerThenInput = false;
+function openVoicePicker(thenInput) {
+  voicePickerThenInput = !!thenInput;
+  const list = $("voice-picker-list");
+  list.innerHTML = "";
+  const voices = fetchVoices();
+  if (!voices.length) {
+    list.innerHTML = '<div style="color:#a3a3a3; font-size:13px;">ボイス一覧を取得できませんでした。端末の音声合成エンジンを確認してください。</div>';
+  }
+  for (const v of voices) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn";
+    b.style.textAlign = "left";
+    b.textContent = voiceLabel(v);
+    b.addEventListener("click", () => {
+      applyVoice(v.name);
+      try { AndroidBridge.speak("こんにちは、QwenFreeです。この声で読み上げます。"); } catch (e) {}
+      closeVoicePicker();
+    });
+    list.appendChild(b);
+  }
+  $("voice-picker-wrap").style.display = "flex";
+}
+function closeVoicePicker() {
+  $("voice-picker-wrap").style.display = "none";
+  if (voicePickerThenInput) {
+    voicePickerThenInput = false;
+    if (window.AndroidBridge) {
+      try { AndroidBridge.startVoiceInput(); } catch (e) {}
+    }
+  }
+}
+$("voice-picker-skip").addEventListener("click", () => {
+  S.voiceChosen = true;
+  save();
+  closeVoicePicker();
+});
+$("s-voice").addEventListener("change", e => applyVoice(e.target.value));
+$("voice-preview").addEventListener("click", () => {
+  if (window.AndroidBridge) {
+    try { AndroidBridge.speak("こんにちは、QwenFreeです。この声で読み上げます。"); } catch (e) {}
+  }
+});
 $("voice-btn").addEventListener("click", () => {
+  if (window.AndroidBridge && !S.voiceChosen) {
+    openVoicePicker(true);
+    return;
+  }
   if (window.AndroidBridge) {
     try { AndroidBridge.startVoiceInput(); return; } catch (e) {}
   }
@@ -1351,6 +1458,7 @@ function bindSettings() {
   $("s-predict").value = S.predict;
   $("s-repeat").value = S.repeat;
   $("s-readaloud").checked = !!S.readAloud;
+  fillVoiceSelect();
   $("s-tone").value = S.tone || "standard";
   $("s-tone-custom").value = S.toneCustom || "";
   $("s-x").value = S.x;
@@ -1506,6 +1614,7 @@ $("reset-tuning").addEventListener("click", () => {
   S.ctx = defaults.ctx; S.temp = defaults.temp; S.topp = defaults.topp;
   S.predict = defaults.predict; S.repeat = defaults.repeat;
   save(); bindSettings();
+setTimeout(() => { if (S.voiceName) applyVoice(S.voiceName); fillVoiceSelect(); }, 1500);
 });
 $("s-readaloud").addEventListener("change", e => {
   S.readAloud = e.target.checked; save();
@@ -1520,6 +1629,7 @@ $("test-btn").addEventListener("click", () => refreshModels(true));
 
 $("settings-btn").addEventListener("click", () => {
   $("settings-wrap").classList.add("open");
+  fillVoiceSelect();
   refreshModels(false);
 });
 $("settings-close").addEventListener("click", () => $("settings-wrap").classList.remove("open"));
