@@ -11,6 +11,7 @@
 //   コネクトパスワードを送らない場合は、利用者自身のAPIキーをそのまま中継します。
 
 const UPSTREAM = "https://integrate.api.nvidia.com";
+const rooms = new Map(); // ルームコード -> [{name, text, at}]（Worker再起動で消える）
 
 function corsHeaders() {
   return {
@@ -27,6 +28,28 @@ export default {
       return new Response(null, { status: 204, headers: corsHeaders() });
     }
     const url = new URL(request.url);
+    // マルチユーザーチャット
+    const roomMatch = url.pathname.match(/^\/room\/([^/]+)\/messages$/);
+    if (roomMatch) {
+      const code = decodeURIComponent(roomMatch[1]);
+      if (!rooms.has(code)) rooms.set(code, []);
+      const list = rooms.get(code);
+      if (request.method === "GET") {
+        return new Response(JSON.stringify({ messages: list.slice(-100) }), {
+          headers: { "Content-Type": "application/json", ...corsHeaders() },
+        });
+      }
+      if (request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const name = String(body.name || "名無し").slice(0, 30);
+        const text = String(body.text || "").slice(0, 2000);
+        if (text) list.push({ name, text, at: Date.now() });
+        if (list.length > 200) list.splice(0, list.length - 200);
+        return new Response(JSON.stringify({ ok: true }), {
+          headers: { "Content-Type": "application/json", ...corsHeaders() },
+        });
+      }
+    }
     const target = UPSTREAM + url.pathname + url.search;
     const headers = new Headers(request.headers);
     headers.delete("host");

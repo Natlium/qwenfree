@@ -342,9 +342,27 @@
     <div class="logo">Qwen<span class="free">Free</span></div>
     <div id="status"><span class="dot"></span><span id="status-text">未接続</span></div>
     <button class="icon-btn" id="clear-btn" title="履歴クリア">消去</button>
+    <button class="icon-btn" id="room-btn" title="マルチユーザーチャット">部屋</button>
     <button class="icon-btn" id="settings-btn" title="設定">設定</button>
   </header>
 
+  <div id="room-wrap" style="display:none; position:fixed; inset:0; z-index:60; background:#000000; flex-direction:column;">
+    <div style="display:flex; gap:8px; align-items:center; padding:14px 16px; border-bottom:1px solid #222222;">
+      <strong style="flex:1;">マルチユーザーチャット</strong>
+      <button class="btn" id="room-close">閉じる</button>
+    </div>
+    <div style="display:flex; gap:8px; padding:12px 16px; flex-wrap:wrap;">
+      <input type="text" id="room-code" placeholder="ルームコード" style="flex:1; min-width:120px;" />
+      <input type="text" id="room-name" placeholder="名前" style="flex:1; min-width:100px;" />
+      <button class="btn" id="room-join">入室</button>
+    </div>
+    <div id="room-status" style="padding:0 16px; color:#8a8a8a; font-size:12.5px;"></div>
+    <div id="room-messages" style="flex:1; overflow-y:auto; padding:12px 16px; display:flex; flex-direction:column; gap:10px;"></div>
+    <div style="display:flex; gap:8px; padding:12px 16px 20px;">
+      <input type="text" id="room-input" placeholder="メッセージ（@AI でAIが答える）" style="flex:1;" />
+      <button class="btn" id="room-send">送信</button>
+    </div>
+  </div>
   <main id="chat">
     <div class="empty" id="empty">
       <div class="big">QwenFree</div>
@@ -517,7 +535,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "5.0";
+const APP_VERSION = "5.1";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "https://qwenfree-relay.natlium0000.workers.dev/v1",
@@ -2169,6 +2187,86 @@ async function startupGreeting() {
     if (alive()) fallback();
   }
 }
+
+/* ---------- マルチユーザーチャット（ルームコード式） ---------- */
+let roomCode = "", roomName = "", roomTimer = null, roomSeen = 0;
+function roomBase() { return "https://qwenfree-relay.natlium0000.workers.dev"; }
+async function roomFetch(path, opts) {
+  const h = { "Content-Type": "application/json" };
+  if (S.connectPassword) h["X-Connect-Password"] = S.connectPassword;
+  const res = await fetch(roomBase() + path, { ...opts, headers: h });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return res.json();
+}
+function renderRoomMessages(list) {
+  const box = $("room-messages");
+  box.innerHTML = "";
+  for (const m of list) {
+    const div = document.createElement("div");
+    div.style.cssText = "max-width:85%;" + (m.name === roomName ? "align-self:flex-end;" : "align-self:flex-start;");
+    div.innerHTML = '<div style="font-size:11.5px; color:#8a8a8a; margin-bottom:2px;"></div>' +
+      '<div style="background:' + (m.name === "AI" ? "#101828" : "#1c1c1c") +
+      '; border:1px solid #2c2c2c; border-radius:14px; padding:9px 12px; white-space:pre-wrap; word-break:break-word;"></div>';
+    div.children[0].textContent = m.name;
+    div.children[1].textContent = m.text;
+    box.appendChild(div);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+async function pollRoom() {
+  if (!roomCode) return;
+  try {
+    const data = await roomFetch("/room/" + encodeURIComponent(roomCode) + "/messages");
+    if (data.messages.length !== roomSeen) {
+      roomSeen = data.messages.length;
+      renderRoomMessages(data.messages);
+    }
+  } catch (e) {}
+}
+$("room-btn").addEventListener("click", () => { $("room-wrap").style.display = "flex"; });
+$("room-close").addEventListener("click", () => { $("room-wrap").style.display = "none"; });
+$("room-join").addEventListener("click", async () => {
+  roomCode = $("room-code").value.trim();
+  roomName = $("room-name").value.trim() || "名無し";
+  if (!roomCode) { $("room-status").textContent = "ルームコードを入れて"; return; }
+  roomSeen = 0;
+  $("room-status").textContent = "部屋「" + roomCode + "」に入室中（" + roomName + "）";
+  await pollRoom();
+  clearInterval(roomTimer);
+  roomTimer = setInterval(pollRoom, 2000);
+});
+async function sendRoom() {
+  const text = $("room-input").value.trim();
+  if (!text || !roomCode) return;
+  $("room-input").value = "";
+  try {
+    await roomFetch("/room/" + encodeURIComponent(roomCode) + "/messages", {
+      method: "POST", body: JSON.stringify({ name: roomName, text })
+    });
+    await pollRoom();
+    if (text.includes("@AI")) {
+      const data = await roomFetch("/room/" + encodeURIComponent(roomCode) + "/messages");
+      const recent = data.messages.slice(-12).map(m => m.name + ": " + m.text).join("\n");
+      const res = await fetch(openaiBase() + "/chat/completions", {
+        method: "POST", headers: headers(true),
+        body: JSON.stringify({ model: S.model, messages: [
+          { role: "system", content: "あなたはマルチユーザーチャットの参加者AIです。会話の流れに合わせて短く答えてください。" },
+          { role: "user", content: recent }
+        ] })
+      });
+      const j = await res.json();
+      const answer = j.choices?.[0]?.message?.content || "（答えられなかった）";
+      await roomFetch("/room/" + encodeURIComponent(roomCode) + "/messages", {
+        method: "POST", body: JSON.stringify({ name: "AI", text: answer })
+      });
+      await pollRoom();
+    }
+  } catch (e) {
+    $("room-status").textContent = "送信失敗: " + e.message;
+  }
+}
+$("room-send").addEventListener("click", sendRoom);
+$("room-input").addEventListener("keydown", e => { if (e.key === "Enter" && !e.isComposing) sendRoom(); });
 
 buildThinkChoices();
 bindSettings();
