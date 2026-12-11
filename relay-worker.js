@@ -33,8 +33,7 @@ export default {
     const memMatch = url.pathname.match(/^\/room\/([^/]+)\/memory$/);
     if (memMatch) {
       const code = decodeURIComponent(memMatch[1]);
-      if (!roomMemories.has(code)) roomMemories.set(code, []);
-      const mem = roomMemories.get(code);
+      const mem = JSON.parse((await env.ROOM_KV.get("mem:" + code)) || "[]");
       if (request.method === "GET") {
         return new Response(JSON.stringify({ memory: mem }), {
           headers: { "Content-Type": "application/json", ...corsHeaders() },
@@ -47,6 +46,7 @@ export default {
           if (v && !mem.includes(v)) mem.push(v);
         }
         if (typeof body.remove === "number") mem.splice(body.remove, 1);
+        await env.ROOM_KV.put("mem:" + code, JSON.stringify(mem));
         return new Response(JSON.stringify({ ok: true, memory: mem }), {
           headers: { "Content-Type": "application/json", ...corsHeaders() },
         });
@@ -55,8 +55,7 @@ export default {
     const roomMatch = url.pathname.match(/^\/room\/([^/]+)\/messages$/);
     if (roomMatch) {
       const code = decodeURIComponent(roomMatch[1]);
-      if (!rooms.has(code)) rooms.set(code, []);
-      const list = rooms.get(code);
+      const list = JSON.parse((await env.ROOM_KV.get("msg:" + code)) || "[]");
       if (request.method === "GET") {
         return new Response(JSON.stringify({ messages: list.slice(-100) }), {
           headers: { "Content-Type": "application/json", ...corsHeaders() },
@@ -68,6 +67,7 @@ export default {
         const text = String(body.text || "").slice(0, 2000);
         if (text) list.push({ name, text, at: Date.now() });
         if (list.length > 200) list.splice(0, list.length - 200);
+        await env.ROOM_KV.put("msg:" + code, JSON.stringify(list));
         return new Response(JSON.stringify({ ok: true }), {
           headers: { "Content-Type": "application/json", ...corsHeaders() },
         });
