@@ -19,15 +19,17 @@
     -webkit-font-smoothing: antialiased;
   }
   #app {
-    max-width: 520px; margin: 0 auto; height: 100dvh;
+    width: 100%; height: 100dvh;
     display: flex; flex-direction: column;
     background: linear-gradient(180deg, #060606 0%, #000000 100%);
-    border-left: 1px solid #262626; border-right: 1px solid #262626;
     position: relative;
+  }
+  @media (min-width: 900px) {
+    #app { max-width: 820px; margin: 0 auto; border-left: 1px solid #262626; border-right: 1px solid #262626; }
   }
   header {
     display: flex; align-items: center; gap: 10px;
-    padding: 14px 16px 12px;
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 16px 12px;
     border-bottom: 1px solid #1f1f1f;
     background: rgba(10, 10, 10, .88); backdrop-filter: blur(8px);
     z-index: 5;
@@ -414,7 +416,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "2.5";
+const APP_VERSION = "2.6";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -466,7 +468,13 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 function linkify(s) {
-  return esc(s).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  const links = [];
+  let t = esc(s).replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (m, label, url) => {
+    links.push('<a href="' + url + '" target="_blank" rel="noopener">' + label + "</a>");
+    return "\u0001" + (links.length - 1) + "\u0002";
+  });
+  t = t.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+  return t.replace(/\u0001(\d+)\u0002/g, (m, i) => links[Number(i)]);
 }
 function baseUrl() { return (S.url || "").trim().replace(/\/+$/, ""); }
 /* 接続先URLからAPI形式を自動判定（NVIDIA NIM / 末尾が /v1 ならOpenAI互換） */
@@ -543,6 +551,9 @@ function makeFadeStream(bubble) {
       let end = full.length;
       const m = full.slice(rendered).match(/https?:\/\/[^\s]*$/);
       if (m) end = full.length - m[0].length;
+      const tail = full.slice(rendered, end);
+      const lb = tail.lastIndexOf("[");
+      if (lb >= 0 && !/\]\(https?:\/\/[^\s)]+\)/.test(tail.slice(lb))) end = rendered + lb;
       emit(end);
     },
     flush() { emit(full.length); }
@@ -913,16 +924,16 @@ async function send() {
     }).filter(Boolean))].slice(0, 5);
     for (const h of hosts) tile.addIcon("web", h);
     if (top.length) {
-      addSearchCard(top, "", text);
       injected =
         "以下はアプリがWeb検索して取得した結果である。あなたは検索済みの情報を渡されているので「検索できない」とは言わないこと。" +
         "結果をそのまま貼り付けず、自分の言葉で要約・統合して答えること。タイトルや要約の文面をそのまま並べる回答は禁止。" +
-        "出典URLは必要な箇所にだけ添えること。検索結果にないことは推測と明記すること。" +
+        "根拠にした箇所では、関連する語句を [語句](URL) のMarkdownリンク形式で書いてURLをタグ付けすること。URL一覧を末尾に並べないこと。" +
+        "検索結果にないことは推測と明記すること。" +
         "成人向けの話題は成人の架空キャラのみ扱い、未成年・幼く見えるキャラ・実在人物は除外してください。\n\n" +
         "【検索結果】\n" + formatSearchResults(top) +
+        "\n【サイト内検索リンク候補】\n" + siteLinks(text).map(([label, url]) => label + ": " + url).join("\n") +
         "\n\n【質問】\n" + text;
     } else {
-      addSearchCard([], "検索取得に失敗したため、検索なしで送信します（" + errors.join(" / ") + "）", text);
       injected =
         "アプリがWeb検索を試みたが、今回は結果を取得できなかった。「検索できない」とは言わず、" +
         "知っている範囲で答え、最新情報は確認できていないことを明記すること。\n\n【質問】\n" + text;

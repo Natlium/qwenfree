@@ -8,6 +8,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Message;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.Window;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -96,6 +97,16 @@ public class MainActivity extends Activity {
                 t.setWebView(transport);
                 resultMsg.sendToTarget();
                 return true;
+            }
+        });
+
+        // Android 15のedge-to-edgeでステータスバーと被らないようinset分だけ余白を入れる
+        webView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+                return insets;
             }
         });
 
