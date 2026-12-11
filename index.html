@@ -49,8 +49,12 @@
   #chat { flex: 1; overflow-y: auto; padding: 18px 14px 10px; scroll-behavior: smooth; }
   .empty { text-align: left; color: #8a8a8a; margin-top: 22vh; line-height: 1.9; font-size: 14px; }
   .empty .big { font-size: 30px; font-weight: 800; color: #c9c9c9; letter-spacing: .02em; }
-  .row { display: flex; margin: 10px 0; }
-  .row.user { justify-content: flex-end; }
+  .row { display: flex; flex-direction: column; margin: 10px 0; }
+  .row.user { align-items: flex-end; }
+  .row.ai { align-items: flex-start; }
+  .copy-btn { font-family: inherit; margin-top: 4px; padding: 3px 10px; border-radius: 999px;
+    border: 1px solid #333333; background: #141414; color: #a3a3a3; font-size: 11px; cursor: pointer; }
+  .copy-btn:active { background: #262626; color: #f2f2f2; }
   .bubble {
     max-width: 86%; padding: 11px 14px; border-radius: 2px;
     font-size: 15px; line-height: 1.75; white-space: pre-wrap; word-break: break-word;
@@ -416,7 +420,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "2.7";
+const APP_VERSION = "2.8";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -521,6 +525,28 @@ function scrollChat() {
   const c = $("chat");
   c.scrollTop = c.scrollHeight;
 }
+function addCopyButton(bubble, getText) {
+  const row = bubble.parentElement;
+  if (!row || row.querySelector(".copy-btn")) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "copy-btn";
+  btn.textContent = "コピー";
+  btn.addEventListener("click", async () => {
+    const t = getText();
+    try { await navigator.clipboard.writeText(t); }
+    catch (e) {
+      const ta = document.createElement("textarea");
+      ta.value = t; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); } catch (e2) {}
+      ta.remove();
+    }
+    btn.textContent = "コピーしました";
+    setTimeout(() => { btn.textContent = "コピー"; }, 1500);
+  });
+  row.appendChild(btn);
+}
 function addBubble(role, text, isError) {
   $("empty")?.remove();
   const row = document.createElement("div");
@@ -530,6 +556,7 @@ function addBubble(role, text, isError) {
   b.innerHTML = linkify(text);
   row.appendChild(b);
   $("chat").appendChild(row);
+  if (text && !isError) addCopyButton(b, () => text);
   scrollChat();
   return b;
 }
@@ -988,6 +1015,7 @@ async function send() {
     } else {
       history.push({ role: "user", content: text });
       history.push({ role: "assistant", content: contentText });
+      if (bubble) addCopyButton(bubble, () => contentText);
     }
     setStatus("接続OK・" + S.model + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
   } catch (e) {
@@ -996,6 +1024,7 @@ async function send() {
       if (contentText) {
         history.push({ role: "user", content: text });
         history.push({ role: "assistant", content: contentText });
+        if (bubble) addCopyButton(bubble, () => contentText);
       }
       setStatus("停止しました", "");
     } else {

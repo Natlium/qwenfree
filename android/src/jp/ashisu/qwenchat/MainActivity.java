@@ -17,6 +17,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
+import android.widget.FrameLayout;
 
 public class MainActivity extends Activity {
     private static final String HOME_URL = "file:///android_asset/index.html";
@@ -102,7 +103,11 @@ public class MainActivity extends Activity {
         });
 
         // Android 15のedge-to-edgeでステータスバーと被らないようinset分だけ余白を入れる
-        webView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+        final FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        root.addView(webView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
                 int left, top, right, bottom;
@@ -118,8 +123,8 @@ public class MainActivity extends Activity {
             }
         });
 
-        setContentView(webView);
-        webView.requestApplyInsets();
+        setContentView(root);
+        root.requestApplyInsets();
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
