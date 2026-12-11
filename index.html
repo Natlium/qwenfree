@@ -73,6 +73,29 @@
   .greeting.greeting-loading { color: #8a8a8a; font-size: 15px; }
   .greeting.fading { opacity: 0; }
   .bubble a { color: #9fd8ff; }
+  .bubble p { margin: 0 0 8px; }
+  .bubble p:last-child { margin-bottom: 0; }
+  .bubble h1, .bubble h2, .bubble h3, .bubble h4, .bubble h5, .bubble h6 { margin: 14px 0 6px; line-height: 1.4; }
+  .bubble h1 { font-size: 24px; } .bubble h2 { font-size: 21px; } .bubble h3 { font-size: 18px; }
+  .bubble ul, .bubble ol { margin: 6px 0 10px; padding-left: 24px; }
+  .bubble li { margin: 3px 0; }
+  .bubble li.task { list-style: none; margin-left: -20px; }
+  .bubble blockquote { margin: 8px 0; padding: 6px 12px; border-left: 3px solid #5ea8ff; color: #c9c9c9; background: #101418; }
+  .bubble hr { border: none; border-top: 1px solid #333333; margin: 14px 0; }
+  .bubble code { background: #1c1c1c; border: 1px solid #2c2c2c; border-radius: 4px; padding: 1px 5px; font-family: monospace; font-size: 13.5px; }
+  .bubble .code-block { background: #0d0d0d; border: 1px solid #2c2c2c; border-radius: 8px; padding: 12px; overflow-x: auto; font-size: 13px; line-height: 1.6; white-space: pre; }
+  .bubble .code-lang { color: #8a8a8a; font-size: 11px; margin-bottom: 6px; }
+  .bubble .table-wrap { overflow-x: auto; margin: 8px 0; }
+  .bubble table { border-collapse: collapse; font-size: 14px; }
+  .bubble th, .bubble td { border: 1px solid #333333; padding: 6px 10px; text-align: left; }
+  .bubble th { background: #1a1a1a; }
+  .bubble .chart { width: 100%; max-width: 640px; height: auto; display: block; margin: 8px 0; background: #0a0a0a; border: 1px solid #262626; border-radius: 8px; }
+  .bubble .artifact { border: 1px solid #333333; border-radius: 10px; overflow: hidden; margin: 10px 0; background: #0d0d0d; }
+  .bubble .artifact-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; background: #161616; font-size: 13px; font-weight: 700; }
+  .bubble .artifact-actions button { font-family: inherit; margin-left: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid #3a3a3a; background: #1f1f1f; color: #e5e5e5; font-size: 12px; cursor: pointer; }
+  .bubble .artifact-frame { width: 100%; height: 380px; border: none; background: #ffffff; display: block; }
+  .bubble .artifact-body { padding: 10px; }
+  .bubble .artifact-body svg { max-width: 100%; height: auto; }
   .bubble img, .bubble video { max-width: 100%; border-radius: 8px; display: block; margin: 6px 0; }
   .attach-item { display: inline-flex; align-items: center; gap: 6px; margin: 4px 4px 0 0;
     padding: 4px 8px; border: 1px solid #333333; border-radius: 999px; background: #141414;
@@ -460,7 +483,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.3";
+const APP_VERSION = "3.4";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -533,9 +556,14 @@ function stopGeneration() {
 function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
-function linkify(s) {
+function inlineMd(s) {
   const links = [];
-  let t = esc(s).replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (m, alt, url) => {
+  let t = esc(s);
+  t = t.replace(/`([^`]+)`/g, (m, c) => {
+    links.push("<code>" + c + "</code>");
+    return "\u0001" + (links.length - 1) + "\u0002";
+  });
+  t = t.replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (m, alt, url) => {
     links.push('<img src="' + url + '" alt="' + alt + '" loading="lazy" />');
     return "\u0001" + (links.length - 1) + "\u0002";
   });
@@ -551,9 +579,197 @@ function linkify(s) {
     }
     return "\u0001" + (links.length - 1) + "\u0002";
   });
+  t = t.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  t = t.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+  t = t.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  t = t.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   t = t.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
   return t.replace(/\u0001(\d+)\u0002/g, (m, i) => links[Number(i)]);
 }
+function renderChart(spec) {
+  let d;
+  try { d = JSON.parse(spec); } catch (e) { return '<pre class="code-block">' + esc(spec) + "</pre>"; }
+  const labels = d.labels || [];
+  const data = (d.data || []).map(Number);
+  const type = d.type || "bar";
+  const W = 640, H = 360, pad = 44;
+  const colors = ["#5ea8ff", "#2ee6a8", "#ffb35c", "#ff6b81", "#b18cff", "#ffd75c", "#5ce1e6", "#ff8ac2"];
+  let inner = "";
+  if (d.title) inner += '<text x="' + W / 2 + '" y="24" fill="#f2f2f2" font-size="17" font-weight="700" text-anchor="middle">' + esc(d.title) + "</text>";
+  if (type === "pie") {
+    const total = data.reduce((a, b) => a + Math.max(0, b), 0) || 1;
+    let ang = -Math.PI / 2;
+    const cx = W / 2 - 90, cy = H / 2 + 16, r = 118;
+    data.forEach((v, i) => {
+      const a2 = ang + (Math.max(0, v) / total) * Math.PI * 2;
+      const x1 = cx + r * Math.cos(ang), y1 = cy + r * Math.sin(ang);
+      const x2 = cx + r * Math.cos(a2), y2 = cy + r * Math.sin(a2);
+      const large = a2 - ang > Math.PI ? 1 : 0;
+      inner += '<path d="M' + cx + " " + cy + " L" + x1.toFixed(1) + " " + y1.toFixed(1) +
+        " A" + r + " " + r + " 0 " + large + " 1 " + x2.toFixed(1) + " " + y2.toFixed(1) +
+        ' Z" fill="' + colors[i % colors.length] + '"/>';
+      ang = a2;
+      const ly = 90 + i * 26;
+      inner += '<rect x="' + (W - 190) + '" y="' + (ly - 12) + '" width="14" height="14" fill="' + colors[i % colors.length] + '"/>' +
+        '<text x="' + (W - 168) + '" y="' + ly + '" fill="#e5e5e5" font-size="14">' +
+        esc(labels[i] != null ? labels[i] : i + 1) + " " + v + "</text>";
+    });
+  } else {
+    const max = Math.max(...data, 0) || 1;
+    const baseY = H - pad, topY = 44;
+    inner += '<line x1="' + pad + '" y1="' + baseY + '" x2="' + (W - 16) + '" y2="' + baseY + '" stroke="#555555"/>';
+    for (let g = 0; g <= 4; g++) {
+      const y = baseY - (baseY - topY) * g / 4;
+      inner += '<line x1="' + pad + '" y1="' + y + '" x2="' + (W - 16) + '" y2="' + y + '" stroke="#2a2a2a"/>' +
+        '<text x="' + (pad - 6) + '" y="' + (y + 4) + '" fill="#a3a3a3" font-size="12" text-anchor="end">' +
+        Math.round(max * g / 4 * 100) / 100 + "</text>";
+    }
+    const step = (W - pad - 24) / Math.max(1, data.length);
+    if (type === "line") {
+      const pts = data.map((v, i) => (pad + step * (i + 0.5)) + "," + (baseY - (baseY - topY) * v / max)).join(" ");
+      inner += '<polyline points="' + pts + '" fill="none" stroke="#5ea8ff" stroke-width="3"/>';
+      data.forEach((v, i) => {
+        const x = pad + step * (i + 0.5), y = baseY - (baseY - topY) * v / max;
+        inner += '<circle cx="' + x + '" cy="' + y + '" r="4.5" fill="#2ee6a8"/>' +
+          '<text x="' + x + '" y="' + (y - 10) + '" fill="#e5e5e5" font-size="13" text-anchor="middle">' + v + "</text>";
+      });
+    } else {
+      data.forEach((v, i) => {
+        const bw = Math.min(64, step * 0.62);
+        const x = pad + step * (i + 0.5) - bw / 2;
+        const bh = (baseY - topY) * v / max;
+        inner += '<rect x="' + x + '" y="' + (baseY - bh) + '" width="' + bw + '" height="' + bh +
+          '" rx="4" fill="' + colors[i % colors.length] + '"/>' +
+          '<text x="' + (x + bw / 2) + '" y="' + (baseY - bh - 8) + '" fill="#e5e5e5" font-size="13" text-anchor="middle">' + v + "</text>";
+      });
+    }
+    labels.forEach((l, i) => {
+      inner += '<text x="' + (pad + step * (i + 0.5)) + '" y="' + (baseY + 22) +
+        '" fill="#c9c9c9" font-size="13" text-anchor="middle">' + esc(l) + "</text>";
+    });
+  }
+  return '<svg class="chart" viewBox="0 0 ' + W + " " + H + '" role="img">' + inner + "</svg>";
+}
+let artifactSeq = 0;
+function renderArtifact(kind, title, code) {
+  const id = "artifact-" + (++artifactSeq);
+  window.__artifacts = window.__artifacts || {};
+  window.__artifacts[id] = code;
+  const head = '<div class="artifact-head"><span>' + esc(title || "アーティファクト") + "</span>" +
+    '<span class="artifact-actions">' +
+    '<button type="button" onclick="artifactFullscreen(\'' + id + '\')">全画面</button>' +
+    '<button type="button" onclick="artifactCopy(\'' + id + '\')">コピー</button>' +
+    '<button type="button" onclick="artifactDownload(\'' + id + '\',\'' + kind + '\')">保存</button>' +
+    "</span></div>";
+  if (kind === "svg") {
+    return '<div class="artifact" id="' + id + '">' + head +
+      '<div class="artifact-body">' + code + "</div></div>";
+  }
+  return '<div class="artifact" id="' + id + '">' + head +
+    '<iframe class="artifact-frame" sandbox="allow-scripts" srcdoc="' + esc(code) + '"></iframe></div>';
+}
+window.artifactFullscreen = id => {
+  const el = document.getElementById(id);
+  if (el && el.requestFullscreen) el.requestFullscreen();
+};
+window.artifactCopy = async id => {
+  const code = (window.__artifacts || {})[id] || "";
+  try { await navigator.clipboard.writeText(code); } catch (e) {}
+};
+window.artifactDownload = (id, kind) => {
+  const code = (window.__artifacts || {})[id] || "";
+  const ext = kind === "svg" ? "svg" : "html";
+  const blob = new Blob([code], { type: "text/" + ext });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "artifact." + ext;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
+};
+function renderMarkdown(src) {
+  const blocks = [];
+  let text = String(src || "");
+  text = text.replace(/```([^\n`]*)\n([\s\S]*?)(?:```|$)/g, (m, info, code) => {
+    const lang = info.trim();
+    let html;
+    if (lang === "chart") html = renderChart(code.trim());
+    else if (lang.startsWith("artifact")) {
+      const parts = lang.split(/\s+/);
+      const kind = (parts[0].split(":")[1] || "html").toLowerCase();
+      html = renderArtifact(kind === "svg" ? "svg" : "html", parts.slice(1).join(" "), code.replace(/\n$/, ""));
+    } else {
+      html = '<pre class="code-block">' +
+        (lang ? '<div class="code-lang">' + esc(lang) + "</div>" : "") +
+        "<code>" + esc(code.replace(/\n$/, "")) + "</code></pre>";
+    }
+    blocks.push(html);
+    return "\n\u0003" + (blocks.length - 1) + "\u0004\n";
+  });
+  const lines = text.split("\n");
+  let out = "", i = 0;
+  const isTableSep = l => /^\s*\|?[\s:|-]+\|?\s*$/.test(l) && l.includes("-");
+  while (i < lines.length) {
+    const line = lines[i];
+    const blockM = line.match(/^\u0003(\d+)\u0004$/);
+    if (blockM) { out += blocks[Number(blockM[1])]; i++; continue; }
+    if (!line.trim()) { i++; continue; }
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
+    if (h) { out += "<h" + h[1].length + ">" + inlineMd(h[2]) + "</h" + h[1].length + ">"; i++; continue; }
+    if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { out += "<hr/>"; i++; continue; }
+    if (line.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const splitRow = l => l.trim().replace(/^\||\|$/g, "").split("|").map(c => c.trim());
+      const head = splitRow(line);
+      i += 2;
+      let rows = "";
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        rows += "<tr>" + splitRow(lines[i]).map(c => "<td>" + inlineMd(c) + "</td>").join("") + "</tr>";
+        i++;
+      }
+      out += '<div class="table-wrap"><table><thead><tr>' +
+        head.map(c => "<th>" + inlineMd(c) + "</th>").join("") +
+        "</tr></thead><tbody>" + rows + "</tbody></table></div>";
+      continue;
+    }
+    if (/^\s*>\s?/.test(line)) {
+      let q = "";
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        q += inlineMd(lines[i].replace(/^\s*>\s?/, "")) + "<br/>";
+        i++;
+      }
+      out += "<blockquote>" + q + "</blockquote>";
+      continue;
+    }
+    if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
+      const ordered = /^\s*\d+[.)]\s+/.test(line);
+      let items = "";
+      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) {
+        let item = lines[i].replace(/^\s*([-*+]|\d+[.)])\s+/, "");
+        const task = item.match(/^\[( |x|X)\]\s+(.*)$/);
+        if (task) {
+          items += '<li class="task"><input type="checkbox" disabled' +
+            (task[1].toLowerCase() === "x" ? " checked" : "") + "/> " + inlineMd(task[2]) + "</li>";
+        } else {
+          items += "<li>" + inlineMd(item) + "</li>";
+        }
+        i++;
+      }
+      out += (ordered ? "<ol>" : "<ul>") + items + (ordered ? "</ol>" : "</ul>");
+      continue;
+    }
+    let para = line;
+    i++;
+    while (i < lines.length && lines[i].trim() &&
+           !/^(#{1,6})\s+/.test(lines[i]) && !/^\s*([-*+]|\d+[.)])\s+/.test(lines[i]) &&
+           !/^\s*>\s?/.test(lines[i]) && !/^\u0003\d+\u0004$/.test(lines[i]) &&
+           !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]))) {
+      para += "\n" + lines[i];
+      i++;
+    }
+    out += "<p>" + inlineMd(para).replace(/\n/g, "<br/>") + "</p>";
+  }
+  return out;
+}
+function linkify(s) { return renderMarkdown(s); }
 function baseUrl() { return (S.url || "").trim().replace(/\/+$/, ""); }
 /* 接続先URLからAPI形式を自動判定（NVIDIA NIM / 末尾が /v1 ならOpenAI互換） */
 function detectApiFormat(url) {
@@ -637,27 +853,13 @@ function addBubble(role, text, isError) {
 /* ストリーミング表示: チャンクごとにspanを追加し、透明からフェードインさせる。
    末尾の未完成URLはリンクが割れないよう次チャンクまで保留する。 */
 function makeFadeStream(bubble) {
-  let full = "", rendered = 0;
-  function emit(end) {
-    if (end <= rendered) return;
-    const span = document.createElement("span");
-    span.className = "fade-chunk";
-    span.innerHTML = linkify(full.slice(rendered, end));
-    bubble.appendChild(span);
-    rendered = end;
-  }
+  let full = "";
   return {
     push(chunk) {
       full += chunk;
-      let end = full.length;
-      const m = full.slice(rendered).match(/https?:\/\/[^\s]*$/);
-      if (m) end = full.length - m[0].length;
-      const tail = full.slice(rendered, end);
-      const lb = tail.lastIndexOf("[");
-      if (lb >= 0 && !/\]\(https?:\/\/[^\s)]+\)/.test(tail.slice(lb))) end = rendered + lb;
-      emit(end);
+      bubble.innerHTML = renderMarkdown(full);
     },
-    flush() { emit(full.length); }
+    flush() { bubble.innerHTML = renderMarkdown(full); }
   };
 }
 
@@ -1288,6 +1490,9 @@ async function send() {
     "検索結果が渡された場合は「検索できない」と言わず、結果をそのまま貼り付けずに自分の言葉で要約・統合して答えてください。" +
     "検索結果が渡されていない場合も「検索できない」と断言せず、最新情報が必要なら検索モードの利用を案内してよいです。" +
     "画像を送る場合は ![説明](画像URL) 形式、動画を送る場合は [説明](動画URL) 形式で書くと、アプリ内に表示されます。" +
+    "Markdown（見出し・太字・リスト・表・コードブロック等）はアプリで描画されます。" +
+    "グラフを作る場合は ```chart コードブロックに {\"type\":\"bar|line|pie\",\"title\":\"題\",\"labels\":[...],\"data\":[...]} のJSONを書いてください。" +
+    "動くWebページや図を作る場合は ```artifact:html タイトル コードブロックに完全なHTMLを、SVG図は ```artifact:svg タイトル にSVGを書いてください。アプリ内でアーティファクトとして表示されます。" +
     (tonePrompt() ? "\n" + tonePrompt() : "") +
     (levelPrompt ? "\n" + levelPrompt : "");
   let userContent = injected || text;
