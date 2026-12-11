@@ -17,6 +17,11 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.webkit.ValueCallback;
+import android.webkit.JavascriptInterface;
+import android.speech.RecognizerIntent;
+import android.speech.tts.TextToSpeech;
+import java.util.ArrayList;
+import java.util.Locale;
 import android.widget.Toast;
 import android.widget.FrameLayout;
 
@@ -25,6 +30,9 @@ public class MainActivity extends Activity {
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
     private static final int FILE_CHOOSER_REQUEST = 1001;
+    private static final int VOICE_REQUEST = 1002;
+    private TextToSpeech tts;
+    private boolean ttsReady = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -142,6 +150,22 @@ public class MainActivity extends Activity {
             }
         });
 
+        webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
+        GenerationService.ensureChannels(this);
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1003);
+        }
+        tts = new TextToSpeech(this, new TextToSpeech.OnInitListener() {
+            @Override
+            public void onInit(int status) {
+                if (status == TextToSpeech.SUCCESS) {
+                    int r = tts.setLanguage(Locale.JAPANESE);
+                    ttsReady = r != TextToSpeech.LANG_MISSING_DATA
+                            && r != TextToSpeech.LANG_NOT_SUPPORTED;
+                }
+            }
+        });
+
         setContentView(root);
         root.requestApplyInsets();
 
@@ -175,6 +199,20 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == VOICE_REQUEST) {
+            if (resultCode == RESULT_OK && data != null) {
+                ArrayList<String> results =
+                        data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                if (results != null && !results.isEmpty()) {
+                    String text = results.get(0)
+                            .replace("\\", "\\\\").replace("'", "\\'")
+                            .replace("\n", " ");
+                    webView.evaluateJavascript(
+                            "window.onVoiceResult && window.onVoiceResult('" + text + "')", null);
+                }
+            }
+            return;
+        }
         if (requestCode == FILE_CHOOSER_REQUEST && filePathCallback != null) {
             Uri[] results = null;
             if (resultCode == RESULT_OK && data != null) {
@@ -190,6 +228,60 @@ public class MainActivity extends Activity {
             }
             filePathCallback.onReceiveValue(results);
             filePathCallback = null;
+        }
+    }
+
+    public class Bridge {
+        @JavascriptInterface
+        public void setGenerating(boolean generating) {
+            Intent intent = new Intent(MainActivity.this, GenerationService.class);
+            if (generating) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(intent);
+                } else {
+                    startService(intent);
+                }
+            } else {
+                stopService(intent);
+            }
+        }
+
+        @JavascriptInterface
+        public void notifyDone(String title, String body) {
+            GenerationService.notifyDone(MainActivity.this, title, body);
+        }
+
+        @JavascriptInterface
+        public void startVoiceInput() {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                    intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "ja-JP");
+                    intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "話してください");
+                    try {
+                        startActivityForResult(intent, VOICE_REQUEST);
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this,
+                                "音声入力を使えませんでした", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void speak(String text) {
+            if (ttsReady && tts != null && text != null && !text.isEmpty()) {
+                String clipped = text.length() > 3000 ? text.substring(0, 3000) : text;
+                tts.speak(clipped, TextToSpeech.QUEUE_FLUSH, null, "qwenfree-answer");
+            }
+        }
+
+        @JavascriptInterface
+        public void stopSpeak() {
+            if (tts != null) tts.stop();
         }
     }
 
@@ -222,6 +314,12 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (tts != null) {
+            tts.stop();
+            tts.shutdown();
+            tts = null;
+        }
+        stopService(new Intent(this, GenerationService.class));
         if (webView != null) {
             webView.stopLoading();
             webView.destroy();

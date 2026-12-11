@@ -328,6 +328,7 @@
         <button class="op-btn" id="attach-btn" type="button" title="画像・動画・ファイルを添付" aria-label="添付" style="font-size:18px; line-height:1; padding:4px 12px">+</button>
         <button class="op-btn" id="op-model" type="button">モデル<span class="op-state" id="op-model-state"></span></button>
         <button class="op-btn" id="op-thinklevel" type="button">思考レベル<span class="op-state" id="op-thinklevel-state">中</span></button>
+        <button class="op-btn" id="voice-btn" type="button">音声</button>
         <input type="file" id="file-input" multiple accept="image/*,video/*,*/*" hidden />
       </div>
     </div>
@@ -394,6 +395,11 @@
       </div>
       <button class="btn" id="reset-tuning" style="width:100%">生成・思考の調整をリセット</button>
 
+      <div class="switch-row">
+        <span>回答を読み上げる</span>
+        <label class="switch"><input type="checkbox" id="s-readaloud" /><span class="track"></span></label>
+      </div>
+
       <h3>口調</h3>
       <div class="field">
         <label>AIと起動時メッセージの口調</label>
@@ -438,7 +444,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.1";
+const APP_VERSION = "3.2";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -455,6 +461,7 @@ const defaults = {
   x: "",
   pixiv: "",
   tone: "standard",
+  readAloud: false,
   toneCustom: "",
   search: true
 };
@@ -490,6 +497,9 @@ let demoStopped = false;
 const SEND_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h15M13 5l7 7-7 7" stroke="#000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
 const STOP_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" fill="#000"/></svg>';
 function setSendMode(generating) {
+  if (window.AndroidBridge) {
+    try { AndroidBridge.setGenerating(!!generating); } catch (e) {}
+  }
   const btn = $("send");
   btn.disabled = false;
   btn.classList.toggle("stop", !!generating);
@@ -1037,6 +1047,18 @@ async function addFiles(fileList) {
   renderAttachPreview();
 }
 $("attach-btn").addEventListener("click", () => $("file-input").click());
+$("voice-btn").addEventListener("click", () => {
+  if (window.AndroidBridge) {
+    try { AndroidBridge.startVoiceInput(); return; } catch (e) {}
+  }
+  addBubble("ai", "音声入力はアプリ版でのみ使えます", true);
+});
+window.onVoiceResult = text => {
+  const input = $("input");
+  input.value = (input.value ? input.value + " " : "") + text;
+  input.dispatchEvent(new Event("input"));
+  input.focus();
+};
 $("file-input").addEventListener("change", e => {
   addFiles([...e.target.files]);
   e.target.value = "";
@@ -1208,6 +1230,14 @@ async function send() {
       history.push({ role: "user", content: text });
       history.push({ role: "assistant", content: contentText });
       if (bubble) addCopyButton(bubble, () => contentText);
+      if (window.AndroidBridge) {
+        if (document.visibilityState !== "visible") {
+          try { AndroidBridge.notifyDone("QwenFree", contentText.slice(0, 120)); } catch (e) {}
+        }
+        if (S.readAloud) {
+          try { AndroidBridge.speak(contentText.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")); } catch (e) {}
+        }
+      }
     }
     setStatus("接続OK・" + S.model + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
   } catch (e) {
@@ -1320,6 +1350,7 @@ function bindSettings() {
   $("s-topp").value = S.topp;
   $("s-predict").value = S.predict;
   $("s-repeat").value = S.repeat;
+  $("s-readaloud").checked = !!S.readAloud;
   $("s-tone").value = S.tone || "standard";
   $("s-tone-custom").value = S.toneCustom || "";
   $("s-x").value = S.x;
@@ -1475,6 +1506,10 @@ $("reset-tuning").addEventListener("click", () => {
   S.ctx = defaults.ctx; S.temp = defaults.temp; S.topp = defaults.topp;
   S.predict = defaults.predict; S.repeat = defaults.repeat;
   save(); bindSettings();
+});
+$("s-readaloud").addEventListener("change", e => {
+  S.readAloud = e.target.checked; save();
+  if (!S.readAloud && window.AndroidBridge) AndroidBridge.stopSpeak();
 });
 $("s-tone").addEventListener("change", e => { S.tone = e.target.value; save(); });
 $("s-tone-custom").addEventListener("input", e => { S.toneCustom = e.target.value.trim(); save(); });
