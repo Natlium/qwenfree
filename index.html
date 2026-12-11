@@ -399,6 +399,10 @@
         <input type="password" id="s-apikey" autocomplete="off" />
       </div>
       <div class="field">
+        <label>コネクトパスワード（入力するとAPIキーは不要・非表示）</label>
+        <input type="password" id="s-connect" autocomplete="off" placeholder="コネクトパスワード" />
+      </div>
+      <div class="field">
         <label>モデル</label>
         <div class="row2">
           <select id="s-model"></select>
@@ -513,12 +517,13 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "4.7";
+const APP_VERSION = "4.8";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "https://qwenfree-relay.natlium0000.workers.dev/v1",
   apiFormat: "openai",  // ollama / openai
   apikey: "",
+  connectPassword: "",
   model: "minimaxai/minimax-m3.1-flash",
   think: true,
   thinkLevel: "mid",    // none / low / mid / high
@@ -877,7 +882,8 @@ function openaiBase() {
 function headers(json) {
   const h = {};
   if (json) h["Content-Type"] = "application/json";
-  if (S.apikey) {
+  if (S.connectPassword) h["X-Connect-Password"] = S.connectPassword;
+  if (S.apikey && !S.connectPassword) {
     if (apiFormat() === "openai") h["Authorization"] = "Bearer " + S.apikey;
     else h["X-API-Key"] = S.apikey;
   }
@@ -1804,6 +1810,8 @@ function bindSettings() {
   $("s-url").value = S.url;
   $("s-apiformat").value = apiFormat();
   $("s-apikey").value = S.apikey;
+  $("s-connect").value = S.connectPassword || "";
+  $("s-apikey").closest(".field").style.display = S.connectPassword ? "none" : "";
   $("s-model-text").value = S.model;
   $("s-think").checked = !!S.think;
   $("s-ctx").value = S.ctx;
@@ -1837,6 +1845,7 @@ $("s-url").addEventListener("input", e => {
 });
 $("s-apiformat").addEventListener("change", e => { S.apiFormat = e.target.value; save(); });
 $("s-apikey").addEventListener("input", e => { S.apikey = e.target.value.trim(); save(); });
+$("s-connect").addEventListener("input", e => { S.connectPassword = e.target.value.trim(); save(); bindSettings(); });
 $("s-model").addEventListener("change", e => {
   S.model = e.target.value;
   $("s-model-text").value = S.model;
