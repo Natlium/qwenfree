@@ -505,7 +505,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "4.1";
+const APP_VERSION = "4.2";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -1936,11 +1936,6 @@ $("reset-tuning").addEventListener("click", () => {
   S.ctx = defaults.ctx; S.temp = defaults.temp; S.topp = defaults.topp;
   S.predict = defaults.predict; S.repeat = defaults.repeat;
   save(); bindSettings();
-renderMemoryList();
-if (history.length) {
-  for (const m of history) addBubble(m.role === "user" ? "user" : "ai", m.content);
-}
-setTimeout(() => { if (S.voiceName) applyVoice(S.voiceName); fillVoiceSelect(); }, 1500);
 });
 $("s-readaloud").addEventListener("change", e => {
   S.readAloud = e.target.checked; save();
@@ -2127,6 +2122,11 @@ async function startupGreeting() {
 
 buildThinkChoices();
 bindSettings();
+renderMemoryList();
+if (history.length) {
+  for (const m of history) addBubble(m.role === "user" ? "user" : "ai", m.content);
+}
+setTimeout(() => { if (S.voiceName) applyVoice(S.voiceName); fillVoiceSelect(); }, 1500);
 refreshModels(false);
 if (!history.length) startupGreeting();
 </script>
