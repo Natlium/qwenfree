@@ -438,7 +438,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.0";
+const APP_VERSION = "3.1";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -1514,19 +1514,28 @@ $("input").addEventListener("input", e => {
 
 /* ---------- 起動時の問いかけ（履歴には含めない） ---------- */
 const GREETING_FONTS = [
-  { family: '"Noto Serif JP", "Hiragino Mincho ProN", "Yu Mincho", serif', weight: "400", spacing: ".02em" },
-  { family: '"Noto Sans JP", "Hiragino Kaku Gothic ProN", sans-serif', weight: "800", spacing: "0" },
-  { family: 'monospace', weight: "400", spacing: ".08em" },
-  { family: '"sans-serif-condensed", "Noto Sans JP", sans-serif', weight: "600", spacing: ".04em" },
-  { family: '"sans-serif-light", "Noto Sans JP", sans-serif', weight: "300", spacing: ".12em" },
-  { family: 'serif', weight: "700", spacing: ".06em" },
-  { family: 'cursive, "Noto Serif JP", serif', weight: "400", spacing: ".02em" },
-  { family: '"sans-serif-black", "Noto Sans JP", sans-serif', weight: "900", spacing: "-.01em" }
+  { family: '"Noto Serif JP", serif', weight: "400", spacing: ".02em", style: "normal" },
+  { family: '"Noto Sans JP", sans-serif', weight: "800", spacing: "0", style: "normal" },
+  { family: 'monospace', weight: "400", spacing: ".08em", style: "normal" },
+  { family: '"sans-serif-condensed", sans-serif', weight: "600", spacing: ".04em", style: "normal" },
+  { family: '"sans-serif-light", sans-serif', weight: "300", spacing: ".12em", style: "normal" },
+  { family: 'serif', weight: "700", spacing: ".06em", style: "normal" },
+  { family: 'cursive, serif', weight: "400", spacing: ".02em", style: "normal" },
+  { family: '"sans-serif-black", sans-serif', weight: "900", spacing: "-.01em", style: "normal" },
+  { family: '"Noto Serif JP", serif', weight: "700", spacing: ".1em", style: "normal" },
+  { family: '"Noto Sans JP", sans-serif', weight: "300", spacing: ".18em", style: "normal" },
+  { family: 'monospace', weight: "700", spacing: "0", style: "normal" },
+  { family: '"sans-serif-condensed", sans-serif', weight: "300", spacing: ".14em", style: "normal" },
+  { family: 'serif', weight: "400", spacing: ".04em", style: "italic" },
+  { family: '"Noto Sans JP", sans-serif', weight: "600", spacing: ".02em", style: "italic" },
+  { family: 'fantasy, serif', weight: "400", spacing: ".06em", style: "normal" },
+  { family: '"sans-serif-medium", sans-serif', weight: "500", spacing: ".08em", style: "normal" }
 ];
 function applyGreetingFont(el, f) {
   el.style.fontFamily = f.family;
   el.style.fontWeight = f.weight;
   el.style.letterSpacing = f.spacing;
+  el.style.fontStyle = f.style || "normal";
 }
 let greetingFontTimer = null;
 let greetingDismissed = false;
@@ -1548,18 +1557,28 @@ function dismissGreeting() {
   setTimeout(() => row.remove(), 460);
 }
 function startGreetingFontCycle(el) {
-  let cur = Math.floor(Math.random() * GREETING_FONTS.length);
-  applyGreetingFont(el, GREETING_FONTS[cur]);
+  let bag = [];
+  let last = -1;
+  const nextIndex = () => {
+    if (!bag.length) {
+      bag = GREETING_FONTS.map((_, i) => i);
+      for (let i = bag.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [bag[i], bag[j]] = [bag[j], bag[i]];
+      }
+      if (bag[0] === last && bag.length > 1) [bag[0], bag[1]] = [bag[1], bag[0]];
+    }
+    last = bag.shift();
+    return last;
+  };
+  applyGreetingFont(el, GREETING_FONTS[nextIndex()]);
   stopGreetingFontCycle();
   greetingFontTimer = setInterval(() => {
     if (!document.contains(el)) { stopGreetingFontCycle(); return; }
     el.classList.add("fading");
     setTimeout(() => {
       if (!document.contains(el)) return;
-      let next = cur;
-      while (next === cur) next = Math.floor(Math.random() * GREETING_FONTS.length);
-      cur = next;
-      applyGreetingFont(el, GREETING_FONTS[cur]);
+      applyGreetingFont(el, GREETING_FONTS[nextIndex()]);
       el.classList.remove("fading");
     }, 460);
   }, 2800);
