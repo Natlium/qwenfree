@@ -517,7 +517,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "4.9";
+const APP_VERSION = "5.0";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "https://qwenfree-relay.natlium0000.workers.dev/v1",
@@ -550,6 +550,12 @@ try {
 } catch (e) {}
 if (!["none", "low", "mid", "high"].includes(S.thinkLevel)) S.thinkLevel = S.think ? "mid" : "none";
 S.think = S.thinkLevel !== "none";
+// 既定の接続先とモデルを自動設定（古い保存値からの移行）
+if (!S.url || S.url.includes("integrate.api.nvidia.com")) {
+  S.url = "https://qwenfree-relay.natlium0000.workers.dev/v1";
+  S.apiFormat = "openai";
+}
+if (!S.model || S.model === "qwen3.5:9b") S.model = "minimaxai/minimax-m3.1-flash";
 S.search = true; // 検索は常時ON
 if (!["ollama", "openai"].includes(S.apiFormat)) S.apiFormat = "ollama";
 function save() { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
