@@ -384,12 +384,14 @@
       <div style="color:#8a8a8a; font-size:12.5px;">チャットはいつもの画面で行います。@AI を付けるとAIが答えます。</div>
     </div>
   </div>
+  <div id="room-notice" style="display:none; text-align:center; padding:7px 12px; background:#101828; color:#bcd7ff; font-size:12.5px; border-bottom:1px solid #1e2a44;"></div>
   <main id="chat">
     <div class="empty" id="empty">
       <div class="big">QwenFree</div>
     </div>
   </main>
 
+  <div id="typing-indicator" style="display:none; padding:2px 18px; color:#8a8a8a; font-size:12px;"></div>
   <div id="composer">
     <div class="composer-box">
       <textarea id="input" rows="1" placeholder="メッセージを入力"></textarea>
@@ -556,7 +558,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "5.3";
+const APP_VERSION = "5.4";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "https://qwenfree-relay.natlium0000.workers.dev/v1",
@@ -2085,6 +2087,10 @@ $("input").addEventListener("keydown", e => {
   }
 });
 $("input").addEventListener("input", e => {
+  if (roomMode && Date.now() - typingSentAt > 2000) {
+    typingSentAt = Date.now();
+    postPresence(true);
+  }
   e.target.style.height = "auto";
   e.target.style.height = Math.min(128, e.target.scrollHeight) + "px";
 });
@@ -2287,6 +2293,46 @@ function addRoomBubble(m) {
   label.textContent = m.name;
   bubble.prepend(label);
 }
+let knownMembers = new Set(), typingSentAt = 0;
+function showRoomNotice(text) {
+  const el = $("room-notice");
+  el.textContent = text;
+  el.style.display = "";
+  clearTimeout(showRoomNotice.timer);
+  showRoomNotice.timer = setTimeout(() => { el.style.display = "none"; }, 5000);
+}
+async function postPresence(typing) {
+  if (!roomMode || !roomCode) return;
+  try {
+    await roomFetch("/room/" + encodeURIComponent(roomCode) + "/presence", {
+      method: "POST", body: JSON.stringify({ name: roomName, typing: !!typing })
+    });
+  } catch (e) {}
+}
+async function pollPresence() {
+  if (!roomMode || !roomCode) return;
+  try {
+    const data = await roomFetch("/room/" + encodeURIComponent(roomCode) + "/presence");
+    const members = data.members || {};
+    const now = Date.now();
+    for (const [name, info] of Object.entries(members)) {
+      if (name !== roomName && !knownMembers.has(name) && now - info.at < 15000) {
+        showRoomNotice(name + " が接続しました");
+      }
+      knownMembers.add(name);
+    }
+    const typing = Object.entries(members)
+      .filter(([name, info]) => name !== roomName && info.typing && now - info.at < 4000)
+      .map(([name]) => name);
+    const ind = $("typing-indicator");
+    if (typing.length) {
+      ind.textContent = typing.join("、") + " が書き込み中…";
+      ind.style.display = "";
+    } else {
+      ind.style.display = "none";
+    }
+  } catch (e) {}
+}
 async function pollRoom() {
   if (!roomMode || !roomCode) return;
   try {
@@ -2313,8 +2359,10 @@ async function enterRoom(code) {
   roomSeen = (data.messages || []).length;
   await fetchRoomMemory();
   renderRoomMemory();
+  knownMembers = new Set([roomName]);
+  await postPresence(false);
   clearInterval(roomTimer);
-  roomTimer = setInterval(pollRoom, 2000);
+  roomTimer = setInterval(() => { pollRoom(); pollPresence(); }, 2000);
   $("room-wrap").style.display = "none";
 }
 $("room-btn").addEventListener("click", () => { $("room-wrap").style.display = "flex"; });

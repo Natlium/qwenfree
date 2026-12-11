@@ -30,6 +30,25 @@ export default {
     }
     const url = new URL(request.url);
     // マルチユーザーチャット
+    const presMatch = url.pathname.match(/^\/room\/([^/]+)\/presence$/);
+    if (presMatch) {
+      const code = decodeURIComponent(presMatch[1]);
+      const members = JSON.parse((await env.ROOM_KV.get("pres:" + code)) || "{}");
+      if (request.method === "GET") {
+        return new Response(JSON.stringify({ members }), {
+          headers: { "Content-Type": "application/json", ...corsHeaders() },
+        });
+      }
+      if (request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const name = String(body.name || "名無し").slice(0, 30);
+        members[name] = { typing: !!body.typing, at: Date.now() };
+        await env.ROOM_KV.put("pres:" + code, JSON.stringify(members));
+        return new Response(JSON.stringify({ ok: true }), {
+          headers: { "Content-Type": "application/json", ...corsHeaders() },
+        });
+      }
+    }
     const memMatch = url.pathname.match(/^\/room\/([^/]+)\/memory$/);
     if (memMatch) {
       const code = decodeURIComponent(memMatch[1]);
