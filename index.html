@@ -162,7 +162,7 @@
   /* 入力欄と送信ボタンを含んだ細く丸いタイル */
   #composer {
     display: flex; align-items: flex-end; gap: 8px;
-    margin: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+    margin: 8px 10px calc(24px + env(safe-area-inset-bottom, 0px));
     padding: 5px 5px 5px 14px;
     border: 1px solid #3d3d3d; border-radius: 26px;
     background: linear-gradient(180deg, #1b1b1b 0%, #141414 100%);
@@ -416,7 +416,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "2.6";
+const APP_VERSION = "2.7";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",

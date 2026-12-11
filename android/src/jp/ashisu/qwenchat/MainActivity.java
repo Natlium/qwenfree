@@ -9,6 +9,7 @@ import android.os.Bundle;
 import android.os.Message;
 import android.view.View;
 import android.view.WindowInsets;
+import android.graphics.Insets;
 import android.view.Window;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -104,13 +105,21 @@ public class MainActivity extends Activity {
         webView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override
             public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
-                v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+                int left, top, right, bottom;
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+                    left = bars.left; top = bars.top; right = bars.right; bottom = bars.bottom;
+                } else {
+                    left = insets.getSystemWindowInsetLeft(); top = insets.getSystemWindowInsetTop();
+                    right = insets.getSystemWindowInsetRight(); bottom = insets.getSystemWindowInsetBottom();
+                }
+                v.setPadding(left, top, right, bottom);
                 return insets;
             }
         });
 
         setContentView(webView);
+        webView.requestApplyInsets();
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState);
