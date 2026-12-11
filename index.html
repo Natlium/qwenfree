@@ -492,7 +492,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.6";
+const APP_VERSION = "3.7";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -985,15 +985,24 @@ function addThinkTile(topic) {
     },
     append(t) {
       thinkRaw += t;
-      textEl.innerHTML = renderMarkdown(thinkRaw, true);
       chev.hidden = false;
-      // リアルタイムに何をしているかをラベルへ書き出す
-      const tail = thinkRaw.replace(/```[\s\S]*?(```|$)/g, " ")
-        .split(/[\n。]/).map(x => x.trim()).filter(Boolean).pop() || "";
-      if (tail && !finished) {
-        const short = tail.length > 26 ? tail.slice(0, 26) + "…" : tail;
-        baseLabel = short;
-        renderLabel();
+      // AIの思考内コマンド %%%%%%現在の作業%%%%%% で光るラベルを変更する
+      const cmds = [...thinkRaw.matchAll(/%%%%%%([^%]+)%%%%%%/g)];
+      const displayRaw = thinkRaw.replace(/%%%%%%[^%]*%%%%%%/g, "").replace(/%{2,}$/, "");
+      textEl.innerHTML = renderMarkdown(displayRaw, true);
+      if (!finished) {
+        if (cmds.length) {
+          baseLabel = cmds[cmds.length - 1][1].trim().slice(0, 40);
+          renderLabel();
+        } else {
+          // コマンドがない間は思考の最新の一文をリアルタイム表示
+          const tail = displayRaw.replace(/```[\s\S]*?(```|$)/g, " ")
+            .split(/[\n。]/).map(x => x.trim()).filter(Boolean).pop() || "";
+          if (tail) {
+            baseLabel = tail.length > 26 ? tail.slice(0, 26) + "…" : tail;
+            renderLabel();
+          }
+        }
       }
       body.scrollTop = body.scrollHeight;
     },
@@ -1002,7 +1011,7 @@ function addThinkTile(topic) {
       stopDots();
       wrap.classList.remove("live", "peek");
       wrap.classList.add("done");
-      if (thinkRaw) textEl.innerHTML = renderMarkdown(thinkRaw);
+      if (thinkRaw) textEl.innerHTML = renderMarkdown(thinkRaw.replace(/%%%%%%[^%]*%%%%%%/g, ""));
       label.textContent = stopped
         ? "停止しました"
         : thinkRaw
@@ -1543,6 +1552,7 @@ async function send() {
     "検索結果が渡されていない場合も「検索できない」と断言せず、最新情報が必要なら検索モードの利用を案内してよいです。" +
     "画像を送る場合は ![説明](画像URL) 形式、動画を送る場合は [説明](動画URL) 形式で書くと、アプリ内に表示されます。" +
     "Markdown（見出し・太字・リスト・表・コードブロック等）はアプリで描画されます。" +
+    "思考の中では、作業の段階が変わるたびに %%%%%%いま何をしているか%%%%%% の形式で現在の作業を短く宣言してください（例: %%%%%%ファイルを作成しています%%%%%%）。この宣言はアプリのステータス表示に使われます。本文（回答）には書かないでください。" +
     "グラフを作る場合は ```chart コードブロックに {\"type\":\"bar|line|pie\",\"title\":\"題\",\"labels\":[...],\"data\":[...]} のJSONを書いてください。" +
     "動くWebページや図を作る場合は ```artifact:html タイトル コードブロックに完全なHTMLを、SVG図は ```artifact:svg タイトル にSVGを書いてください。アプリ内でアーティファクトとして表示されます。" +
     (tonePrompt() ? "\n" + tonePrompt() : "") +
