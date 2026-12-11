@@ -483,7 +483,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.4";
+const APP_VERSION = "3.5";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -742,7 +742,8 @@ function renderMarkdown(src) {
     if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
       const ordered = /^\s*\d+[.)]\s+/.test(line);
       let items = "";
-      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) {
+      while (i < lines.length && /^\s*([-*+]|\d+[.)])\s+/.test(lines[i]) &&
+             /^\s*\d+[.)]\s+/.test(lines[i]) === ordered) {
         let item = lines[i].replace(/^\s*([-*+]|\d+[.)])\s+/, "");
         const task = item.match(/^\[( |x|X)\]\s+(.*)$/);
         if (task) {
