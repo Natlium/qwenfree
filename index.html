@@ -467,6 +467,19 @@
         <input type="text" id="s-tone-custom" placeholder="例: 昭和の刑事ドラマ風に話す" />
       </div>
 
+      <h3>メモリ</h3>
+      <div class="field">
+        <label>保存されたメモリ（会話をまたいで覚えています）</label>
+        <div id="memory-list" style="display:flex; flex-direction:column; gap:6px;"></div>
+      </div>
+      <div class="field">
+        <div class="row2">
+          <input type="text" id="memory-input" placeholder="覚えさせたいことを入力" />
+          <button class="btn" id="memory-add" style="flex:none">追加</button>
+        </div>
+      </div>
+      <button class="btn" id="memory-clear" style="width:100%">メモリを全て消す</button>
+
       <h3>アカウント</h3>
       <div class="field">
         <label>XアカウントID（@付きでも可）</label>
@@ -492,7 +505,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "4.0";
+const APP_VERSION = "4.1";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -541,6 +554,44 @@ function tonePrompt() {
 }
 
 let history = [];   // {role, content} 注入分は含めない
+const HISTORY_KEY = "qwenfree-history-v1";
+const MEMORY_KEY = "qwenfree-memory-v1";
+let memories = [];
+try { memories = JSON.parse(localStorage.getItem(MEMORY_KEY) || "[]"); } catch (e) {}
+try { history = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); } catch (e) {}
+function saveMemories() { try { localStorage.setItem(MEMORY_KEY, JSON.stringify(memories)); } catch (e) {} }
+function saveHistory() {
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(history.slice(-100))); } catch (e) {}
+}
+function addMemory(text) {
+  const t = String(text || "").trim();
+  if (!t || memories.includes(t)) return;
+  memories.push(t);
+  saveMemories();
+  renderMemoryList();
+}
+function renderMemoryList() {
+  const box = $("memory-list");
+  if (!box) return;
+  box.innerHTML = memories.length ? "" :
+    '<div style="color:#8a8a8a; font-size:12.5px;">まだメモリはありません。「覚えて」と言うか、AIが大事だと判断したことが保存されます。</div>';
+  memories.forEach((m, i) => {
+    const row = document.createElement("div");
+    row.style.cssText = "display:flex; gap:8px; align-items:center; background:#141414; border:1px solid #2c2c2c; border-radius:8px; padding:8px 10px;";
+    const span = document.createElement("span");
+    span.style.cssText = "flex:1; font-size:13px; word-break:break-word;";
+    span.textContent = m;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn";
+    del.style.flex = "none";
+    del.textContent = "消す";
+    del.addEventListener("click", () => { memories.splice(i, 1); saveMemories(); renderMemoryList(); });
+    row.appendChild(span);
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
 let sending = false;
 let activeController = null;
 let demoStopped = false;
@@ -1536,7 +1587,7 @@ async function send() {
     setSendMode(false);
     return;
   }
-  tile.setPhase(S.think ? "think" : "create");
+  tile.setPhase("think");
 
   const levelPrompt = {
     low: "思考は短く要点だけにしてください。回答も簡潔にまとめてください。",
@@ -1548,6 +1599,8 @@ async function send() {
     "検索結果が渡されていない場合も「検索できない」と断言せず、最新情報が必要なら検索モードの利用を案内してよいです。" +
     "画像を送る場合は ![説明](画像URL) 形式、動画を送る場合は [説明](動画URL) 形式で書くと、アプリ内に表示されます。" +
     "Markdown（見出し・太字・リスト・表・コードブロック等）はアプリで描画されます。" +
+    (memories.length ? "【保存されたメモリ】\n" + memories.map(m => "- " + m).join("\n") + "\n" : "") +
+    "ユーザーが覚えてほしいことや、今後も役立つ大事な情報があれば、回答の最後に [[memory: 内容]] と書いて保存してください（アプリが保存し、表示からは消えます）。" +
     "ステータス表示コマンド: %%%%%%\"title\"%%%%%% の形式で、titleの部分にいま何をしているかを短く入れて書くと、アプリのステータス表示がその文に変わります。作業の段階が変わるたびに、titleを今の作業に置き換えて書いてください。例: %%%%%%\"質問を確認しています\"%%%%%%、%%%%%%\"ファイルを作成しています\"%%%%%%。titleという文字そのものや、同じ文の繰り返しは避け、今の作業に合わせて毎回変えてください。" +
     "グラフを作る場合は ```chart コードブロックに {\"type\":\"bar|line|pie\",\"title\":\"題\",\"labels\":[...],\"data\":[...]} のJSONを書いてください。" +
     "動くWebページや図を作る場合は ```artifact:html タイトル コードブロックに完全なHTMLを、SVG図は ```artifact:svg タイトル にSVGを書いてください。アプリ内でアーティファクトとして表示されます。" +
@@ -1577,7 +1630,7 @@ async function send() {
       model: S.model,
       signal: activeController.signal,
       messages,
-      think: !!S.think,
+      think: true,
       onThink: t => {
         thinkText += t;
         tile.append(t);
@@ -1590,7 +1643,9 @@ async function send() {
         rawContent += c;
         const cmds = [...rawContent.matchAll(/%%%%%%([^%]+)%%%%%%/g)];
         if (cmds.length) tile.setCommand(cmds[cmds.length - 1][1]);
-        contentText = rawContent.replace(/%%%%%%[^%]*%%%%%%/g, "").replace(/%{2,}$/, "").trim();
+        for (const mm of rawContent.matchAll(/\[\[memory:\s*([^\]]+)\]\]/g)) addMemory(mm[1]);
+        contentText = rawContent.replace(/%%%%%%[^%]*%%%%%%/g, "")
+          .replace(/\[\[memory:[^\]]*\]\]/g, "").replace(/%{2,}$/, "").trim();
         if (!bubble) { bubble = addBubble("ai", ""); fade = makeFadeStream(bubble); }
         bubble.innerHTML = renderMarkdown(contentText, true);
       }
@@ -1601,6 +1656,7 @@ async function send() {
     } else {
       history.push({ role: "user", content: text });
       history.push({ role: "assistant", content: contentText });
+      saveHistory();
       if (bubble) addCopyButton(bubble, () => contentText);
       if (window.AndroidBridge) {
         if (document.visibilityState !== "visible") {
@@ -1618,6 +1674,7 @@ async function send() {
       if (contentText) {
         history.push({ role: "user", content: text });
         history.push({ role: "assistant", content: contentText });
+      saveHistory();
         if (bubble) addCopyButton(bubble, () => contentText);
       }
       setStatus("停止しました", "");
@@ -1879,11 +1936,24 @@ $("reset-tuning").addEventListener("click", () => {
   S.ctx = defaults.ctx; S.temp = defaults.temp; S.topp = defaults.topp;
   S.predict = defaults.predict; S.repeat = defaults.repeat;
   save(); bindSettings();
+renderMemoryList();
+if (history.length) {
+  for (const m of history) addBubble(m.role === "user" ? "user" : "ai", m.content);
+}
 setTimeout(() => { if (S.voiceName) applyVoice(S.voiceName); fillVoiceSelect(); }, 1500);
 });
 $("s-readaloud").addEventListener("change", e => {
   S.readAloud = e.target.checked; save();
   if (!S.readAloud && window.AndroidBridge) AndroidBridge.stopSpeak();
+});
+$("memory-add").addEventListener("click", () => {
+  addMemory($("memory-input").value);
+  $("memory-input").value = "";
+});
+$("memory-clear").addEventListener("click", () => {
+  memories = [];
+  saveMemories();
+  renderMemoryList();
 });
 $("s-tone").addEventListener("change", e => { S.tone = e.target.value; save(); });
 $("s-tone-custom").addEventListener("input", e => { S.toneCustom = e.target.value.trim(); save(); });
@@ -1895,6 +1965,7 @@ $("test-btn").addEventListener("click", () => refreshModels(true));
 $("settings-btn").addEventListener("click", () => {
   $("settings-wrap").classList.add("open");
   fillVoiceSelect();
+  renderMemoryList();
   refreshModels(false);
 });
 $("settings-close").addEventListener("click", () => $("settings-wrap").classList.remove("open"));
@@ -1904,6 +1975,7 @@ $("settings-wrap").addEventListener("click", e => {
 $("clear-btn").addEventListener("click", () => {
   stopGreetingFontCycle();
   history = [];
+  saveHistory();
   $("chat").innerHTML = '<div class="empty" id="empty"><div class="big">QwenFree</div>履歴を消したよ。</div>';
   startupGreeting();
 });
@@ -2056,7 +2128,7 @@ async function startupGreeting() {
 buildThinkChoices();
 bindSettings();
 refreshModels(false);
-startupGreeting();
+if (!history.length) startupGreeting();
 </script>
 </body>
 </html>
