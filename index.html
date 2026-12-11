@@ -513,7 +513,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "4.4";
+const APP_VERSION = "4.5";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -958,7 +958,6 @@ function addBubble(role, text, isError) {
   row.appendChild(b);
   appendToChat(row);
   if (text && !isError) addCopyButton(b, () => text);
-  scrollChat();
   return b;
 }
 /* ストリーミング表示: チャンクごとにspanを追加し、透明からフェードインさせる。
@@ -1009,6 +1008,11 @@ function addThinkTile(topic) {
   const chev = wrap.querySelector(".chev");
   const body = wrap.querySelector(".think-body");
   const textEl = wrap.querySelector(".think-body > div");
+  let thinkFollow = true;
+  body.addEventListener("scroll", () => {
+    const dist = body.scrollHeight - body.scrollTop - body.clientHeight;
+    thinkFollow = dist <= 24;
+  });
   const seenIcons = new Set();
   let baseLabel = topic + "について考えています";
   let thinkRaw = "";
@@ -1028,7 +1032,6 @@ function addThinkTile(topic) {
   chev.addEventListener("click", e => { e.stopPropagation(); toggleDetail(); });
   wrap.querySelector(".think-head").addEventListener("click", toggleDetail);
   startDots();
-  scrollChat();
   return {
     setPhase(phase) {
       if (finished) return;
@@ -1039,7 +1042,6 @@ function addThinkTile(topic) {
       }[phase] || baseLabel;
       dots = 2;
       startDots();
-      scrollChat();
     },
     setSearchCount(n) {
       const el = wrap.querySelector(".search-count");
@@ -1061,7 +1063,6 @@ function addThinkTile(topic) {
       el.setAttribute("aria-label", title || def.label);
       el.innerHTML = def.svg;
       iconLog.appendChild(el);
-      scrollChat();
     },
     append(t) {
       thinkRaw += t;
@@ -1075,9 +1076,11 @@ function addThinkTile(topic) {
         baseLabel = cmds[cmds.length - 1][1].trim().replace(/^["\u201c]|["\u201d]$/g, "").slice(0, 40);
         renderLabel();
       }
-      body.scrollTop = body.scrollHeight;
+      if (thinkFollow) body.scrollTop = body.scrollHeight;
     },
     finish(seconds, stopped) {
+      const spacer = document.getElementById("scroll-spacer");
+      if (spacer) spacer.style.height = "96px";
       finished = true;
       stopDots();
       wrap.classList.remove("live", "peek");
@@ -1089,7 +1092,6 @@ function addThinkTile(topic) {
           ? "思考過程（" + seconds + "秒）"
           : topic + "を作成しました";
       if (!manual) wrap.classList.remove("open");
-      scrollChat();
     },
     remove() { stopDots(); wrap.remove(); }
   };
@@ -1192,7 +1194,6 @@ function addSearchCard(results, note, q) {
   }
   card.innerHTML = html;
   $("chat").appendChild(card);
-  scrollChat();
 }
 
 /* ---------- モデル一覧・接続テスト ---------- */
@@ -1785,7 +1786,6 @@ async function runDemo() {
       "思考の中身は「⇓」を押せば後から開いて読めます。";
     await streamDemoText(answerText, t => {
       fade.push(t);
-      scrollChat();
     }, 42);
     fade.flush();
     await sleep(300);
