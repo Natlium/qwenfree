@@ -11,7 +11,8 @@
 //   コネクトパスワードを送らない場合は、利用者自身のAPIキーをそのまま中継します。
 
 const UPSTREAM = "https://integrate.api.nvidia.com";
-const rooms = new Map(); // ルームコード -> [{name, text, at}]（Worker再起動で消える）
+const rooms = new Map();
+const roomMemories = new Map(); // ルームコード -> [知識] // ルームコード -> [{name, text, at}]（Worker再起動で消える）
 
 function corsHeaders() {
   return {
@@ -29,6 +30,28 @@ export default {
     }
     const url = new URL(request.url);
     // マルチユーザーチャット
+    const memMatch = url.pathname.match(/^\/room\/([^/]+)\/memory$/);
+    if (memMatch) {
+      const code = decodeURIComponent(memMatch[1]);
+      if (!roomMemories.has(code)) roomMemories.set(code, []);
+      const mem = roomMemories.get(code);
+      if (request.method === "GET") {
+        return new Response(JSON.stringify({ memory: mem }), {
+          headers: { "Content-Type": "application/json", ...corsHeaders() },
+        });
+      }
+      if (request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        if (body.add) {
+          const v = String(body.add).slice(0, 500);
+          if (v && !mem.includes(v)) mem.push(v);
+        }
+        if (typeof body.remove === "number") mem.splice(body.remove, 1);
+        return new Response(JSON.stringify({ ok: true, memory: mem }), {
+          headers: { "Content-Type": "application/json", ...corsHeaders() },
+        });
+      }
+    }
     const roomMatch = url.pathname.match(/^\/room\/([^/]+)\/messages$/);
     if (roomMatch) {
       const code = decodeURIComponent(roomMatch[1]);
