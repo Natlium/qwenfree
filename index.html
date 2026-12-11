@@ -1,0 +1,1402 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<link rel="icon" href="data:," />
+<title>QwenFree</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body {
+    font-family: "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Noto Sans JP", "Yu Gothic UI", system-ui, sans-serif;
+    background:
+      radial-gradient(900px 500px at 10% -10%, #1a1a1a 0%, transparent 60%),
+      radial-gradient(800px 600px at 95% 110%, #101010 0%, transparent 55%),
+      #000000;
+    color: #f2f2f2;
+    -webkit-font-smoothing: antialiased;
+  }
+  #app {
+    max-width: 520px; margin: 0 auto; height: 100dvh;
+    display: flex; flex-direction: column;
+    background: linear-gradient(180deg, #060606 0%, #000000 100%);
+    border-left: 1px solid #262626; border-right: 1px solid #262626;
+    position: relative;
+  }
+  header {
+    display: flex; align-items: center; gap: 10px;
+    padding: 14px 16px 12px;
+    border-bottom: 1px solid #1f1f1f;
+    background: rgba(10, 10, 10, .88); backdrop-filter: blur(8px);
+    z-index: 5;
+  }
+  header .logo { font-size: 20px; font-weight: 800; letter-spacing: .01em; font-family: "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif; }
+  header .logo .free { color: #93a5e8; }
+  #status { flex: 1; font-size: 12px; color: #a3a3a3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: #666666; margin-right: 6px; vertical-align: 1px; }
+  #status.ok .dot { background: #2ee6a8; box-shadow: 0 0 8px #2ee6a8aa; }
+  #status.err .dot { background: #ff6b81; }
+  .icon-btn { font-family: inherit;
+    height: 38px; padding: 0 12px; border-radius: 2px; border: 1px solid #333333;
+    background: #141414; color: #e5e5e5; font-size: 13px; font-weight: 700; cursor: pointer; flex: none;
+  }
+  .icon-btn:hover { background: #202020; }
+
+  #chat { flex: 1; overflow-y: auto; padding: 18px 14px 10px; scroll-behavior: smooth; }
+  .empty { text-align: left; color: #8a8a8a; margin-top: 22vh; line-height: 1.9; font-size: 14px; }
+  .empty .big { font-size: 30px; font-weight: 800; color: #c9c9c9; letter-spacing: .02em; }
+  .row { display: flex; margin: 10px 0; }
+  .row.user { justify-content: flex-end; }
+  .bubble {
+    max-width: 86%; padding: 11px 14px; border-radius: 2px;
+    font-size: 15px; line-height: 1.75; white-space: pre-wrap; word-break: break-word;
+  }
+  .row.user .bubble { background: linear-gradient(135deg, #333333, #1c1c1c); color: #fff; border-radius: 50px; }
+  /* AIの生成チャットは枠なし: 背景に直接テキスト表示 */
+  .row.ai .bubble { background: none; border: none; max-width: 96%; padding: 6px 2px; font-weight: 600; font-family: Impact, "Arial Black", "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif; letter-spacing: .02em; }
+  .row.ai .bubble.error { background: none; border: none; color: #ff8fa3; }
+  /* 起動時の問いかけ: 枠なし、背景に直接文字だけ。フォントがランダムに切り替わる */
+  .greeting {
+    max-width: 92%; padding: 6px 2px; background: none; border: none;
+    font-size: 21px; line-height: 1.7; color: #e5e5e5;
+    white-space: pre-wrap; word-break: break-word;
+    transition: opacity .45s ease;
+  }
+  .greeting.greeting-loading { color: #8a8a8a; font-size: 15px; }
+  .greeting.fading { opacity: 0; }
+  .bubble a { color: #9fd8ff; }
+  .row { animation: row-in .3s ease; }
+  @keyframes row-in { from { opacity: 0; transform: translateY(6px); } }
+  /* AIテキストのフェードイン: 届いたかたまりごとに透明から少しずつ濃くなる */
+  .fade-chunk { animation: chunk-fade .9s ease-out both; }
+  @keyframes chunk-fade { from { opacity: 0; } to { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .fade-chunk { animation: none; } }
+
+  /* 思考ステータス: タイル（枠）はなし。折り畳み式は保ち、文字自体が幻想的な青・赤・緑のグラデーション */
+  .think {
+    max-width: 96%; margin: 10px 0 2px;
+    animation: row-in .3s ease;
+  }
+  .think-inner { position: relative; }
+  .think-head {
+    display: flex; align-items: center; gap: 8px; width: 100%;
+    padding: 4px 2px; background: none; border: none; cursor: pointer;
+    font-size: 13.5px; font-weight: 700; text-align: left;
+    font-family: inherit;
+  }
+  .think-label {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: #eaf6ff;
+  }
+  /* 生成中: 青・赤・緑のグラデーションが文字の中を流れ、幻想的に発光する */
+  .think.live .think-label {
+    background-image: linear-gradient(90deg,
+      #38b6ff 0%, #6ee7ff 12%, #ff4d6d 32%, #ff2e4d 45%,
+      #2ee6a8 65%, #7CFC9A 78%, #38b6ff 100%);
+    background-size: 220% 100%;
+    -webkit-background-clip: text; background-clip: text;
+    color: transparent; -webkit-text-fill-color: transparent;
+    -webkit-text-stroke: .3px rgba(255, 255, 255, .35);
+    filter:
+      drop-shadow(0 0 3px rgba(70, 170, 255, .85))
+      drop-shadow(0 0 9px rgba(255, 60, 90, .45))
+      drop-shadow(0 0 16px rgba(40, 230, 160, .40));
+    animation: status-gradient-flow 3.2s linear infinite, status-glow 2.6s ease-in-out infinite;
+  }
+  @keyframes status-gradient-flow {
+    from { background-position: 0% 50%; }
+    to { background-position: 220% 50%; }
+  }
+  @keyframes status-glow {
+    0%, 100% { filter: drop-shadow(0 0 2px rgba(70,170,255,.75)) drop-shadow(0 0 7px rgba(255,60,90,.38)) drop-shadow(0 0 12px rgba(40,230,160,.32)); }
+    50% { filter: drop-shadow(0 0 4px rgba(110,205,255,1)) drop-shadow(0 0 13px rgba(255,60,90,.60)) drop-shadow(0 0 24px rgba(40,230,160,.55)); }
+  }
+  /* 生成完了: グラデーションをやめ、落ち着いた単色に戻す */
+  .think.done .think-label {
+    background: none; animation: none; filter: none;
+    color: #cfe9ff; -webkit-text-fill-color: #cfe9ff;
+    -webkit-text-stroke: .35px rgba(110, 190, 255, .55);
+    text-shadow: 0 0 2px rgba(140,205,255,.7), 0 0 8px rgba(60,145,255,.45), 0 0 18px rgba(35,95,255,.30);
+  }
+  @media (prefers-reduced-motion: reduce) { .think.live .think-label { animation: none; } }
+  /* 検索したアイコンログ: ステータス文字の右端に順に蓄積 */
+  .icon-log { margin-left: auto; display: flex; align-items: center; gap: 5px; flex: none; }
+  .src-icon {
+    width: 21px; height: 21px; border: none; border-radius: 2px;
+    background: none; display: grid; place-items: center; flex: none;
+    animation: src-pop .35s ease;
+  }
+  .src-icon svg { display: block; }
+  @keyframes src-pop { from { opacity: 0; transform: translateX(6px) scale(.7); } }
+  .think-head .chev {
+    background: none; border: none; padding: 2px 0 2px 4px; cursor: pointer;
+    color: #8fc9ff; font-size: 16px; line-height: 1; font-weight: 700; font-family: inherit; flex: none;
+    text-shadow: 0 0 6px rgba(70, 160, 255, .6);
+    transition: transform .3s ease;
+  }
+  .think.open .think-head .chev { transform: rotate(180deg); }
+  .think-body {
+    max-height: 0; overflow: hidden; transition: max-height .35s ease;
+    color: #bdbdbd; font-size: 13px; line-height: 1.7; white-space: pre-wrap; word-break: break-word;
+  }
+  .think.open .think-body { max-height: 280px; overflow-y: auto; }
+  .think.peek .think-body { max-height: 72px; overflow-y: auto; }
+  .think-body > div { padding: 4px 2px 8px; }
+
+  /* 検索カード */
+  .search-card {
+    max-width: 92%; margin: 10px 0 2px; padding: 10px 12px;
+    background: #0d0d0d; border: 1px solid #2e2e2e; border-radius: 2px;
+    font-size: 13px; line-height: 1.65;
+  }
+  .search-card .sc-head { color: #d0d0d0; font-weight: 700; margin-bottom: 6px; }
+  .search-card .sc-note { color: #ffb9c9; margin-bottom: 6px; }
+  .search-card a { color: #9fd8ff; text-decoration: none; display: block; padding: 3px 0; word-break: break-word; }
+  .search-card a:hover { text-decoration: underline; }
+  .search-card .snippet { color: #999999; font-size: 12px; margin: 0 0 6px; }
+
+  /* 入力欄と送信ボタンを含んだ細く丸いタイル */
+  #composer {
+    display: flex; align-items: flex-end; gap: 8px;
+    margin: 8px 10px calc(10px + env(safe-area-inset-bottom, 0px));
+    padding: 5px 5px 5px 14px;
+    border: 1px solid #3d3d3d; border-radius: 26px;
+    background: linear-gradient(180deg, #1b1b1b 0%, #141414 100%);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .6), inset 0 1px 0 rgba(255, 255, 255, .06);
+  }
+  #composer:focus-within {
+    border-color: #5b6ee1;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .6), 0 0 0 3px rgba(91, 110, 225, .18), inset 0 1px 0 rgba(255, 255, 255, .06);
+  }
+  .composer-box {
+    flex: 1; min-width: 0;
+    border: none; border-radius: 0; background: transparent;
+    padding: 0;
+  }
+  #input {
+    display: block; width: 100%; min-height: 32px; max-height: 128px; resize: none;
+    overflow-y: auto;
+    border: none; background: transparent;
+    color: #f2f2f2; padding: 6px 4px 2px; font-size: 15px; line-height: 1.6;
+    font-family: inherit; outline: none;
+    scrollbar-width: thin; scrollbar-color: #444444 transparent;
+  }
+  #input::-webkit-scrollbar { width: 5px; }
+  #input::-webkit-scrollbar-thumb { background: #444444; border-radius: 5px; }
+  .composer-bar {
+    display: flex; align-items: center; gap: 4px;
+  }
+  /* 枠なし折りたたみボタン（文字のみ） */
+  #fold-btn {
+    background: none; border: none; padding: 4px 6px 5px; cursor: pointer;
+    color: #a3a3a3; font-size: 13px; font-weight: 700; font-family: inherit;
+    display: flex; align-items: center; gap: 5px;
+  }
+  #fold-btn:hover { color: #f2f2f2; }
+  #fold-btn svg { transition: transform .25s; }
+  #fold-btn[aria-expanded="true"] svg { transform: rotate(180deg); }
+  /* 折りたたみ操作列 */
+  #composer-ops {
+    max-height: 0; overflow: hidden; transition: max-height .3s ease;
+  }
+  #composer-ops.open { max-height: 260px; }
+  .ops-row {
+    display: flex; align-items: center; gap: 6px; padding: 4px 2px 2px;
+    flex-wrap: wrap;
+  }
+  .op-btn {
+    background: none; border: none; padding: 7px 8px; cursor: pointer;
+    color: #a3a3a3; font-size: 13px; font-weight: 700; font-family: inherit;
+    border-radius: 2px;
+  }
+  .op-btn:hover { color: #f2f2f2; }
+  .op-btn.on { color: #2ee6a8; }
+  .op-btn:disabled { opacity: .4; cursor: default; }
+  .op-btn .op-state { font-weight: 400; margin-left: 4px; }
+  #op-model-state { display: inline-block; max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+  .op-panel { display: none; padding: 2px 2px 6px; }
+  .op-panel.open { display: block; }
+  .op-panel .op-note { color: #999999; font-size: 12.5px; line-height: 1.6; padding: 4px 8px; }
+  .op-choices { display: flex; flex-wrap: wrap; gap: 2px; }
+  .op-choice {
+    background: none; border: none; padding: 7px 10px; cursor: pointer;
+    color: #a3a3a3; font-size: 13px; font-weight: 700; font-family: inherit; border-radius: 2px;
+    max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .op-choice:hover { color: #f2f2f2; }
+  .op-choice.on { color: #2ee6a8; }
+  #send {
+    flex: none; width: 40px; height: 40px; padding: 0; border-radius: 50%; border: none;
+    background: #f2f2f2; color: #000;
+    display: flex; align-items: center; justify-content: center;
+    font-family: inherit; cursor: pointer;
+  }
+  #send svg { display: block; }
+  #send:disabled { opacity: .45; cursor: default; }
+  #send.stop { background: #f2f2f2; }
+  #send.stop:active { transform: scale(.94); }
+
+  /* 設定パネル */
+  #settings-wrap {
+    position: absolute; inset: 0; z-index: 20; display: none;
+    background: rgba(0, 0, 0, .72); backdrop-filter: blur(3px);
+  }
+  #settings-wrap.open { display: block; }
+  #settings {
+    position: absolute; left: 0; right: 0; bottom: 0; max-height: 92dvh; overflow-y: auto;
+    background: #0a0a0a; border-top: 1px solid #333333; border-radius: 2px 2px 0 0;
+    padding: 18px 18px calc(22px + env(safe-area-inset-bottom, 0px));
+    animation: rise .28s ease;
+  }
+  @keyframes rise { from { transform: translateY(40px); opacity: .4; } }
+  #settings h2 { margin: 0 0 4px; font-size: 18px; }
+  #settings h3 { margin: 22px 0 10px; font-size: 13px; color: #93a5e8; letter-spacing: .06em; }
+  .field { margin: 12px 0; }
+  .field label { display: flex; justify-content: space-between; font-size: 13.5px; color: #d9d9d9; margin-bottom: 6px; }
+  .field label .val { color: #8ff5d2; font-variant-numeric: tabular-nums; font-weight: 700; }
+  .field input[type="text"], .field input[type="password"], .field input[type="number"], .field select {
+    width: 100%; padding: 11px 12px; border-radius: 2px; border: 1px solid #333333;
+    background: #050505; color: #f2f2f2; font-size: 14.5px; font-family: inherit; outline: none;
+  }
+  .field input[type="range"] { width: 100%; accent-color: #5b6ee1; height: 28px; }
+  .field .row2 { display: flex; gap: 8px; }
+  .field .row2 > * { flex: 1; }
+  .btn {
+    padding: 11px 16px; border-radius: 2px; border: 1px solid #333333;
+    background: #1a1a1a; color: #eeeeee; font-size: 14px; font-weight: 700; cursor: pointer; font-family: inherit;
+  }
+  .btn.primary { background: #f2f2f2; color: #000; border: none; }
+  .btn:active { transform: scale(.98); }
+  .switch-row { display: flex; align-items: center; justify-content: space-between; padding: 6px 0; font-size: 14.5px; }
+  .switch { position: relative; width: 52px; height: 30px; flex: none; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .switch .track {
+    position: absolute; inset: 0; border-radius: 2px; background: #262626; transition: .2s; cursor: pointer;
+  }
+  .switch .track::after {
+    content: ""; position: absolute; width: 24px; height: 24px; border-radius: 2px;
+    background: #c9c9c9; top: 3px; left: 3px; transition: .2s;
+  }
+  .switch input:checked + .track { background: linear-gradient(135deg, #0f5132, #1d7a6e); }
+  .switch input:checked + .track::after { transform: translateX(22px); background: #eafff6; }
+  #test-result, #update-result { font-size: 13px; margin-top: 8px; min-height: 18px; color: #a3a3a3; }
+  #update-result a { color: #7dd3fc; }
+  #test-result.ok { color: #2ee6a8; }
+  #test-result.err { color: #ff8fa3; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="logo">Qwen<span class="free">Free</span></div>
+    <div id="status"><span class="dot"></span><span id="status-text">未接続</span></div>
+    <button class="icon-btn" id="clear-btn" title="履歴クリア">消去</button>
+    <button class="icon-btn" id="settings-btn" title="設定">設定</button>
+  </header>
+
+  <main id="chat">
+    <div class="empty" id="empty">
+      <div class="big">QwenFree</div>
+    </div>
+  </main>
+
+  <div id="composer">
+    <div class="composer-box">
+      <textarea id="input" rows="1" placeholder="メッセージを入力"></textarea>
+      <div id="composer-ops">
+        <div class="ops-row">
+          <button class="op-btn" id="op-search" type="button">検索<span class="op-state" id="op-search-state">OFF</span></button>
+          <button class="op-btn" id="op-model" type="button">モデル<span class="op-state" id="op-model-state"></span></button>
+          <button class="op-btn" id="op-thinklevel" type="button">思考レベル<span class="op-state" id="op-thinklevel-state">中</span></button>
+          <button class="op-btn" id="op-settings" type="button">設定</button>
+          <button class="op-btn" id="op-demo" type="button">生成デモ</button>
+          <button class="op-btn" id="op-clear" type="button">履歴消去</button>
+        </div>
+        <div class="op-panel" id="op-model-panel"></div>
+        <div class="op-panel" id="op-think-panel">
+          <div class="op-choices" id="op-think-choices"></div>
+        </div>
+      </div>
+      <div class="composer-bar">
+        <button id="fold-btn" type="button" aria-expanded="false" aria-controls="composer-ops">操作<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 15l7-7 7 7" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/></svg></button>
+      </div>
+    </div>
+    <button id="send" title="送信" aria-label="送信"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h15M13 5l7 7-7 7" stroke="#000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/></svg></button>
+  </div>
+
+  <div id="settings-wrap">
+    <section id="settings" aria-label="設定">
+      <h2>設定</h2>
+      <h3>接続</h3>
+      <div class="field">
+        <label>接続先URL</label>
+        <input type="text" id="s-url" placeholder="https://example.com または https://integrate.api.nvidia.com/v1" />
+      </div>
+      <div class="field">
+        <label>API形式</label>
+        <select id="s-apiformat">
+          <option value="ollama">Ollama（PCのQwenFree用）</option>
+          <option value="openai">OpenAI互換（NVIDIA NIM等）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>APIキー（空なら送らない）</label>
+        <input type="password" id="s-apikey" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label>モデル</label>
+        <div class="row2">
+          <select id="s-model"></select>
+          <button class="btn" id="refresh-models" style="flex:none">一覧取得</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>モデル名（手入力）</label>
+        <input type="text" id="s-model-text" placeholder="qwen3.5:9b" />
+      </div>
+      <button class="btn primary" id="test-btn" style="width:100%">接続テスト</button>
+      <div id="test-result"></div>
+
+      <h3>生成・思考の調整</h3>
+      <div class="switch-row">
+        <span>検索モード（送信前にWeb検索）</span>
+        <label class="switch"><input type="checkbox" id="s-search" /><span class="track"></span></label>
+      </div>
+      <div class="switch-row">
+        <span>思考する（ステータスを表示）</span>
+        <label class="switch"><input type="checkbox" id="s-think" /><span class="track"></span></label>
+      </div>
+      <div class="field">
+        <label>コンテキスト数 <span class="val" id="v-ctx"></span></label>
+        <input type="range" id="s-ctx" min="1024" max="65536" step="512" />
+      </div>
+      <div class="field">
+        <label>温度 temperature <span class="val" id="v-temp"></span></label>
+        <input type="range" id="s-temp" min="0" max="2" step="0.05" />
+      </div>
+      <div class="field">
+        <label>top_p <span class="val" id="v-topp"></span></label>
+        <input type="range" id="s-topp" min="0" max="1" step="0.01" />
+      </div>
+      <div class="field">
+        <label>最大生成トークン <span class="val" id="v-predict"></span></label>
+        <input type="range" id="s-predict" min="0" max="8192" step="256" />
+      </div>
+      <div class="field">
+        <label>repeat_penalty <span class="val" id="v-repeat"></span></label>
+        <input type="range" id="s-repeat" min="1" max="1.5" step="0.01" />
+      </div>
+
+      <h3>アカウント</h3>
+      <div class="field">
+        <label>XアカウントID（@付きでも可）</label>
+        <input type="text" id="s-x" placeholder="@example" />
+      </div>
+      <div class="field">
+        <label>pixivアカウントID（数字ID）</label>
+        <input type="text" id="s-pixiv" placeholder="12345678" />
+      </div>
+
+      <h3>アプリ</h3>
+      <div class="field">
+        <label>現在のバージョン <span class="val" id="app-version"></span></label>
+      </div>
+      <button class="btn" id="update-btn" style="width:100%">更新を確認</button>
+      <div id="update-result"></div>
+
+      <button class="btn primary" id="settings-close" style="width:100%; margin-top:18px">閉じる</button>
+    </section>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const APP_VERSION = "2.5";
+const LS_KEY = "qwenfree-settings-v1";
+const defaults = {
+  url: "",
+  apiFormat: "ollama",  // ollama / openai
+  apikey: "",
+  model: "qwen3.5:9b",
+  think: true,
+  thinkLevel: "mid",    // none / low / mid / high
+  ctx: 4096,
+  temp: 0.7,
+  topp: 0.95,
+  predict: 0,           // 0 = 無制限(-1)
+  repeat: 1.0,
+  x: "",
+  pixiv: "",
+  search: false
+};
+let S = Object.assign({}, defaults);
+try {
+  const stored = JSON.parse(localStorage.getItem(LS_KEY) || "{}");
+  Object.assign(S, stored);
+  if (!("thinkLevel" in stored)) S.thinkLevel = S.think ? "mid" : "none";
+} catch (e) {}
+if (!["none", "low", "mid", "high"].includes(S.thinkLevel)) S.thinkLevel = S.think ? "mid" : "none";
+S.think = S.thinkLevel !== "none";
+if (!["ollama", "openai"].includes(S.apiFormat)) S.apiFormat = "ollama";
+function save() { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
+
+let history = [];   // {role, content} 注入分は含めない
+let sending = false;
+let activeController = null;
+let demoStopped = false;
+const SEND_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h15M13 5l7 7-7 7" stroke="#000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/></svg>';
+const STOP_SVG = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" fill="#000"/></svg>';
+function setSendMode(generating) {
+  const btn = $("send");
+  btn.disabled = false;
+  btn.classList.toggle("stop", !!generating);
+  btn.innerHTML = generating ? STOP_SVG : SEND_SVG;
+  btn.title = generating ? "停止" : "送信";
+  btn.setAttribute("aria-label", generating ? "停止" : "送信");
+}
+function stopGeneration() {
+  demoStopped = true;
+  if (activeController) activeController.abort();
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function linkify(s) {
+  return esc(s).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
+}
+function baseUrl() { return (S.url || "").trim().replace(/\/+$/, ""); }
+/* 接続先URLからAPI形式を自動判定（NVIDIA NIM / 末尾が /v1 ならOpenAI互換） */
+function detectApiFormat(url) {
+  const u = (url || "").trim().replace(/\/+$/, "");
+  if (/integrate\.api\.nvidia\.com/i.test(u)) return "openai";
+  if (/\/v1$/i.test(u) || /\/v1\/chat\/completions$/i.test(u)) return "openai";
+  return null;
+}
+function apiFormat() { return detectApiFormat(S.url) || S.apiFormat || "ollama"; }
+/* OpenAI互換のベースURL（.../v1 まで。/chat/completions 付きや /v1 無しNVIDIA URLも補正） */
+function openaiBase() {
+  let u = baseUrl().replace(/\/chat\/completions$/i, "");
+  if (/integrate\.api\.nvidia\.com/i.test(u) && !/\/v1$/i.test(u)) u += "/v1";
+  return u;
+}
+function headers(json) {
+  const h = {};
+  if (json) h["Content-Type"] = "application/json";
+  if (S.apikey) {
+    if (apiFormat() === "openai") h["Authorization"] = "Bearer " + S.apikey;
+    else h["X-API-Key"] = S.apikey;
+  }
+  return h;
+}
+/* エラー応答の要約（HTTPステータス＋本文。キーは含めない） */
+async function errorSummary(res) {
+  let body = "";
+  try { body = await res.text(); } catch (e) {}
+  let msg = body.slice(0, 200);
+  try {
+    const d = JSON.parse(body);
+    msg = (d.error && (d.error.message || d.error)) || d.message || d.detail || msg;
+    if (typeof msg !== "string") msg = JSON.stringify(msg).slice(0, 200);
+  } catch (e) {}
+  if (res.status === 401) return "APIキーが違います（設定を確認してください）";
+  return "HTTP " + res.status + (msg ? " " + msg : "");
+}
+function setStatus(text, cls) {
+  $("status-text").textContent = text;
+  $("status").className = cls || "";
+}
+function scrollChat() {
+  const c = $("chat");
+  c.scrollTop = c.scrollHeight;
+}
+function addBubble(role, text, isError) {
+  $("empty")?.remove();
+  const row = document.createElement("div");
+  row.className = "row " + role;
+  const b = document.createElement("div");
+  b.className = "bubble" + (isError ? " error" : "");
+  b.innerHTML = linkify(text);
+  row.appendChild(b);
+  $("chat").appendChild(row);
+  scrollChat();
+  return b;
+}
+/* ストリーミング表示: チャンクごとにspanを追加し、透明からフェードインさせる。
+   末尾の未完成URLはリンクが割れないよう次チャンクまで保留する。 */
+function makeFadeStream(bubble) {
+  let full = "", rendered = 0;
+  function emit(end) {
+    if (end <= rendered) return;
+    const span = document.createElement("span");
+    span.className = "fade-chunk";
+    span.innerHTML = linkify(full.slice(rendered, end));
+    bubble.appendChild(span);
+    rendered = end;
+  }
+  return {
+    push(chunk) {
+      full += chunk;
+      let end = full.length;
+      const m = full.slice(rendered).match(/https?:\/\/[^\s]*$/);
+      if (m) end = full.length - m[0].length;
+      emit(end);
+    },
+    flush() { emit(full.length); }
+  };
+}
+
+/* ---------- 生成ステータス（枠なし・青赤緑グラデーション文字＋アイコンログ＋畳める思考詳細） ---------- */
+function topicFrom(text) {
+  let t = String(text || "").replace(/\s+/g, " ").trim();
+  t = t.split(/[。．.!！?？\n]/)[0].trim();
+  for (let i = 0; i < 3; i++) {
+    t = t.replace(/(について|を教えてください|を教えて|を見せてください|を見せて|とは何ですか|とは|って何|ですか|ください|してほしい|して|教えて|見せて|探して|調べて|を|は)$/u, "").trim();
+  }
+  if (!t) t = "回答";
+  return t.length > 16 ? t.slice(0, 16) + "…" : t;
+}
+const SOURCE_ICONS = {
+  bing: { label: "Bing", svg: '<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3v15.2c0 1 .8 1.8 1.8 1.8 3.4 0 7.2-1.5 9.4-3.6.5-.5.8-1.1.8-1.9 0-1-.7-1.8-1.7-2l-2.6-.6 2.9-2.2c.5-.4.8-.9.8-1.5 0-1.1-1-2-2.1-1.8L9.5 7.6V4.6C9.5 3.7 8.8 3 7.9 3H6z" fill="#2ee6a8"/></svg>' },
+  duckduckgo: { label: "DuckDuckGo", svg: '<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="#ff8a5c" stroke-width="2"/><circle cx="10" cy="10" r="1.6" fill="#f2f2f2"/><path d="M13 12.5h6l-3.2 3H13z" fill="#ffb35c"/></svg>' },
+  x: { label: "X", svg: '<svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 3h4.2l4 5.6L17.4 3H20l-6.2 7.4L20.4 21h-4.2l-4.4-6.1L6.4 21H3.8l6.7-8L4 3z" fill="#f2f2f2"/></svg>' },
+  pixiv: { label: "pixiv", svg: '<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 21V4.5C7 3.7 7.7 3 8.5 3h4.2c3.5 0 5.8 2.1 5.8 5.2 0 3.2-2.4 5.3-6 5.3H10V21H7zm3-10h2.3c1.8 0 2.9-.9 2.9-2.8S14.1 5.4 12.3 5.4H10V11z" fill="#5ea8ff"/></svg>' },
+  web: { label: "Web", svg: '<svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="#9fd8ff" stroke-width="2"/><path d="M3.5 12h17M12 3.5c2.4 2.3 3.6 5.2 3.6 8.5S14.4 18.2 12 20.5c-2.4-2.3-3.6-5.2-3.6-8.5S9.6 5.8 12 3.5z" fill="none" stroke="#9fd8ff" stroke-width="1.6"/></svg>' }
+};
+function addThinkTile(topic) {
+  $("empty")?.remove();
+  const wrap = document.createElement("div");
+  wrap.className = "think live";
+  wrap.innerHTML =
+    '<div class="think-inner">' +
+      '<div class="think-head"><span class="think-label"></span>' +
+      '<span class="icon-log" aria-label="検索した情報源"></span>' +
+      '<button class="chev" type="button" hidden aria-label="思考の詳細を開閉">⇓</button></div>' +
+      '<div class="think-body"><div></div></div>' +
+    '</div>';
+  $("chat").appendChild(wrap);
+  const label = wrap.querySelector(".think-label");
+  const iconLog = wrap.querySelector(".icon-log");
+  const chev = wrap.querySelector(".chev");
+  const body = wrap.querySelector(".think-body");
+  const textEl = wrap.querySelector(".think-body > div");
+  const seenIcons = new Set();
+  let baseLabel = topic + "について考えています";
+  let dots = 2, timer = null, manual = false, finished = false;
+  function renderLabel() { label.textContent = baseLabel + "。".repeat(dots); }
+  function startDots() {
+    renderLabel();
+    if (timer) return;
+    timer = setInterval(() => { dots = dots >= 3 ? 1 : dots + 1; renderLabel(); }, 450);
+  }
+  function stopDots() { if (timer) { clearInterval(timer); timer = null; } }
+  function toggleDetail() {
+    if (chev.hidden) return;
+    manual = true;
+    wrap.classList.toggle("open");
+  }
+  chev.addEventListener("click", e => { e.stopPropagation(); toggleDetail(); });
+  wrap.querySelector(".think-head").addEventListener("click", toggleDetail);
+  startDots();
+  scrollChat();
+  return {
+    setPhase(phase) {
+      if (finished) return;
+      baseLabel = {
+        search: topic + "を検索しています",
+        think: topic + "について考えています",
+        create: topic + "を作成しています"
+      }[phase] || baseLabel;
+      dots = 2;
+      startDots();
+      scrollChat();
+    },
+    addIcon(kind, title) {
+      const key = kind + ":" + (title || "");
+      if (seenIcons.has(key)) return;
+      seenIcons.add(key);
+      const def = SOURCE_ICONS[kind] || SOURCE_ICONS.web;
+      const el = document.createElement("span");
+      el.className = "src-icon";
+      el.title = title || def.label;
+      el.setAttribute("aria-label", title || def.label);
+      el.innerHTML = def.svg;
+      iconLog.appendChild(el);
+      scrollChat();
+    },
+    append(t) {
+      textEl.textContent += t;
+      chev.hidden = false;
+      body.scrollTop = body.scrollHeight;
+      scrollChat();
+    },
+    finish(seconds, stopped) {
+      finished = true;
+      stopDots();
+      wrap.classList.remove("live", "peek");
+      wrap.classList.add("done");
+      label.textContent = stopped
+        ? "停止しました"
+        : textEl.textContent
+          ? "思考過程（" + seconds + "秒）"
+          : topic + "を作成しました";
+      if (!manual) wrap.classList.remove("open");
+      scrollChat();
+    },
+    remove() { stopDots(); wrap.remove(); }
+  };
+}
+
+/* ---------- 検索 ---------- */
+async function fetchBing(q, signal) {
+  const url = "https://www.bing.com/search?format=rss&q=" + encodeURIComponent(q);
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error("Bing HTTP " + res.status);
+  const xml = new DOMParser().parseFromString(await res.text(), "text/xml");
+  const items = [...xml.querySelectorAll("item")].slice(0, 10).map(it => ({
+    title: it.querySelector("title")?.textContent || "",
+    link: it.querySelector("link")?.textContent || "",
+    snippet: it.querySelector("description")?.textContent || ""
+  })).filter(x => x.link);
+  if (!items.length) throw new Error("Bing結果0件");
+  return items;
+}
+async function fetchDuckDuckGo(q, signal) {
+  const url = "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(q);
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error("DuckDuckGo HTTP " + res.status);
+  const doc = new DOMParser().parseFromString(await res.text(), "text/html");
+  const items = [...doc.querySelectorAll(".result")].slice(0, 10).map(r => {
+    const a = r.querySelector(".result__a");
+    let link = a ? a.getAttribute("href") || "" : "";
+    try {
+      const u = new URL(link, "https://duckduckgo.com");
+      link = u.searchParams.get("uddg") || u.href;
+    } catch (e) {}
+    return {
+      title: a ? a.textContent.trim() : "",
+      link,
+      snippet: (r.querySelector(".result__snippet")?.textContent || "").trim()
+    };
+  }).filter(x => x.link && /^https?:/.test(x.link));
+  if (!items.length) throw new Error("DuckDuckGo結果0件");
+  return items;
+}
+/* 検索結果をプロンプト注入用に整形する: HTMLタグ・余分な空白・
+   ナビゲーション的な断片を除去し、タイトル/要約/URLの短い構造にする */
+function cleanSearchText(s, max) {
+  let t = String(s || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/https?:\/\/\S+/g, " ");
+  // ナビゲーション・定型文の断片を落とす
+  t = t.split(/[|｜・\n]/).map(x => x.trim()).filter(x =>
+    x.length > 1 &&
+    !/^(skip to|menu|home|login|sign in|sign up|cookie|privacy|terms|ホーム|ログイン|新規登録|メニュー|プライバシー|利用規約|サイトマップ|お問い合わせ)$/i.test(x)
+  ).join(" ");
+  t = t.replace(/\s+/g, " ").trim();
+  if (max && t.length > max) t = t.slice(0, max).trim() + "…";
+  return t;
+}
+function formatSearchResults(results) {
+  return results.map((r, i) => {
+    const title = cleanSearchText(r.title, 120) || "(タイトルなし)";
+    const snippet = cleanSearchText(r.snippet, 240);
+    return "[" + (i + 1) + "] " + title +
+      (snippet ? "\n要約: " + snippet : "") +
+      "\nURL: " + r.link;
+  }).join("\n\n");
+}
+function siteLinks(q) {
+  const e = encodeURIComponent(q);
+  const links = [
+    ["X 検索（人気）", "https://x.com/search?q=" + e + "&src=typed_query&f=top"],
+    ["X 検索（最新）", "https://x.com/search?q=" + e + "&src=typed_query&f=live"],
+    ["X 検索（メディア）", "https://x.com/search?q=" + e + "&src=typed_query&f=media"],
+    ["pixiv タグ検索", "https://www.pixiv.net/tags/" + e],
+    ["pixiv キーワード検索", "https://www.pixiv.net/search.php?s_mode=s_tag&word=" + e]
+  ];
+  const x = (S.x || "").replace(/^@/, "").trim();
+  const px = (S.pixiv || "").replace(/^@/, "").trim();
+  if (x) links.push(["X プロフィール: @" + x, "https://x.com/" + encodeURIComponent(x)]);
+  if (px) links.push(["pixiv プロフィール: " + px, "https://www.pixiv.net/users/" + encodeURIComponent(px)]);
+  return links;
+}
+function addSearchCard(results, note, q) {
+  $("empty")?.remove();
+  const card = document.createElement("div");
+  card.className = "search-card";
+  let html = '<div class="sc-head">検索結果</div>';
+  if (note) html += '<div class="sc-note">' + esc(note) + "</div>";
+  for (const r of results) {
+    html += '<a href="' + esc(r.link) + '" target="_blank" rel="noopener">' + esc(r.title || r.link) + "</a>";
+    if (r.snippet) html += '<p class="snippet">' + esc(r.snippet) + "</p>";
+  }
+  for (const [label, url] of siteLinks(q)) {
+    html += '<a href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(label) + "</a>";
+  }
+  card.innerHTML = html;
+  $("chat").appendChild(card);
+  scrollChat();
+}
+
+/* ---------- モデル一覧・接続テスト ---------- */
+async function fetchModels() {
+  if (apiFormat() === "openai") {
+    const res = await fetch(openaiBase() + "/models", { headers: headers(false) });
+    if (!res.ok) throw new Error(await errorSummary(res));
+    const data = await res.json();
+    return (data.data || []).map(m => m.id).filter(Boolean);
+  }
+  const res = await fetch(baseUrl() + "/api/tags", { headers: headers(false) });
+  if (!res.ok) throw new Error(await errorSummary(res));
+  const data = await res.json();
+  return (data.models || []).map(m => m.name);
+}
+
+/* チャットストリーミング共通経路。
+   Ollama: POST /api/chat のNDJSON（message.thinking / message.content）
+   OpenAI互換: POST /chat/completions のSSE（delta.reasoning_content / delta.content） */
+async function streamChat(opts) {
+  const { model, messages, think, onThink, onContent, signal } = opts;
+  const temperature = opts.temperature != null ? opts.temperature : S.temp;
+  const maxTokens = opts.maxTokens != null ? opts.maxTokens : (S.predict > 0 ? S.predict : 0);
+  let res;
+  if (apiFormat() === "openai") {
+    const body = { model, messages, stream: true, temperature, top_p: S.topp };
+    if (maxTokens > 0) body.max_tokens = maxTokens;
+    res = await fetch(openaiBase() + "/chat/completions", {
+      method: "POST", headers: headers(true), signal, body: JSON.stringify(body)
+    });
+  } else {
+    res = await fetch(baseUrl() + "/api/chat", {
+      method: "POST", headers: headers(true), signal,
+      body: JSON.stringify({
+        model, think: !!think, stream: true,
+        options: {
+          num_ctx: S.ctx, temperature, top_p: S.topp,
+          num_predict: maxTokens > 0 ? maxTokens : -1,
+          repeat_penalty: S.repeat
+        },
+        messages
+      })
+    });
+  }
+  if (!res.ok) throw new Error(await errorSummary(res));
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  const handleDelta = (thinkChunk, contentChunk) => {
+    if (thinkChunk && think && onThink) onThink(thinkChunk);
+    if (contentChunk && onContent) onContent(contentChunk);
+  };
+  const handleLine = line => {
+    line = line.trim();
+    if (!line) return;
+    if (apiFormat() === "openai") {
+      if (!line.startsWith("data:")) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") return;
+      let d;
+      try { d = JSON.parse(payload); } catch (e) { return; }
+      if (d.error) throw new Error((d.error && d.error.message) || String(d.error));
+      const delta = ((d.choices || [])[0] || {}).delta || {};
+      let content = delta.content || "";
+      if (Array.isArray(content)) content = content.map(p => (p && p.text) || "").join("");
+      handleDelta(delta.reasoning_content || delta.reasoning || "", content);
+    } else {
+      let d;
+      try { d = JSON.parse(line); } catch (e) { return; }
+      if (d.error) throw new Error(d.error);
+      const m = d.message || {};
+      handleDelta(m.thinking || "", m.content || "");
+    }
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      handleLine(line);
+    }
+  }
+  if (buf.trim()) handleLine(buf);
+}
+function fillModelSelect(names) {
+  const sel = $("s-model");
+  sel.innerHTML = "";
+  for (const n of names) {
+    const o = document.createElement("option");
+    o.value = n; o.textContent = n;
+    sel.appendChild(o);
+  }
+  if (names.includes(S.model)) sel.value = S.model;
+  else if (names.length) { /* 手入力優先、選択は表示のみ */ }
+}
+async function refreshModels(showResult) {
+  const tr = $("test-result");
+  try {
+    const names = await fetchModels();
+    fillModelSelect(names);
+    setStatus("接続OK・" + S.model + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
+    if (showResult) { tr.textContent = "接続OK（モデル" + names.length + "件）"; tr.className = "ok"; }
+    return true;
+  } catch (e) {
+    setStatus("接続失敗", "err");
+    if (showResult) { tr.textContent = "接続失敗: " + e.message; tr.className = "err"; }
+    return false;
+  }
+}
+
+/* ---------- 送信 ---------- */
+async function send() {
+  if (sending) return;
+  const input = $("input");
+  const text = input.value.trim();
+  if (!text) return;
+  dismissGreeting();
+  sending = true;
+  demoStopped = false;
+  activeController = new AbortController();
+  setSendMode(true);
+  input.value = "";
+  input.style.height = "auto";
+  addBubble("user", text);
+
+  // 生成ステータス（要約表示）。検索・思考・作成のフェーズで文言が切り替わる
+  const tile = addThinkTile(topicFrom(text));
+  const t0 = Date.now();
+
+  // 検索モード: 試行した情報源のアイコンは、取得成否によらず右端に蓄積する
+  let injected = null;
+  if (S.search) {
+    tile.setPhase("search");
+    const results = [];
+    const seenLinks = new Set();
+    const errors = [];
+    const addResults = items => {
+      for (const r of items) {
+        if (!seenLinks.has(r.link)) { seenLinks.add(r.link); results.push(r); }
+      }
+    };
+    tile.addIcon("bing");
+    try {
+      addResults(await fetchBing(text, activeController.signal));
+    } catch (e) {
+      if (!activeController.signal.aborted) errors.push(e.message);
+    }
+    tile.addIcon("duckduckgo");
+    try {
+      addResults(await fetchDuckDuckGo(text, activeController.signal));
+    } catch (e) {
+      if (!activeController.signal.aborted) errors.push(e.message);
+    }
+    // X/pixivのサイト内検索リンク生成
+    tile.addIcon("x");
+    tile.addIcon("pixiv");
+    const top = results.slice(0, 10);
+    const hosts = [...new Set(top.map(r => {
+      try { return new URL(r.link).hostname; } catch (e) { return ""; }
+    }).filter(Boolean))].slice(0, 5);
+    for (const h of hosts) tile.addIcon("web", h);
+    if (top.length) {
+      addSearchCard(top, "", text);
+      injected =
+        "以下はアプリがWeb検索して取得した結果である。あなたは検索済みの情報を渡されているので「検索できない」とは言わないこと。" +
+        "結果をそのまま貼り付けず、自分の言葉で要約・統合して答えること。タイトルや要約の文面をそのまま並べる回答は禁止。" +
+        "出典URLは必要な箇所にだけ添えること。検索結果にないことは推測と明記すること。" +
+        "成人向けの話題は成人の架空キャラのみ扱い、未成年・幼く見えるキャラ・実在人物は除外してください。\n\n" +
+        "【検索結果】\n" + formatSearchResults(top) +
+        "\n\n【質問】\n" + text;
+    } else {
+      addSearchCard([], "検索取得に失敗したため、検索なしで送信します（" + errors.join(" / ") + "）", text);
+      injected =
+        "アプリがWeb検索を試みたが、今回は結果を取得できなかった。「検索できない」とは言わず、" +
+        "知っている範囲で答え、最新情報は確認できていないことを明記すること。\n\n【質問】\n" + text;
+    }
+  }
+  if (activeController.signal.aborted) {
+    tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)), true);
+    sending = false;
+    activeController = null;
+    setSendMode(false);
+    return;
+  }
+  tile.setPhase(S.think ? "think" : "create");
+
+  const levelPrompt = {
+    low: "思考は短く要点だけにしてください。回答も簡潔にまとめてください。",
+    high: "じっくり深く考えてください。複数の観点から検討し、根拠や注意点まで丁寧に答えてください。"
+  }[S.thinkLevel];
+  const systemPrompt =
+    "あなたはQwenFreeというAIです。このアプリには検索モードがあり、ユーザーがONにすればアプリがWeb検索した結果が渡されます。" +
+    "検索結果が渡された場合は「検索できない」と言わず、結果をそのまま貼り付けずに自分の言葉で要約・統合して答えてください。" +
+    "検索結果が渡されていない場合も「検索できない」と断言せず、最新情報が必要なら検索モードの利用を案内してよいです。" +
+    (levelPrompt ? "\n" + levelPrompt : "");
+  const messages = [{ role: "system", content: systemPrompt }]
+    .concat(history, [{ role: "user", content: injected || text }]);
+  let thinkText = "", contentText = "", bubble = null, fade = null, thinkDone = false;
+
+  try {
+    await streamChat({
+      model: S.model,
+      signal: activeController.signal,
+      messages,
+      think: !!S.think,
+      onThink: t => {
+        thinkText += t;
+        tile.append(t);
+      },
+      onContent: c => {
+        if (!thinkDone) {
+          thinkDone = true;
+          tile.setPhase("create");
+        }
+        contentText += c;
+        if (!bubble) { bubble = addBubble("ai", ""); fade = makeFadeStream(bubble); }
+        fade.push(c);
+        scrollChat();
+      }
+    });
+    tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)));
+    if (!contentText) {
+      addBubble("ai", "（回答が空でした）", true);
+    } else {
+      history.push({ role: "user", content: text });
+      history.push({ role: "assistant", content: contentText });
+    }
+    setStatus("接続OK・" + S.model + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
+  } catch (e) {
+    if (activeController && activeController.signal.aborted) {
+      tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)), true);
+      if (contentText) {
+        history.push({ role: "user", content: text });
+        history.push({ role: "assistant", content: contentText });
+      }
+      setStatus("停止しました", "");
+    } else {
+      tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)));
+      addBubble("ai", "エラー: " + e.message, true);
+      setStatus("接続失敗", "err");
+    }
+  } finally {
+    fade?.flush();
+    sending = false;
+    activeController = null;
+    setSendMode(false);
+    input.focus();
+  }
+}
+
+/* ---------- 生成デモ（サーバー接続なし、履歴に含めない） ---------- */
+let demoRunning = false;
+const sleep = async ms => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (demoStopped) return;
+    await new Promise(r => setTimeout(r, Math.min(50, end - Date.now())));
+  }
+};
+async function streamDemoText(text, onChunk, baseDelay) {
+  let i = 0;
+  while (i < text.length && !demoStopped) {
+    const n = 2 + Math.floor(Math.random() * 4);
+    onChunk(text.slice(i, i + n));
+    i += n;
+    await sleep(baseDelay + Math.random() * baseDelay);
+  }
+}
+async function runDemo() {
+  if (demoRunning || sending) return;
+  demoRunning = true;
+  demoStopped = false;
+  setSendMode(true);
+  const btn = $("op-demo");
+  btn.disabled = true;
+  dismissGreeting();
+  let tile = null;
+  const t0 = Date.now();
+  try {
+    addBubble("user", "生成中のアニメーションを見せて");
+    await sleep(450);
+    tile = addThinkTile(topicFrom("生成中のアニメーション"));
+    // 検索フェーズ: アイコンログが右端に順に蓄積していく
+    tile.setPhase("search");
+    for (const kind of ["bing", "duckduckgo", "x", "pixiv", "web"]) {
+      if (demoStopped) break;
+      tile.addIcon(kind);
+      await sleep(520);
+    }
+    await sleep(450);
+    // 思考フェーズ: 要約ステータスのみ表示し、思考本文は詳細の中に流れる
+    tile.setPhase("think");
+    const thinkText =
+      "生成中の見せ方を確認する。まず要約ステータスが現れて、検索した情報源のアイコンが右端に並んでいく。" +
+      "思考の文章そのものは表に出さず、⇓を開いたときだけ読めるように畳んでおく。" +
+      "考えがまとまったら回答が枠なしでストリーミング表示される。" +
+      "最後にステータスは「思考過程（N秒）」へ畳まれて、アイコンログと回答が残る。";
+    await streamDemoText(thinkText, t => tile.append(t), 55);
+    await sleep(350);
+    // 作成フェーズ
+    tile.setPhase("create");
+    const bubble = addBubble("ai", "");
+   
+    const fade = makeFadeStream(bubble);
+    const answerText =
+      "これが新しい生成中の表示です。AIの回答は枠なしで背景に直接現れます。" +
+      "生成中は「〇〇を検索しています。。」「〇〇について考えています。。」「〇〇を作成しています。。」と" +
+      "要約したステータスだけが出て、検索した情報源のアイコンが右端に順に並んでいきます。" +
+      "思考の中身は「⇓」を押せば後から開いて読めます。";
+    await streamDemoText(answerText, t => {
+      fade.push(t);
+      scrollChat();
+    }, 42);
+    fade.flush();
+    await sleep(300);
+    tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)), demoStopped);
+  } finally {
+    if (demoStopped && tile) tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)), true);
+    demoRunning = false;
+    demoStopped = false;
+    btn.disabled = false;
+    setSendMode(false);
+  }
+}
+
+/* ---------- 設定UI ---------- */
+function bindSettings() {
+  $("s-url").value = S.url;
+  $("s-apiformat").value = apiFormat();
+  $("s-apikey").value = S.apikey;
+  $("s-model-text").value = S.model;
+  $("s-search").checked = !!S.search;
+  $("s-think").checked = !!S.think;
+  $("s-ctx").value = S.ctx;
+  $("s-temp").value = S.temp;
+  $("s-topp").value = S.topp;
+  $("s-predict").value = S.predict;
+  $("s-repeat").value = S.repeat;
+  $("s-x").value = S.x;
+  $("s-pixiv").value = S.pixiv;
+  $("app-version").textContent = "v" + APP_VERSION;
+  updateVals();
+  syncOps();
+}
+function updateVals() {
+  $("v-ctx").textContent = S.ctx;
+  $("v-temp").textContent = Number(S.temp).toFixed(2);
+  $("v-topp").textContent = Number(S.topp).toFixed(2);
+  $("v-predict").textContent = S.predict > 0 ? S.predict : "無制限";
+  $("v-repeat").textContent = Number(S.repeat).toFixed(2);
+}
+$("s-url").addEventListener("input", e => {
+  S.url = e.target.value.trim();
+  const detected = detectApiFormat(S.url);
+  if (detected) { S.apiFormat = detected; $("s-apiformat").value = detected; }
+  save();
+});
+$("s-apiformat").addEventListener("change", e => { S.apiFormat = e.target.value; save(); });
+$("s-apikey").addEventListener("input", e => { S.apikey = e.target.value.trim(); save(); });
+$("s-model").addEventListener("change", e => {
+  S.model = e.target.value;
+  $("s-model-text").value = S.model;
+  save(); syncOps();
+});
+$("s-model-text").addEventListener("input", e => { S.model = e.target.value.trim(); save(); syncOps(); });
+$("s-search").addEventListener("change", e => { S.search = e.target.checked; save(); syncOps(); });
+$("s-think").addEventListener("change", e => {
+  S.thinkLevel = e.target.checked ? (S.thinkLevel === "none" ? "mid" : S.thinkLevel) : "none";
+  S.think = S.thinkLevel !== "none";
+  save(); syncOps();
+});
+
+/* ---------- 更新確認（GitHub Releases） ---------- */
+function compareVersions(a, b) {
+  const pa = String(a).replace(/^v/, "").split(".").map(n => parseInt(n, 10) || 0);
+  const pb = String(b).replace(/^v/, "").split(".").map(n => parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+  }
+  return 0;
+}
+$("update-btn").addEventListener("click", async () => {
+  const box = $("update-result");
+  box.textContent = "確認中…";
+  try {
+    const res = await fetch("https://api.github.com/repos/Natlium/qwenfree/releases/latest", {
+      headers: { "Accept": "application/vnd.github+json" }
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const rel = await res.json();
+    const latest = String(rel.tag_name || "").replace(/^v/, "");
+    if (!latest) throw new Error("バージョン情報を取得できませんでした");
+    if (compareVersions(latest, APP_VERSION) > 0) {
+      const apk = (rel.assets || []).find(a => /\.apk$/i.test(a.name || ""));
+      const url = apk ? apk.browser_download_url : rel.html_url;
+      box.innerHTML = "新しいバージョン v" + esc(latest) + " があります。" +
+        ' <a href="' + esc(url) + '" target="_blank" rel="noopener">ダウンロード</a>';
+    } else {
+      box.textContent = "最新です（v" + APP_VERSION + "）";
+    }
+  } catch (e) {
+    box.textContent = "更新確認に失敗しました: " + e.message;
+  }
+});
+
+/* ---------- 入力欄内の折りたたみ操作 ---------- */
+const THINK_LEVELS = [["none", "なし"], ["low", "低"], ["mid", "中"], ["high", "高"]];
+function thinkLevelLabel() {
+  const f = THINK_LEVELS.find(([v]) => v === S.thinkLevel);
+  return f ? f[1] : "中";
+}
+function syncOps() {
+  $("op-search").classList.toggle("on", !!S.search);
+  $("op-search-state").textContent = S.search ? "ON" : "OFF";
+  $("op-model-state").textContent = S.model || "未選択";
+  $("op-model").title = "モデル: " + (S.model || "未選択");
+  $("op-thinklevel").classList.toggle("on", S.thinkLevel !== "none");
+  $("op-thinklevel-state").textContent = thinkLevelLabel();
+  $("s-search").checked = !!S.search;
+  $("s-think").checked = S.thinkLevel !== "none";
+  for (const b of $("op-think-choices").children) {
+    b.classList.toggle("on", b.dataset.level === S.thinkLevel);
+  }
+}
+function toggleOpPanel(id) {
+  for (const pid of ["op-model-panel", "op-think-panel"]) {
+    $(pid).classList.toggle("open", pid === id && !$(pid).classList.contains("open"));
+  }
+}
+async function openModelPanel() {
+  const panel = $("op-model-panel");
+  const wasOpen = panel.classList.contains("open");
+  toggleOpPanel("op-model-panel");
+  if (wasOpen) return;
+  panel.innerHTML = '<div class="op-note">モデル一覧を取得中…（現在: ' + esc(S.model || "未選択") + "）</div>";
+  try {
+    const names = await fetchModels();
+    fillModelSelect(names);
+    if (!names.length) throw new Error("モデルがありません");
+    panel.innerHTML = "";
+    const box = document.createElement("div");
+    box.className = "op-choices";
+    for (const n of names) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "op-choice" + (n === S.model ? " on" : "");
+      b.textContent = n;
+      b.title = n;
+      b.addEventListener("click", () => {
+        S.model = n;
+        $("s-model-text").value = n;
+        if ([...$("s-model").options].some(o => o.value === n)) $("s-model").value = n;
+        save(); syncOps();
+        panel.classList.remove("open");
+        setStatus("接続OK・" + S.model + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
+      });
+      box.appendChild(b);
+    }
+    panel.appendChild(box);
+  } catch (e) {
+    panel.innerHTML = '<div class="op-note">モデル一覧を取得できませんでした（' + esc(e.message) +
+      "）。設定の「モデル名（手入力）」で指定してください。現在: " + esc(S.model || "未選択") + "</div>";
+  }
+}
+function buildThinkChoices() {
+  const box = $("op-think-choices");
+  box.innerHTML = "";
+  for (const [value, label] of THINK_LEVELS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "op-choice";
+    b.dataset.level = value;
+    b.textContent = label;
+    b.addEventListener("click", () => {
+      S.thinkLevel = value;
+      S.think = value !== "none";
+      save(); syncOps();
+      $("op-think-panel").classList.remove("open");
+    });
+    box.appendChild(b);
+  }
+}
+$("fold-btn").addEventListener("click", () => {
+  const ops = $("composer-ops");
+  const open = ops.classList.toggle("open");
+  $("fold-btn").setAttribute("aria-expanded", String(open));
+});
+$("op-search").addEventListener("click", () => { S.search = !S.search; save(); syncOps(); });
+$("op-model").addEventListener("click", openModelPanel);
+$("op-thinklevel").addEventListener("click", () => toggleOpPanel("op-think-panel"));
+$("op-settings").addEventListener("click", () => {
+  $("settings-wrap").classList.add("open");
+  refreshModels(false);
+});
+$("op-clear").addEventListener("click", () => $("clear-btn").click());
+$("op-demo").addEventListener("click", runDemo);
+$("s-ctx").addEventListener("input", e => { S.ctx = +e.target.value; updateVals(); save(); });
+$("s-temp").addEventListener("input", e => { S.temp = +e.target.value; updateVals(); save(); });
+$("s-topp").addEventListener("input", e => { S.topp = +e.target.value; updateVals(); save(); });
+$("s-predict").addEventListener("input", e => { S.predict = +e.target.value; updateVals(); save(); });
+$("s-repeat").addEventListener("input", e => { S.repeat = +e.target.value; updateVals(); save(); });
+$("s-x").addEventListener("input", e => { S.x = e.target.value.trim(); save(); });
+$("s-pixiv").addEventListener("input", e => { S.pixiv = e.target.value.trim(); save(); });
+$("refresh-models").addEventListener("click", () => refreshModels(true));
+$("test-btn").addEventListener("click", () => refreshModels(true));
+
+$("settings-btn").addEventListener("click", () => {
+  $("settings-wrap").classList.add("open");
+  refreshModels(false);
+});
+$("settings-close").addEventListener("click", () => $("settings-wrap").classList.remove("open"));
+$("settings-wrap").addEventListener("click", e => {
+  if (e.target === $("settings-wrap")) $("settings-wrap").classList.remove("open");
+});
+$("clear-btn").addEventListener("click", () => {
+  stopGreetingFontCycle();
+  history = [];
+  $("chat").innerHTML = '<div class="empty" id="empty"><div class="big">QwenFree</div>履歴を消したよ。</div>';
+  startupGreeting();
+});
+$("send").addEventListener("click", () => {
+  if (sending || demoRunning) stopGeneration();
+  else send();
+});
+$("input").addEventListener("keydown", e => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    send();
+  }
+});
+$("input").addEventListener("input", e => {
+  e.target.style.height = "auto";
+  e.target.style.height = Math.min(128, e.target.scrollHeight) + "px";
+});
+
+/* ---------- 起動時の問いかけ（履歴には含めない） ---------- */
+const GREETING_FONTS = [
+  '"Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", serif',
+  '"Hiragino Kaku Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif',
+  '"SF Mono", "Cascadia Code", Consolas, "Noto Sans Mono CJK JP", monospace',
+  '"Hiragino Maru Gothic ProN", "Yu Gothic", "Noto Sans JP", sans-serif',
+  'Georgia, "Times New Roman", "Hiragino Mincho ProN", serif',
+  '"Helvetica Neue", Arial, "Hiragino Kaku Gothic ProN", sans-serif',
+  '"Courier New", Courier, "Noto Sans Mono CJK JP", monospace',
+  '"Yu Kyokasho", "Hiragino Mincho ProN", "Noto Serif JP", serif'
+];
+let greetingFontTimer = null;
+let greetingDismissed = false;
+let greetingAbort = null;
+let greetingSeq = 0;
+function stopGreetingFontCycle() {
+  if (greetingFontTimer) { clearInterval(greetingFontTimer); greetingFontTimer = null; }
+  document.querySelector(".greeting")?.classList.remove("fading");
+}
+/* 問いかけは最初の表示のみ: 一回でも送信（生成デモ含む）したらフェードアウトして取り除く */
+function dismissGreeting() {
+  greetingDismissed = true;
+  if (greetingAbort) { greetingAbort.abort(); greetingAbort = null; }
+  stopGreetingFontCycle();
+  const el = document.querySelector(".greeting");
+  if (!el) return;
+  const row = el.closest(".row") || el;
+  el.classList.add("fading");
+  setTimeout(() => row.remove(), 460);
+}
+function startGreetingFontCycle(el) {
+  let cur = Math.floor(Math.random() * GREETING_FONTS.length);
+  el.style.fontFamily = GREETING_FONTS[cur];
+  stopGreetingFontCycle();
+  greetingFontTimer = setInterval(() => {
+    if (!document.contains(el)) { stopGreetingFontCycle(); return; }
+    el.classList.add("fading");
+    setTimeout(() => {
+      if (!document.contains(el)) return;
+      let next = cur;
+      while (next === cur) next = Math.floor(Math.random() * GREETING_FONTS.length);
+      cur = next;
+      el.style.fontFamily = GREETING_FONTS[cur];
+      el.classList.remove("fading");
+    }, 460);
+  }, 2800);
+}
+async function startupGreeting() {
+  const seq = ++greetingSeq;
+  greetingDismissed = false;
+  const row = document.createElement("div");
+  row.className = "row ai";
+  const bubble = document.createElement("div");
+  bubble.className = "greeting greeting-loading";
+  bubble.textContent = "起動中…";
+  row.appendChild(bubble);
+  $("chat").appendChild(row);
+  startGreetingFontCycle(bubble);
+  scrollChat();
+  const alive = () => seq === greetingSeq && !greetingDismissed && document.contains(bubble);
+  const fallback = () => {
+    if (!alive()) return;
+    bubble.classList.remove("greeting-loading");
+    bubble.textContent = "今日は何を探そうか。";
+    scrollChat();
+  };
+  try {
+    let model = (S.model || "").trim();
+    if (!model) {
+      const names = await fetchModels();
+      if (!names.length) throw new Error("モデルなし");
+      model = names[0];
+    }
+    if (!alive()) return;
+    const ctrl = new AbortController();
+    greetingAbort = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), 120000);
+    let text = "";
+    try {
+      await streamChat({
+        model,
+        think: false,
+        temperature: 0.9,
+        maxTokens: 128,
+        signal: ctrl.signal,
+        messages: [
+          { role: "system", content: "あなたはQwenFreeというAIです。挨拶や説明は不要です。" },
+          { role: "user", content: "ユーザーに、今日何を探したいか、何を考えたいかを問いかける短い一文を、日本語で1つだけ出力してください。前置きや引用符は付けないでください。" }
+        ],
+        onContent: c => {
+          if (!alive()) return;
+          text += c;
+          bubble.classList.remove("greeting-loading");
+          bubble.innerHTML = linkify(text.trim());
+          scrollChat();
+        }
+      });
+    } finally {
+      clearTimeout(timer);
+      if (greetingAbort === ctrl) greetingAbort = null;
+    }
+    if (!text.trim()) fallback();
+  } catch (e) {
+    if (alive()) fallback();
+  }
+}
+
+buildThinkChoices();
+bindSettings();
+refreshModels(false);
+startupGreeting();
+</script>
+</body>
+</html>

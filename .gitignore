@@ -1,0 +1,7 @@
+*.apk
+*.idsig
+*.keystore
+*.jks
+android/out/
+android/assets/index.html
+.env
