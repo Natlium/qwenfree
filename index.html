@@ -73,6 +73,13 @@
   .greeting.greeting-loading { color: #8a8a8a; font-size: 15px; }
   .greeting.fading { opacity: 0; }
   .bubble a { color: #9fd8ff; }
+  .bubble img, .bubble video { max-width: 100%; border-radius: 8px; display: block; margin: 6px 0; }
+  .attach-item { display: inline-flex; align-items: center; gap: 6px; margin: 4px 4px 0 0;
+    padding: 4px 8px; border: 1px solid #333333; border-radius: 999px; background: #141414;
+    color: #d0d0d0; font-size: 12px; max-width: 100%; }
+  .attach-item img { width: 28px; height: 28px; object-fit: cover; border-radius: 6px; }
+  .attach-item .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 160px; }
+  .attach-item button { background: none; border: none; color: #a3a3a3; cursor: pointer; font-size: 14px; padding: 0 2px; }
   .row { animation: row-in .3s ease; }
   @keyframes row-in { from { opacity: 0; transform: translateY(6px); } }
   /* AIテキストのフェードイン: 届いたかたまりごとに透明から少しずつ濃くなる */
@@ -311,22 +318,16 @@
   <div id="composer">
     <div class="composer-box">
       <textarea id="input" rows="1" placeholder="メッセージを入力"></textarea>
-      <div id="composer-ops">
-        <div class="ops-row">
-          <button class="op-btn" id="op-search" type="button">検索<span class="op-state" id="op-search-state">OFF</span></button>
-          <button class="op-btn" id="op-model" type="button">モデル<span class="op-state" id="op-model-state"></span></button>
-          <button class="op-btn" id="op-thinklevel" type="button">思考レベル<span class="op-state" id="op-thinklevel-state">中</span></button>
-          <button class="op-btn" id="op-settings" type="button">設定</button>
-          <button class="op-btn" id="op-demo" type="button">生成デモ</button>
-          <button class="op-btn" id="op-clear" type="button">履歴消去</button>
-        </div>
-        <div class="op-panel" id="op-model-panel"></div>
-        <div class="op-panel" id="op-think-panel">
-          <div class="op-choices" id="op-think-choices"></div>
-        </div>
+      <div id="attach-preview"></div>
+      <div class="op-panel" id="op-model-panel"></div>
+      <div class="op-panel" id="op-think-panel">
+        <div class="op-choices" id="op-think-choices"></div>
       </div>
       <div class="composer-bar">
-        <button id="fold-btn" type="button" aria-expanded="false" aria-controls="composer-ops">操作<svg width="12" height="12" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 15l7-7 7 7" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/></svg></button>
+        <button class="op-btn" id="attach-btn" type="button">添付</button>
+        <button class="op-btn" id="op-model" type="button">モデル<span class="op-state" id="op-model-state"></span></button>
+        <button class="op-btn" id="op-thinklevel" type="button">思考レベル<span class="op-state" id="op-thinklevel-state">中</span></button>
+        <input type="file" id="file-input" multiple accept="image/*,video/*,*/*" hidden />
       </div>
     </div>
     <button id="send" title="送信" aria-label="送信"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h15M13 5l7 7-7 7" stroke="#000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/></svg></button>
@@ -367,10 +368,6 @@
 
       <h3>生成・思考の調整</h3>
       <div class="switch-row">
-        <span>検索モード（送信前にWeb検索）</span>
-        <label class="switch"><input type="checkbox" id="s-search" /><span class="track"></span></label>
-      </div>
-      <div class="switch-row">
         <span>思考する（ステータスを表示）</span>
         <label class="switch"><input type="checkbox" id="s-think" /><span class="track"></span></label>
       </div>
@@ -394,6 +391,7 @@
         <label>repeat_penalty <span class="val" id="v-repeat"></span></label>
         <input type="range" id="s-repeat" min="1" max="1.5" step="0.01" />
       </div>
+      <button class="btn" id="reset-tuning" style="width:100%">生成・思考の調整をリセット</button>
 
       <h3>アカウント</h3>
       <div class="field">
@@ -420,7 +418,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "2.8";
+const APP_VERSION = "2.9";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -436,7 +434,7 @@ const defaults = {
   repeat: 1.0,
   x: "",
   pixiv: "",
-  search: false
+  search: true
 };
 let S = Object.assign({}, defaults);
 try {
@@ -446,6 +444,7 @@ try {
 } catch (e) {}
 if (!["none", "low", "mid", "high"].includes(S.thinkLevel)) S.thinkLevel = S.think ? "mid" : "none";
 S.think = S.thinkLevel !== "none";
+S.search = true; // 検索は常時ON
 if (!["ollama", "openai"].includes(S.apiFormat)) S.apiFormat = "ollama";
 function save() { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
 
@@ -473,8 +472,20 @@ function esc(s) {
 }
 function linkify(s) {
   const links = [];
-  let t = esc(s).replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (m, label, url) => {
-    links.push('<a href="' + url + '" target="_blank" rel="noopener">' + label + "</a>");
+  let t = esc(s).replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (m, alt, url) => {
+    links.push('<img src="' + url + '" alt="' + alt + '" loading="lazy" />');
+    return "\u0001" + (links.length - 1) + "\u0002";
+  });
+  t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (m, label, url) => {
+    if (/\.(mp4|webm|mov)(\?[^\s)]*)?$/i.test(url)) {
+      links.push('<video src="' + url + '" controls playsinline preload="metadata"></video>' +
+        '<a href="' + url + '" target="_blank" rel="noopener">' + label + "</a>");
+    } else if (/\.(png|jpe?g|gif|webp|avif)(\?[^\s)]*)?$/i.test(url)) {
+      links.push('<img src="' + url + '" alt="' + label + '" loading="lazy" />' +
+        '<a href="' + url + '" target="_blank" rel="noopener">' + label + "</a>");
+    } else {
+      links.push('<a href="' + url + '" target="_blank" rel="noopener">' + label + "</a>");
+    }
     return "\u0001" + (links.length - 1) + "\u0002";
   });
   t = t.replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener">$1</a>');
@@ -899,12 +910,140 @@ async function refreshModels(showResult) {
   }
 }
 
+
+/* ---------- 添付（画像・動画・ファイル） ---------- */
+let pendingAttachments = []; // {kind:"image"|"video"|"file", name, dataUrl, frames:[dataUrl], text}
+function renderAttachPreview() {
+  const box = $("attach-preview");
+  box.innerHTML = "";
+  pendingAttachments.forEach((a, i) => {
+    const item = document.createElement("span");
+    item.className = "attach-item";
+    if (a.kind === "image") {
+      const img = document.createElement("img");
+      img.src = a.dataUrl;
+      item.appendChild(img);
+    }
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = (a.kind === "video" ? "動画: " : a.kind === "file" ? "ファイル: " : "") + a.name;
+    item.appendChild(name);
+    const x = document.createElement("button");
+    x.type = "button";
+    x.textContent = "×";
+    x.title = "取り除く";
+    x.addEventListener("click", () => { pendingAttachments.splice(i, 1); renderAttachPreview(); });
+    item.appendChild(x);
+    box.appendChild(item);
+  });
+}
+function readAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
+async function extractVideoFrames(dataUrl) {
+  const frames = [];
+  try {
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.src = dataUrl;
+    await new Promise((resolve, reject) => {
+      video.onloadedmetadata = resolve;
+      video.onerror = reject;
+      setTimeout(reject, 8000);
+    });
+    const dur = isFinite(video.duration) ? video.duration : 0;
+    const times = dur > 0 ? [dur * 0.1, dur * 0.5, dur * 0.9] : [0];
+    const canvas = document.createElement("canvas");
+    const scale = Math.min(1, 768 / (video.videoWidth || 768));
+    canvas.width = Math.max(1, Math.round((video.videoWidth || 768) * scale));
+    canvas.height = Math.max(1, Math.round((video.videoHeight || 432) * scale));
+    for (const t of times) {
+      await new Promise(resolve => {
+        video.onseeked = resolve;
+        video.currentTime = t;
+        setTimeout(resolve, 3000);
+      });
+      canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+      frames.push(canvas.toDataURL("image/jpeg", 0.8));
+    }
+  } catch (e) {}
+  return frames;
+}
+async function addFiles(fileList) {
+  for (const file of fileList) {
+    if (file.size > 30 * 1024 * 1024) {
+      addBubble("ai", "ファイルが大きすぎます（30MBまで）: " + file.name, true);
+      continue;
+    }
+    try {
+      if (file.type.startsWith("image/")) {
+        pendingAttachments.push({ kind: "image", name: file.name, dataUrl: await readAsDataUrl(file) });
+      } else if (file.type.startsWith("video/")) {
+        const dataUrl = await readAsDataUrl(file);
+        const frames = await extractVideoFrames(dataUrl);
+        pendingAttachments.push({ kind: "video", name: file.name, dataUrl, frames });
+      } else {
+        let text = null;
+        if (file.size <= 512 * 1024) {
+          try { text = (await file.text()).slice(0, 20000); } catch (e) {}
+        }
+        pendingAttachments.push({ kind: "file", name: file.name, text });
+      }
+    } catch (e) {
+      addBubble("ai", "ファイルを読み込めませんでした: " + file.name, true);
+    }
+  }
+  renderAttachPreview();
+}
+$("attach-btn").addEventListener("click", () => $("file-input").click());
+$("file-input").addEventListener("change", e => {
+  addFiles([...e.target.files]);
+  e.target.value = "";
+});
+function attachmentImages(atts) {
+  const imgs = [];
+  for (const a of atts) {
+    if (a.kind === "image") imgs.push(a.dataUrl);
+    if (a.kind === "video") imgs.push(...(a.frames || []));
+  }
+  return imgs;
+}
+function showAttachmentsInBubble(bubble, atts) {
+  for (const a of atts) {
+    if (a.kind === "image") {
+      const img = document.createElement("img");
+      img.src = a.dataUrl;
+      img.alt = a.name;
+      bubble.appendChild(img);
+    } else if (a.kind === "video") {
+      const v = document.createElement("video");
+      v.src = a.dataUrl;
+      v.controls = true;
+      v.playsInline = true;
+      bubble.appendChild(v);
+    } else {
+      const d = document.createElement("div");
+      d.textContent = "ファイル: " + a.name;
+      bubble.appendChild(d);
+    }
+  }
+}
+
 /* ---------- 送信 ---------- */
 async function send() {
   if (sending) return;
   const input = $("input");
   const text = input.value.trim();
-  if (!text) return;
+  const atts = pendingAttachments;
+  if (!text && !atts.length) return;
+  pendingAttachments = [];
+  renderAttachPreview();
   dismissGreeting();
   sending = true;
   demoStopped = false;
@@ -912,15 +1051,16 @@ async function send() {
   setSendMode(true);
   input.value = "";
   input.style.height = "auto";
-  addBubble("user", text);
+  const userBubble = addBubble("user", text || "（添付ファイル）");
+  if (atts.length) showAttachmentsInBubble(userBubble, atts);
 
   // 生成ステータス（要約表示）。検索・思考・作成のフェーズで文言が切り替わる
-  const tile = addThinkTile(topicFrom(text));
+  const tile = addThinkTile(topicFrom(text || (atts[0] && atts[0].name) || "添付"));
   const t0 = Date.now();
 
   // 検索モード: 試行した情報源のアイコンは、取得成否によらず右端に蓄積する
   let injected = null;
-  if (S.search) {
+  if (S.search && text) {
     tile.setPhase("search");
     const results = [];
     const seenLinks = new Set();
@@ -983,9 +1123,25 @@ async function send() {
     "あなたはQwenFreeというAIです。このアプリには検索モードがあり、ユーザーがONにすればアプリがWeb検索した結果が渡されます。" +
     "検索結果が渡された場合は「検索できない」と言わず、結果をそのまま貼り付けずに自分の言葉で要約・統合して答えてください。" +
     "検索結果が渡されていない場合も「検索できない」と断言せず、最新情報が必要なら検索モードの利用を案内してよいです。" +
+    "画像を送る場合は ![説明](画像URL) 形式、動画を送る場合は [説明](動画URL) 形式で書くと、アプリ内に表示されます。" +
     (levelPrompt ? "\n" + levelPrompt : "");
+  let userContent = injected || text;
+  const fileTexts = atts.filter(a => a.kind === "file" && a.text)
+    .map(a => "【添付ファイル: " + a.name + "】\n" + a.text).join("\n\n");
+  if (fileTexts) userContent = (userContent ? userContent + "\n\n" : "") + fileTexts;
+  const imgs = attachmentImages(atts);
+  let userMessage;
+  if (imgs.length && apiFormat() === "openai") {
+    userMessage = { role: "user", content: [{ type: "text", text: userContent || "添付を見てください" }]
+      .concat(imgs.map(u => ({ type: "image_url", image_url: { url: u } }))) };
+  } else if (imgs.length) {
+    userMessage = { role: "user", content: userContent || "添付を見てください",
+      images: imgs.map(u => u.split(",")[1] || u) };
+  } else {
+    userMessage = { role: "user", content: userContent };
+  }
   const messages = [{ role: "system", content: systemPrompt }]
-    .concat(history, [{ role: "user", content: injected || text }]);
+    .concat(history, [userMessage]);
   let thinkText = "", contentText = "", bubble = null, fade = null, thinkDone = false;
 
   try {
@@ -1064,7 +1220,7 @@ async function runDemo() {
   demoRunning = true;
   demoStopped = false;
   setSendMode(true);
-  const btn = $("op-demo");
+  const btn = { disabled: false };
   btn.disabled = true;
   dismissGreeting();
   let tile = null;
@@ -1122,7 +1278,6 @@ function bindSettings() {
   $("s-apiformat").value = apiFormat();
   $("s-apikey").value = S.apikey;
   $("s-model-text").value = S.model;
-  $("s-search").checked = !!S.search;
   $("s-think").checked = !!S.think;
   $("s-ctx").value = S.ctx;
   $("s-temp").value = S.temp;
@@ -1156,7 +1311,6 @@ $("s-model").addEventListener("change", e => {
   save(); syncOps();
 });
 $("s-model-text").addEventListener("input", e => { S.model = e.target.value.trim(); save(); syncOps(); });
-$("s-search").addEventListener("change", e => { S.search = e.target.checked; save(); syncOps(); });
 $("s-think").addEventListener("change", e => {
   S.thinkLevel = e.target.checked ? (S.thinkLevel === "none" ? "mid" : S.thinkLevel) : "none";
   S.think = S.thinkLevel !== "none";
@@ -1203,13 +1357,10 @@ function thinkLevelLabel() {
   return f ? f[1] : "中";
 }
 function syncOps() {
-  $("op-search").classList.toggle("on", !!S.search);
-  $("op-search-state").textContent = S.search ? "ON" : "OFF";
   $("op-model-state").textContent = S.model || "未選択";
   $("op-model").title = "モデル: " + (S.model || "未選択");
   $("op-thinklevel").classList.toggle("on", S.thinkLevel !== "none");
   $("op-thinklevel-state").textContent = thinkLevelLabel();
-  $("s-search").checked = !!S.search;
   $("s-think").checked = S.thinkLevel !== "none";
   for (const b of $("op-think-choices").children) {
     b.classList.toggle("on", b.dataset.level === S.thinkLevel);
@@ -1273,25 +1424,20 @@ function buildThinkChoices() {
     box.appendChild(b);
   }
 }
-$("fold-btn").addEventListener("click", () => {
-  const ops = $("composer-ops");
-  const open = ops.classList.toggle("open");
-  $("fold-btn").setAttribute("aria-expanded", String(open));
-});
-$("op-search").addEventListener("click", () => { S.search = !S.search; save(); syncOps(); });
 $("op-model").addEventListener("click", openModelPanel);
 $("op-thinklevel").addEventListener("click", () => toggleOpPanel("op-think-panel"));
-$("op-settings").addEventListener("click", () => {
-  $("settings-wrap").classList.add("open");
-  refreshModels(false);
-});
-$("op-clear").addEventListener("click", () => $("clear-btn").click());
-$("op-demo").addEventListener("click", runDemo);
 $("s-ctx").addEventListener("input", e => { S.ctx = +e.target.value; updateVals(); save(); });
 $("s-temp").addEventListener("input", e => { S.temp = +e.target.value; updateVals(); save(); });
 $("s-topp").addEventListener("input", e => { S.topp = +e.target.value; updateVals(); save(); });
 $("s-predict").addEventListener("input", e => { S.predict = +e.target.value; updateVals(); save(); });
 $("s-repeat").addEventListener("input", e => { S.repeat = +e.target.value; updateVals(); save(); });
+$("reset-tuning").addEventListener("click", () => {
+  S.thinkLevel = defaults.thinkLevel;
+  S.think = true;
+  S.ctx = defaults.ctx; S.temp = defaults.temp; S.topp = defaults.topp;
+  S.predict = defaults.predict; S.repeat = defaults.repeat;
+  save(); bindSettings();
+});
 $("s-x").addEventListener("input", e => { S.x = e.target.value.trim(); save(); });
 $("s-pixiv").addEventListener("input", e => { S.pixiv = e.target.value.trim(); save(); });
 $("refresh-models").addEventListener("click", () => refreshModels(true));
