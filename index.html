@@ -513,11 +513,11 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "4.6";
+const APP_VERSION = "4.7";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
-  url: "",
-  apiFormat: "ollama",  // ollama / openai
+  url: "https://qwenfree-relay.natlium0000.workers.dev/v1",
+  apiFormat: "openai",  // ollama / openai
   apikey: "",
   model: "minimaxai/minimax-m3.1-flash",
   think: true,
