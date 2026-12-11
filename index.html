@@ -517,7 +517,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "4.8";
+const APP_VERSION = "4.9";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "https://qwenfree-relay.natlium0000.workers.dev/v1",
@@ -1811,6 +1811,7 @@ function bindSettings() {
   $("s-apiformat").value = apiFormat();
   $("s-apikey").value = S.apikey;
   $("s-connect").value = S.connectPassword || "";
+  $("s-connect").closest(".field").style.display = window.AndroidBridge ? "none" : "";
   $("s-apikey").closest(".field").style.display = S.connectPassword ? "none" : "";
   $("s-model-text").value = S.model;
   $("s-think").checked = !!S.think;
