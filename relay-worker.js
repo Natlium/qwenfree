@@ -42,7 +42,13 @@ export default {
       if (request.method === "POST") {
         const body = await request.json().catch(() => ({}));
         const name = String(body.name || "名無し").slice(0, 30);
-        members[name] = { typing: !!body.typing, at: Date.now() };
+        members[name] = {
+          typing: !!body.typing,
+          generating: !!body.generating,
+          status: String(body.status || "").slice(0, 200),
+          thinking: String(body.thinking || "").slice(-600),
+          at: Date.now(),
+        };
         await env.ROOM_KV.put("pres:" + code, JSON.stringify(members));
         return new Response(JSON.stringify({ ok: true }), {
           headers: { "Content-Type": "application/json", ...corsHeaders() },

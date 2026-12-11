@@ -369,6 +369,7 @@
         <div style="display:flex; gap:8px; align-items:center; margin-top:4px;">
           <code id="room-code-display" style="flex:1; font-size:16px; letter-spacing:.08em;"></code>
           <button class="btn" id="room-copy">コピー</button>
+          <button class="btn" id="room-copy-url">URLごとコピー</button>
           <button class="btn" id="room-leave">退出</button>
         </div>
       </div>
@@ -384,6 +385,7 @@
       <div style="color:#8a8a8a; font-size:12.5px;">チャットはいつもの画面で行います。@AI を付けるとAIが答えます。</div>
     </div>
   </div>
+  <div id="room-gen-status" style="display:none; padding:7px 16px; background:#0d0d14; color:#c9d8ff; font-size:12.5px; border-bottom:1px solid #1e2a44; white-space:pre-wrap; max-height:120px; overflow-y:auto;"></div>
   <div id="room-notice" style="display:none; text-align:center; padding:7px 12px; background:#101828; color:#bcd7ff; font-size:12.5px; border-bottom:1px solid #1e2a44;"></div>
   <main id="chat">
     <div class="empty" id="empty">
@@ -391,6 +393,10 @@
     </div>
   </main>
 
+  <div id="room-send-btns" style="display:none; gap:8px; padding:4px 16px;">
+    <button class="btn" id="send-user-only" style="flex:1">USERのみ</button>
+    <button class="btn primary" id="send-to-ai" style="flex:1">AIに送信</button>
+  </div>
   <div id="typing-indicator" style="display:none; padding:2px 18px; color:#8a8a8a; font-size:12px;"></div>
   <div id="composer">
     <div class="composer-box">
@@ -558,7 +564,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "5.4";
+const APP_VERSION = "5.5";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "https://qwenfree-relay.natlium0000.workers.dev/v1",
@@ -1124,7 +1130,10 @@ function addThinkTile(topic) {
       const cmds = [...thinkRaw.matchAll(/\/\*\/\"?([^\"]+?)\"?\/\*\//g)];
       const displayRaw = thinkRaw.replace(/\/\*\/\"?[^\"]*?\"?\/\*\//g, "").replace(/%{2,}$/, "");
       textEl.innerHTML = renderMarkdown(displayRaw, true);
-      // ラベルが変わるのは %%%%%%コマンド%%%%%% が来たときだけ
+      if (typeof broadcastGeneration === "function") {
+        broadcastGeneration(baseLabel, thinkRaw.replace(/\/\*\/"?[^"]*?"?\/\*\//g, "").slice(-600));
+      }
+      // ラベルが変わるのはコマンドが来たときだけ
       if (!finished && cmds.length) {
         baseLabel = cmds[cmds.length - 1][1].trim().replace(/^["\u201c]|["\u201d]$/g, "").slice(0, 40);
         renderLabel();
@@ -1607,7 +1616,7 @@ async function send() {
   scrollUserBubbleToTop(userBubble);
   if (roomMode) {
     postRoomMessage(roomName, text);
-    if (!text.includes("@AI")) {
+    if (!roomSendToAI && !text.includes("@AI")) {
       sending = false;
       activeController = null;
       setSendMode(false);
@@ -1676,6 +1685,7 @@ async function send() {
     return;
   }
   tile.setPhase("think");
+  if (roomMode) postPresence(false, { generating: true, status: "生成を開始しました", thinking: "" });
 
   let effectiveLevel = S.thinkLevel;
   if (S.autoJudge && S.thinkLevel !== "none") {
@@ -1703,6 +1713,14 @@ async function send() {
     (tonePrompt() ? "\n" + tonePrompt() : "") +
     (levelPrompt ? "\n" + levelPrompt : "");
   let userContent = injected || text;
+  if (roomMode) {
+    try {
+      const data = await roomFetch("/room/" + encodeURIComponent(roomCode) + "/messages");
+      const past = (data.messages || []).slice(-30)
+        .map(m => m.name + ": " + m.text).join("\n");
+      if (past) userContent = "【この部屋の過去の会話】\n" + past + "\n\n【今回のメッセージ】\n" + userContent;
+    } catch (e) {}
+  }
   const fileTexts = atts.filter(a => a.kind === "file" && a.text)
     .map(a => "【添付ファイル: " + a.name + "】\n" + a.text).join("\n\n");
   if (fileTexts) userContent = (userContent ? userContent + "\n\n" : "") + fileTexts;
@@ -1747,6 +1765,7 @@ async function send() {
       }
     });
     tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)));
+    if (roomMode) postPresence(false, { generating: false, status: "", thinking: "" });
     if (!contentText) {
       addBubble("ai", "（回答が空でした）", true);
     } else {
@@ -2229,6 +2248,7 @@ async function startupGreeting() {
 /* ---------- マルチユーザーチャット（ルームコード式・通常画面） ---------- */
 let roomMode = false, roomCode = "", roomName = "", roomTimer = null, roomSeen = 0;
 let roomMemoryCache = [];
+let roomSendToAI = false, roomLockedBy = "";
 function roomBase() { return "https://qwenfree-relay.natlium0000.workers.dev"; }
 async function roomFetch(path, opts) {
   const h = { "Content-Type": "application/json" };
@@ -2301,13 +2321,19 @@ function showRoomNotice(text) {
   clearTimeout(showRoomNotice.timer);
   showRoomNotice.timer = setTimeout(() => { el.style.display = "none"; }, 5000);
 }
-async function postPresence(typing) {
+async function postPresence(typing, extra) {
   if (!roomMode || !roomCode) return;
   try {
     await roomFetch("/room/" + encodeURIComponent(roomCode) + "/presence", {
-      method: "POST", body: JSON.stringify({ name: roomName, typing: !!typing })
+      method: "POST", body: JSON.stringify({ name: roomName, typing: !!typing, ...(extra || {}) })
     });
   } catch (e) {}
+}
+let genBroadcastAt = 0;
+function broadcastGeneration(statusText, thinkText) {
+  if (!roomMode || Date.now() - genBroadcastAt < 1500) return;
+  genBroadcastAt = Date.now();
+  postPresence(false, { generating: true, status: statusText || "", thinking: (thinkText || "").slice(-600) });
 }
 async function pollPresence() {
   if (!roomMode || !roomCode) return;
@@ -2324,6 +2350,20 @@ async function pollPresence() {
     const typing = Object.entries(members)
       .filter(([name, info]) => name !== roomName && info.typing && now - info.at < 4000)
       .map(([name]) => name);
+    const gen = Object.entries(members)
+      .find(([name, info]) => name !== roomName && info.generating && now - info.at < 6000);
+    roomLockedBy = gen ? gen[0] : "";
+    $("input").disabled = !!gen;
+    $("send-user-only").disabled = !!gen;
+    $("send-to-ai").disabled = !!gen;
+    const gs = $("room-gen-status");
+    if (gen) {
+      gs.textContent = gen[0] + " が生成中: " + (gen[1].status || "") +
+        (gen[1].thinking ? "\n" + gen[1].thinking : "");
+      gs.style.display = "";
+    } else {
+      gs.style.display = "none";
+    }
     const ind = $("typing-indicator");
     if (typing.length) {
       ind.textContent = typing.join("、") + " が書き込み中…";
@@ -2353,6 +2393,7 @@ async function enterRoom(code) {
   $("room-current").style.display = "";
   $("room-code-display").textContent = code;
   $("room-btn").textContent = "部屋:" + code;
+  $("room-send-btns").style.display = "flex";
   $("room-status").textContent = "部屋「" + code + "」に入室中（" + roomName + "）";
   const data = await roomFetch("/room/" + encodeURIComponent(code) + "/messages").catch(() => ({ messages: [] }));
   for (const m of data.messages || []) addRoomBubble(m);
@@ -2380,6 +2421,12 @@ $("room-join").addEventListener("click", async () => {
   if (!code) { $("room-status").textContent = "ルームコードを入れて"; return; }
   await enterRoom(code);
 });
+$("room-copy-url").addEventListener("click", async () => {
+  const text = "QwenFree マルチユーザーチャット\nhttps://natlium.github.io/qwenfree/\nルームコード: " + roomCode;
+  try { await navigator.clipboard.writeText(text); $("room-copy-url").textContent = "コピーした"; }
+  catch (e) { $("room-status").textContent = text; }
+  setTimeout(() => { $("room-copy-url").textContent = "URLごとコピー"; }, 1500);
+});
 $("room-copy").addEventListener("click", async () => {
   try { await navigator.clipboard.writeText(roomCode); $("room-copy").textContent = "コピーした"; }
   catch (e) { $("room-status").textContent = "コピーできなかった: " + roomCode; }
@@ -2391,8 +2438,11 @@ $("room-leave").addEventListener("click", () => {
   clearInterval(roomTimer);
   $("room-current").style.display = "none";
   $("room-btn").textContent = "部屋";
+  $("room-send-btns").style.display = "none";
   $("room-status").textContent = "退出した";
 });
+$("send-user-only").addEventListener("click", () => { roomSendToAI = false; send(); });
+$("send-to-ai").addEventListener("click", () => { roomSendToAI = true; send(); });
 $("room-memory-add").addEventListener("click", async () => {
   const v = $("room-memory-input").value.trim();
   if (!v || !roomCode) return;
