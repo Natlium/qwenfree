@@ -96,6 +96,13 @@
   .bubble .artifact-frame { width: 100%; height: 380px; border: none; background: #ffffff; display: block; }
   .bubble .artifact-body { padding: 10px; }
   .bubble .artifact-body svg { max-width: 100%; height: auto; }
+  .bubble .artifact.expanded { position: fixed; inset: 0; z-index: 80; margin: 0; border-radius: 0; display: flex; flex-direction: column; }
+  .bubble .artifact.expanded .artifact-frame { flex: 1; height: auto; }
+  .bubble .artifact.expanded .artifact-body { flex: 1; overflow: auto; }
+  .bubble .generating-placeholder { border: 1px dashed #3a3a3a; border-radius: 10px; padding: 18px 14px; color: #a3a3a3; margin: 10px 0; }
+  .think-body .code-block { background: #0d0d0d; border: 1px solid #2c2c2c; border-radius: 8px; padding: 10px; overflow-x: auto; white-space: pre; font-size: 12.5px; }
+  .think-body table { border-collapse: collapse; }
+  .think-body th, .think-body td { border: 1px solid #333333; padding: 4px 8px; }
   .bubble img, .bubble video { max-width: 100%; border-radius: 8px; display: block; margin: 6px 0; }
   .attach-item { display: inline-flex; align-items: center; gap: 6px; margin: 4px 4px 0 0;
     padding: 4px 8px; border: 1px solid #333333; border-radius: 999px; background: #141414;
@@ -128,10 +135,12 @@
   }
   /* 生成中: 青・赤・緑のグラデーションが文字の中を流れ、幻想的に発光する */
   .think.live .think-label {
-    background-image: linear-gradient(90deg,
-      #38b6ff 0%, #6ee7ff 12%, #ff4d6d 32%, #ff2e4d 45%,
-      #2ee6a8 65%, #7CFC9A 78%, #38b6ff 100%);
-    background-size: 220% 100%;
+    background-image: linear-gradient(100deg,
+      #1e90ff 0%, #38b6ff 6%, #8be9ff 11%, #ffffff 14%, #6ee7ff 17%,
+      #7c6cff 24%, #c44dff 30%, #ff4d6d 38%, #ff2e4d 44%, #ff7a59 50%,
+      #ffb35c 55%, #2ee6a8 63%, #7CFC9A 70%, #baffc9 74%, #2ee6a8 79%,
+      #38b6ff 88%, #8be9ff 94%, #1e90ff 100%);
+    background-size: 300% 100%;
     -webkit-background-clip: text; background-clip: text;
     color: transparent; -webkit-text-fill-color: transparent;
     -webkit-text-stroke: .3px rgba(255, 255, 255, .35);
@@ -139,11 +148,11 @@
       drop-shadow(0 0 3px rgba(70, 170, 255, .85))
       drop-shadow(0 0 9px rgba(255, 60, 90, .45))
       drop-shadow(0 0 16px rgba(40, 230, 160, .40));
-    animation: status-gradient-flow 3.2s linear infinite, status-glow 2.6s ease-in-out infinite;
+    animation: status-gradient-flow 4.5s linear infinite, status-glow 2.2s ease-in-out infinite;
   }
   @keyframes status-gradient-flow {
     from { background-position: 0% 50%; }
-    to { background-position: 220% 50%; }
+    to { background-position: 300% 50%; }
   }
   @keyframes status-glow {
     0%, 100% { filter: drop-shadow(0 0 2px rgba(70,170,255,.75)) drop-shadow(0 0 7px rgba(255,60,90,.38)) drop-shadow(0 0 12px rgba(40,230,160,.32)); }
@@ -483,7 +492,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.5";
+const APP_VERSION = "3.6";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -670,7 +679,10 @@ function renderArtifact(kind, title, code) {
 }
 window.artifactFullscreen = id => {
   const el = document.getElementById(id);
-  if (el && el.requestFullscreen) el.requestFullscreen();
+  if (!el) return;
+  el.classList.toggle("expanded");
+  const btn = el.querySelector(".artifact-actions button");
+  if (btn) btn.textContent = el.classList.contains("expanded") ? "閉じる" : "全画面";
 };
 window.artifactCopy = async id => {
   const code = (window.__artifacts || {})[id] || "";
@@ -686,12 +698,18 @@ window.artifactDownload = (id, kind) => {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 3000);
 };
-function renderMarkdown(src) {
+function renderMarkdown(src, streaming) {
   const blocks = [];
   let text = String(src || "");
-  text = text.replace(/```([^\n`]*)\n([\s\S]*?)(?:```|$)/g, (m, info, code) => {
+  text = text.replace(/```([^\n`]*)\n([\s\S]*?)(```|$)/g, (m, info, code, fence) => {
     const lang = info.trim();
+    const closed = fence === "```";
     let html;
+    if (streaming && !closed && (lang === "chart" || lang.startsWith("artifact"))) {
+      html = '<div class="generating-placeholder">生成中。。</div>';
+      blocks.push(html);
+      return "\n\u0003" + (blocks.length - 1) + "\u0004\n";
+    }
     if (lang === "chart") html = renderChart(code.trim());
     else if (lang.startsWith("artifact")) {
       const parts = lang.split(/\s+/);
@@ -812,6 +830,28 @@ function setStatus(text, cls) {
   $("status-text").textContent = text;
   $("status").className = cls || "";
 }
+function appendToChat(el) {
+  const chat = $("chat");
+  const spacer = document.getElementById("scroll-spacer");
+  if (spacer) chat.insertBefore(el, spacer);
+  else chat.appendChild(el);
+}
+function scrollUserBubbleToTop(bubble) {
+  const chat = $("chat");
+  let spacer = document.getElementById("scroll-spacer");
+  if (!spacer) {
+    spacer = document.createElement("div");
+    spacer.id = "scroll-spacer";
+    chat.appendChild(spacer);
+  } else {
+    chat.appendChild(spacer);
+  }
+  spacer.style.height = "72dvh";
+  const row = bubble.closest(".row") || bubble;
+  requestAnimationFrame(() => {
+    chat.scrollTo({ top: Math.max(0, row.offsetTop - 10), behavior: "smooth" });
+  });
+}
 function scrollChat() {
   const c = $("chat");
   c.scrollTop = c.scrollHeight;
@@ -846,7 +886,7 @@ function addBubble(role, text, isError) {
   b.className = "bubble" + (isError ? " error" : "");
   b.innerHTML = linkify(text);
   row.appendChild(b);
-  $("chat").appendChild(row);
+  appendToChat(row);
   if (text && !isError) addCopyButton(b, () => text);
   scrollChat();
   return b;
@@ -858,7 +898,7 @@ function makeFadeStream(bubble) {
   return {
     push(chunk) {
       full += chunk;
-      bubble.innerHTML = renderMarkdown(full);
+      bubble.innerHTML = renderMarkdown(full, true);
     },
     flush() { bubble.innerHTML = renderMarkdown(full); }
   };
@@ -892,7 +932,7 @@ function addThinkTile(topic) {
       '<button class="chev" type="button" hidden aria-label="思考の詳細を開閉">⇓</button></div>' +
       '<div class="think-body"><div></div></div>' +
     '</div>';
-  $("chat").appendChild(wrap);
+  appendToChat(wrap);
   const label = wrap.querySelector(".think-label");
   const iconLog = wrap.querySelector(".icon-log");
   const chev = wrap.querySelector(".chev");
@@ -900,6 +940,7 @@ function addThinkTile(topic) {
   const textEl = wrap.querySelector(".think-body > div");
   const seenIcons = new Set();
   let baseLabel = topic + "について考えています";
+  let thinkRaw = "";
   let dots = 2, timer = null, manual = false, finished = false;
   function renderLabel() { label.textContent = baseLabel + "。".repeat(dots); }
   function startDots() {
@@ -943,19 +984,28 @@ function addThinkTile(topic) {
       scrollChat();
     },
     append(t) {
-      textEl.textContent += t;
+      thinkRaw += t;
+      textEl.innerHTML = renderMarkdown(thinkRaw, true);
       chev.hidden = false;
+      // リアルタイムに何をしているかをラベルへ書き出す
+      const tail = thinkRaw.replace(/```[\s\S]*?(```|$)/g, " ")
+        .split(/[\n。]/).map(x => x.trim()).filter(Boolean).pop() || "";
+      if (tail && !finished) {
+        const short = tail.length > 26 ? tail.slice(0, 26) + "…" : tail;
+        baseLabel = short;
+        renderLabel();
+      }
       body.scrollTop = body.scrollHeight;
-      scrollChat();
     },
     finish(seconds, stopped) {
       finished = true;
       stopDots();
       wrap.classList.remove("live", "peek");
       wrap.classList.add("done");
+      if (thinkRaw) textEl.innerHTML = renderMarkdown(thinkRaw);
       label.textContent = stopped
         ? "停止しました"
-        : textEl.textContent
+        : thinkRaw
           ? "思考過程（" + seconds + "秒）"
           : topic + "を作成しました";
       if (!manual) wrap.classList.remove("open");
@@ -1420,6 +1470,7 @@ async function send() {
   input.style.height = "auto";
   const userBubble = addBubble("user", text || "（添付ファイル）");
   if (atts.length) showAttachmentsInBubble(userBubble, atts);
+  scrollUserBubbleToTop(userBubble);
 
   // 生成ステータス（要約表示）。検索・思考・作成のフェーズで文言が切り替わる
   const tile = addThinkTile(topicFrom(text || (atts[0] && atts[0].name) || "添付"));
@@ -1533,7 +1584,6 @@ async function send() {
         contentText += c;
         if (!bubble) { bubble = addBubble("ai", ""); fade = makeFadeStream(bubble); }
         fade.push(c);
-        scrollChat();
       }
     });
     tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)));
@@ -1943,7 +1993,7 @@ async function startupGreeting() {
   bubble.className = "greeting greeting-loading";
   bubble.textContent = "起動中…";
   row.appendChild(bubble);
-  $("chat").appendChild(row);
+  appendToChat(row);
   startGreetingFontCycle(bubble);
   scrollChat();
   const alive = () => seq === greetingSeq && !greetingDismissed && document.contains(bubble);
