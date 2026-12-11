@@ -492,7 +492,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.8";
+const APP_VERSION = "3.9";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -942,7 +942,7 @@ function addThinkTile(topic) {
   let baseLabel = topic + "について考えています";
   let thinkRaw = "";
   let dots = 2, timer = null, manual = false, finished = false;
-  function renderLabel() { label.textContent = baseLabel + "。".repeat(dots); }
+  function renderLabel() { label.textContent = baseLabel.replace(/[。．.…]+$/, "") + "。".repeat(dots); }
   function startDots() {
     renderLabel();
     if (timer) return;
@@ -969,6 +969,11 @@ function addThinkTile(topic) {
       dots = 2;
       startDots();
       scrollChat();
+    },
+    setCommand(text) {
+      if (finished || !text) return;
+      baseLabel = String(text).trim().slice(0, 40);
+      renderLabel();
     },
     addIcon(kind, title) {
       const key = kind + ":" + (title || "");
@@ -1543,7 +1548,7 @@ async function send() {
     "検索結果が渡されていない場合も「検索できない」と断言せず、最新情報が必要なら検索モードの利用を案内してよいです。" +
     "画像を送る場合は ![説明](画像URL) 形式、動画を送る場合は [説明](動画URL) 形式で書くと、アプリ内に表示されます。" +
     "Markdown（見出し・太字・リスト・表・コードブロック等）はアプリで描画されます。" +
-    "思考の中では、作業の段階が変わるたびに %%%%%%いま何をしているか%%%%%% の形式で現在の作業を短く宣言してください（例: %%%%%%ファイルを作成しています%%%%%%）。この宣言はアプリのステータス表示に使われます。本文（回答）には書かないでください。" +
+    "重要: 思考の中に、説明ではなく %%%%%%質問を確認しています%%%%%% のような宣言文字列そのものを必ず書いてください。作業が進んだら %%%%%%ファイルを作成しています%%%%%%、%%%%%%回答を作成しています%%%%%% のように、その都度%%%%%%で囲んだ宣言文字列そのものを書いてください。宣言について考えるだけでは不十分で、文字列自体を出力しなければアプリの表示は更新されません。" +
     "グラフを作る場合は ```chart コードブロックに {\"type\":\"bar|line|pie\",\"title\":\"題\",\"labels\":[...],\"data\":[...]} のJSONを書いてください。" +
     "動くWebページや図を作る場合は ```artifact:html タイトル コードブロックに完全なHTMLを、SVG図は ```artifact:svg タイトル にSVGを書いてください。アプリ内でアーティファクトとして表示されます。" +
     (tonePrompt() ? "\n" + tonePrompt() : "") +
@@ -1565,7 +1570,7 @@ async function send() {
   }
   const messages = [{ role: "system", content: systemPrompt }]
     .concat(history, [userMessage]);
-  let thinkText = "", contentText = "", bubble = null, fade = null, thinkDone = false;
+  let thinkText = "", contentText = "", rawContent = "", bubble = null, fade = null, thinkDone = false;
 
   try {
     await streamChat({
@@ -1582,9 +1587,12 @@ async function send() {
           thinkDone = true;
           tile.setPhase("create");
         }
-        contentText += c;
+        rawContent += c;
+        const cmds = [...rawContent.matchAll(/%%%%%%([^%]+)%%%%%%/g)];
+        if (cmds.length) tile.setCommand(cmds[cmds.length - 1][1]);
+        contentText = rawContent.replace(/%%%%%%[^%]*%%%%%%/g, "").replace(/%{2,}$/, "").trim();
         if (!bubble) { bubble = addBubble("ai", ""); fade = makeFadeStream(bubble); }
-        fade.push(c);
+        bubble.innerHTML = renderMarkdown(contentText, true);
       }
     });
     tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)));
@@ -1619,7 +1627,7 @@ async function send() {
       setStatus("接続失敗", "err");
     }
   } finally {
-    fade?.flush();
+    if (bubble && contentText) bubble.innerHTML = renderMarkdown(contentText);
     sending = false;
     activeController = null;
     setSendMode(false);
