@@ -492,7 +492,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "3.7";
+const APP_VERSION = "3.8";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -990,19 +990,10 @@ function addThinkTile(topic) {
       const cmds = [...thinkRaw.matchAll(/%%%%%%([^%]+)%%%%%%/g)];
       const displayRaw = thinkRaw.replace(/%%%%%%[^%]*%%%%%%/g, "").replace(/%{2,}$/, "");
       textEl.innerHTML = renderMarkdown(displayRaw, true);
-      if (!finished) {
-        if (cmds.length) {
-          baseLabel = cmds[cmds.length - 1][1].trim().slice(0, 40);
-          renderLabel();
-        } else {
-          // コマンドがない間は思考の最新の一文をリアルタイム表示
-          const tail = displayRaw.replace(/```[\s\S]*?(```|$)/g, " ")
-            .split(/[\n。]/).map(x => x.trim()).filter(Boolean).pop() || "";
-          if (tail) {
-            baseLabel = tail.length > 26 ? tail.slice(0, 26) + "…" : tail;
-            renderLabel();
-          }
-        }
+      // ラベルが変わるのは %%%%%%コマンド%%%%%% が来たときだけ
+      if (!finished && cmds.length) {
+        baseLabel = cmds[cmds.length - 1][1].trim().slice(0, 40);
+        renderLabel();
       }
       body.scrollTop = body.scrollHeight;
     },
