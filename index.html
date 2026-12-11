@@ -470,6 +470,11 @@
         <input type="text" id="s-tone-custom" placeholder="例: 昭和の刑事ドラマ風に話す" />
       </div>
 
+      <div class="field">
+        <label class="switch-row"><span>重要度判別（簡単な用件は短く考える）</span>
+          <input type="checkbox" id="s-autojudge" /></label>
+      </div>
+
       <h3>メモリ</h3>
       <div class="field">
         <label>保存されたメモリ（会話をまたいで覚えています）</label>
@@ -508,7 +513,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const APP_VERSION = "4.3";
+const APP_VERSION = "4.4";
 const LS_KEY = "qwenfree-settings-v1";
 const defaults = {
   url: "",
@@ -517,6 +522,7 @@ const defaults = {
   model: "qwen3.5:9b",
   think: true,
   thinkLevel: "mid",    // none / low / mid / high
+  autoJudge: true,      // 重要度判別で思考の深さを自動調整
   ctx: 4096,
   temp: 0.7,
   topp: 0.95,
@@ -542,6 +548,16 @@ S.think = S.thinkLevel !== "none";
 S.search = true; // 検索は常時ON
 if (!["ollama", "openai"].includes(S.apiFormat)) S.apiFormat = "ollama";
 function save() { try { localStorage.setItem(LS_KEY, JSON.stringify(S)); } catch (e) {} }
+function judgeImportance(text, atts) {
+  const t = (text || "").trim();
+  if (atts && atts.length) return "high";
+  if (/```|コード|プログラム|設計|比較|分析|なぜ|理由|仕組み|作って|作成|書いて|翻訳|要約|計算|証明|計画|相談|おすすめ|違い/.test(t)) return "high";
+  if (t.length >= 120) return "high";
+  if (/^(おはよう|こんにちは|こんばんは|ありがとう|ありがと|おつかれ|お疲れ|はい|うん|ok|了解|なるほど|へー|すごい|やった|いいね|そうなんだ|わかった|bye|バイバイ|おやすみ)/i.test(t) && t.length <= 30) return "low";
+  if (t.length <= 20 && !/[？?]/.test(t)) return "low";
+  if (t.length <= 40) return "mid";
+  return "mid";
+}
 function tonePrompt() {
   const tones = {
     standard: "",
@@ -1598,10 +1614,17 @@ async function send() {
   }
   tile.setPhase("think");
 
+  let effectiveLevel = S.thinkLevel;
+  if (S.autoJudge && S.thinkLevel !== "none") {
+    const imp = judgeImportance(text, atts);
+    if (imp === "low") effectiveLevel = "low";
+    else if (imp === "high" && S.thinkLevel === "mid") effectiveLevel = "high";
+  }
   const levelPrompt = {
+    none: "思考は最小限にして、すぐに簡潔に答えてください。",
     low: "思考は短く要点だけにしてください。回答も簡潔にまとめてください。",
     high: "じっくり深く考えてください。複数の観点から検討し、根拠や注意点まで丁寧に答えてください。"
-  }[S.thinkLevel];
+  }[effectiveLevel];
   const systemPrompt =
     "あなたはQwenFreeというAIです。このアプリには検索モードがあり、ユーザーがONにすればアプリがWeb検索した結果が渡されます。" +
     "検索結果が渡された場合は「検索できない」と言わず、結果をそのまま貼り付けずに自分の言葉で要約・統合して答えてください。" +
@@ -1789,6 +1812,7 @@ function bindSettings() {
   $("s-predict").value = S.predict;
   $("s-repeat").value = S.repeat;
   $("s-readaloud").checked = !!S.readAloud;
+  $("s-autojudge").checked = S.autoJudge !== false;
   fillVoiceSelect();
   $("s-tone").value = S.tone || "standard";
   $("s-tone-custom").value = S.toneCustom || "";
@@ -1946,6 +1970,7 @@ $("reset-tuning").addEventListener("click", () => {
   S.predict = defaults.predict; S.repeat = defaults.repeat;
   save(); bindSettings();
 });
+$("s-autojudge").addEventListener("change", e => { S.autoJudge = e.target.checked; save(); });
 $("s-readaloud").addEventListener("change", e => {
   S.readAloud = e.target.checked; save();
   if (!S.readAloud && window.AndroidBridge) AndroidBridge.stopSpeak();
