@@ -1,0 +1,14 @@
+{
+  "name": "qwenfree-site",
+  "version": "1.0.0",
+  "private": true,
+  "description": "QwenFree HTML を Cloudflare Worker `room-chat` として配信する",
+  "type": "module",
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "types": "wrangler types"
+  },
+  "devDependencies": {
+    "wrangler": "^4.173.1"
+  }
+}

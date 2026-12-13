@@ -1,0 +1,120 @@
+# QwenFree Web（v6.0）
+
+黒基調の AI チャットアプリ。Cloudflare Worker `room-chat` として配信する静的サイト＋
+軽量の Worker スクリプトで、中継 API は別 Worker `qwenfree-relay`（`../qwenfree-relay`）。
+
+- 公開URL: <https://room-chat.natlium0000.workers.dev>
+- 中継 API: <https://qwenfree-relay.natlium0000.workers.dev>（`/v1`、既定）
+- 既定モデル: `nvidia/nemotron-3-ultra-550b-a55b`
+- 表記バージョン: **v6.0**（設定画面の「このアプリ」に表示）
+
+## 構成
+
+| ファイル | 役割 |
+| --- | --- |
+| `public/index.html` | マークアップのみ。インライン `<style>` / `<script>` / `style=` / `on*=` はゼロ |
+| `public/style.css` | 全スタイル（モノクロ＋2px 角丸。アクセントは `#93a5e8` / `#2ee6a8`） |
+| `public/app.js` | 全ロジック。イベントはすべて `addEventListener`、描画は `esc()` / `textContent` |
+| `public/artifact-sandbox.html` | アーティファクト実行用のサンドボックス文書（iframe 内だけ） |
+| `src/index.ts` | 静的アセット配信＋セキュリティヘッダー（アプリ用 / サンドボックス用の 2 種 CSP） |
+| `wrangler.jsonc` | `name: room-chat`, `assets.html_handling: "none"`, `run_worker_first: true` |
+| `backup/` | 各版の控え（配信対象外） |
+
+`node_modules` は `/workspace/cloudflare-room-chat/node_modules` へのシンボリックリンク
+（wrangler 4.173.1 を共用）。リポジトリには含めない。
+
+## v6.0 の変更（2026-12-13）
+
+### 1. 究極精度モード（新機能）
+
+「好みのイラストを探したい」のような漠然とした要望から、**いちばん好みのもの**を
+1つ見つけ出すための対話モード。
+
+- **トグル**: コンポーザーの「検索」の隣に `#op-precision`（照準のモノクロ線画 SVG ＋
+  `究極精度`）。オンで青 `#93a5e8`。状態は `localStorage`（`precisionOn`）に保存。
+- **AI への指示**: `systemPrompt()` に `precisionPrompt()` を追加。短い質問＋
+  ` ```precision ` ブロック（JSON 1ブロックだけ）で 4〜6 択のタイルを出し、
+  2〜4 ターンで絞り込んだら、または「結論を見る」で、具体的な提案（作風・ジャンル名、
+  検索キーワード、画像生成プロンプト例、参考作品の方向性）を提示して完了する。
+- **ブロック形式**:
+
+  ````
+  ```precision
+  {"question":"どんなテイストが好みですか？","multi":true,"options":["リアル風","アニメ風","水彩・厚塗り風","ドット・レトロ風"],"allowDone":true}
+  ```
+  ````
+
+- **タイル UI**: `renderPrecision()` が JSON をパースし、チャット内に角丸 2px・
+  モノクロの選択タイル群を描画。タップで選択/解除（`multi` なら複数、`false` なら 1つ）。
+  下部に「選んだ条件で次へ進む」と「今すぐこの条件で結論を見る」。押すと選択内容が
+  `選択: …（この条件で次の絞り込みへ / この条件で結論を見る）` というユーザーメッセージ
+  として自動送信され、次のステップへ進む。
+- **安全側の扱い**: JSON が壊れている・`options` が空などのときはクラッシュせず、
+  普通のコードブロックとして表示する。タイルは `esc()` で描画し、`on*=` は使わず
+  イベント委譲（`data-pc-opt` / `data-pc-next` / `data-pc-done`）で動かす。
+
+### 2. 自動モデル選択の修正
+
+- 長文・コードで `moonshotai/kimi-k3.1-pro` を選んで上流 404 → 毎回「切替の通知」が
+  出ていた問題を修正。`kimi-k3.1-pro` は一覧には出るが上流で 404 になるため
+  `AUTO_BLOCKED` に入れ、自動選択では絶対に選ばない。
+- 画像は `nvidia/nemotron-3.5-super-vl-120b-a12b`（VLM）、それ以外は
+  `nvidia/nemotron-3-ultra-550b-a55b`。開始できないときの予備は
+  `minimaxai/minimax-m3.1-flash`。
+
+### 3. バージョン表記
+
+- `APP_VERSION = "6.0"`。設定画面に `v6.0` と表示。
+
+### 4. v6.0 に含めた以前の改善（開発中の内部版 7.0〜8.1）
+
+- 送信直後は自分のメッセージを `#chat` の最上段に固定（`pinToTop()` ＋末尾スペーサー、
+  返答がはみ出した分だけ追従、手動スクロールで解除）。
+- ヘッダー右上をモノクロ線画 SVG 記号に統一（履歴・新規・消去・部屋・設定）。
+- モデルの「自動選択（auto）」、検索トグル（虫眼鏡＋`検索`、ON で緑）、
+  思考レベルの `思考: 中` 表記、マイクを送信ボタン左の円形ボタンに。
+- 起動時の挨拶を時間帯（朝/昼/夕方/夜）で切り替える多言語表示。
+- 送信メッセージのレイアウトを揺らさないよう、スターターチップは廃止。
+
+## 機能
+
+- Default API（中継 Worker）既定・API キー空なら中継のキー
+- モデル一覧取得・選択、思考レベル（なし/低/中/高）＋重要度判別、temperature / top_p / ctx /
+  max tokens / repeat_penalty、口調プリセット
+- SSE ストリーミング＋思考過程（`reasoning_content` / Ollama `thinking`）の折りたたみ
+- Markdown（見出し・表・コード・引用・タスクリスト）、コードコピー、
+  `chart`、`artifact:html` / `artifact:svg`、`precision`（選択タイル）
+- 複数スレッド（`localStorage` 自動保存・切替・削除・新規）
+- 画像/動画/テキスト添付、ローカルメモリ、マルチユーザー部屋、読み上げ
+
+## セキュリティ
+
+アプリ本体（`index.html` ほか）:
+
+```
+default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:;
+font-src 'self';
+connect-src 'self' https://qwenfree-relay.natlium0000.workers.dev https://www.bing.com https://html.duckduckgo.com https://api.github.com https:;
+object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+```
+
+- インライン `<style>` / `<script>` / `style=` / `on*=` は 0 件。JS が付ける `style` 属性は
+  挨拶のフォントと入力欄の高さだけ。
+- `X-Content-Type-Options: nosniff` / `X-Frame-Options: DENY` / `Referrer-Policy: no-referrer` /
+  `Permissions-Policy: camera=(), microphone=(), geolocation=()` /
+  `Strict-Transport-Security` / `Cache-Control: no-store`。
+- `/artifact-sandbox.html` だけは専用 CSP（`script-src 'unsafe-inline'; style-src 'unsafe-inline';
+  connect-src 'none'`、`frame-ancestors https://room-chat.natlium0000.workers.dev`）。
+  iframe は `sandbox="allow-scripts allow-forms allow-modals"`（`allow-same-origin` なし）。
+
+## デプロイ
+
+```sh
+export PATH="/workspace/.devtools/node-v26.15.0-linux-x64/bin:$PATH"
+cd web            # このリポジトリでは web/（作業環境では qwenfree-site/）
+CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler deploy
+curl -sI https://room-chat.natlium0000.workers.dev | grep -Ei "content-security|cache-control"
+```
+
+`wrangler.jsonc` の `account_id` はデプロイ先の識別子（秘密情報ではない）。
+API トークンは環境変数 `CLOUDFLARE_API_TOKEN` から渡し、リポジトリには置かない。

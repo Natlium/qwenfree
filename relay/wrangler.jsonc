@@ -1,0 +1,30 @@
+{
+  // QwenFree 用の中継 Worker（NVIDIA NIM / OpenAI互換 + ルームAPI）
+  // 公開URL: https://qwenfree-relay.natlium0000.workers.dev
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "qwenfree-relay",
+  "account_id": "81388252d39702d48c6d814521694544",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-04-01",
+
+  // ルームごとの Durable Object（SQLite ストレージ版）
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "RELAY_ROOM",
+        "class_name": "RelayRoom"
+      }
+    ]
+  },
+
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RelayRoom"]
+    }
+  ],
+
+  "observability": {
+    "enabled": true
+  }
+}

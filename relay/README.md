@@ -1,0 +1,51 @@
+# qwenfree-relay
+
+QwenFree 用の中継 Worker。NVIDIA NIM（OpenAI 互換 API）へのプロキシと、
+QwenFree のマルチユーザー部屋 API（Durable Object）を提供する。
+
+- 公開URL: <https://qwenfree-relay.natlium0000.workers.dev>
+- アカウント: `natlium0000@gmail.com` / `81388252d39702d48c6d814521694544`
+
+## エンドポイント
+
+| メソッド | パス | 内容 |
+| --- | --- | --- |
+| GET | `/v1/models` | 上流 `https://integrate.api.nvidia.com/v1/models` へ中継 |
+| POST | `/v1/chat/completions` | 上流 `.../v1/chat/completions` へ中継（SSE `stream:true` 透過） |
+| GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
+| GET/POST | `/room/:code/messages` | `{ messages: [{ name, text, at }] }` / `{ ok: true }` |
+| GET/POST | `/room/:code/memory` | `{ memory: string[] }` / `{ ok: true }`（`{add}` / `{remove:index}`） |
+| GET/POST | `/room/:code/presence` | `{ members: {...} }` / `{ ok: true }` |
+
+## セキュリティ
+
+- 許可 Origin は `https://room-chat.natlium0000.workers.dev` と
+  `https://qwenfree-spin.natlium0000.workers.dev` の 2 つ。いずれかと完全一致した場合のみ
+  その Origin を `Access-Control-Allow-Origin` に返し、Origin 不一致・Origin 無しは 403。
+- 上流 URL はコード上で固定（リクエスト入力から URL を受け付けない = SSRF 防止）。
+- 認証: クライアントの `Authorization: Bearer ...` があればそれを、無ければ Worker シークレット
+  `NVIDIA_API_KEY` を上流へ送る。
+- IP（`CF-Connecting-IP`）単位のレート制限: `/v1/chat/completions` 20/分、`/v1/models` 60/分、
+  `/search` 20/分、ルーム書き込み 120/分（さらに DO 側でメッセージ 30/分/部屋/IP）。
+- `/search`: クエリは制御文字を除いて整形し 1〜200 文字（超過 400）。上流は固定で
+  DuckDuckGo HTML（`https://html.duckduckgo.com/html/`）→ Wikipedia 検索 API（ja/en）→
+  DuckDuckGo Instant Answer の順（DuckDuckGo と Wikipedia は並行取得し、結果のあった方を採用）。
+  リクエストから URL を受け付けない（SSRF 防止）。返すのはタイトル・`http(s)` の URL・
+  スニペット（最大 8 件）だけで、HTML はそのまま返さない。
+- ボディサイズ: API 2MB（超過 413）、ルーム 32KB。JSON バリデーション。
+- ルームコード `/^[A-HJ-NP-Z2-9]{8,12}$/`。名前 24 文字、メッセージ 4000 文字・履歴 200 件、
+  メモリ 200 文字・50 件。無操作 30 分で Alarm が部屋データを削除。
+- 全レスポンスに `X-Content-Type-Options: nosniff` / `Cache-Control: no-store` /
+  `Referrer-Policy: no-referrer` / `X-Frame-Options: DENY`。
+- エラー時は内部情報・スタックトレース・キーを返さない。
+
+## デプロイ
+
+```sh
+export PATH="/workspace/.devtools/node-v26.15.0-linux-x64/bin:$PATH"
+cd /workspace/qwenfree-relay
+CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler deploy
+printf '%s' "$NVIDIA_API_KEY" | CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler secret put NVIDIA_API_KEY
+```
+
+`node_modules` は `/workspace/cloudflare-room-chat/node_modules` へのシンボリックリンク（wrangler 共用）。

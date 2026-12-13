@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark light" />
+<title>Artifact</title>
+<script>
+/* アーティファクトの実行サンドボックス。
+   親ページ（QwenFree SPIN Edition）から postMessage で受け取った HTML を
+   document.write でこの文書に描き込む。iframe は sandbox="allow-scripts" で
+   読み込まれるため不透明オリジンになり、親の DOM・Cookie・ストレージには触れない。
+   このページ自体は外部ネットワークを使わない（connect-src 'none'）。 */
+(function () {
+  "use strict";
+  var rendered = false;
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || data.type !== "qwenfree-artifact" || typeof data.code !== "string") return;
+    if (rendered) return;
+    rendered = true;
+    document.open();
+    document.write(data.code);
+    document.close();
+  });
+  // 親が取りこぼした場合に備えて、準備できたことも知らせる
+  try {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "qwenfree-artifact-ready" }, "*");
+    }
+  } catch (e) { /* 親に届かなくても描画には影響しない */ }
+})();
+</script>
+</head>
+<body></body>
+</html>

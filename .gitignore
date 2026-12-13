@@ -5,3 +5,11 @@
 android/out/
 android/assets/index.html
 .env
+
+# v6.0: 依存と wrangler の作業ファイル（web/ と relay/ は node_modules をコミットしない）
+web/node_modules/
+relay/node_modules/
+node_modules/
+.wrangler/
+**/.wrangler/
+.dev.vars
