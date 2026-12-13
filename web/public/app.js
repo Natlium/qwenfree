@@ -28,6 +28,47 @@
   const MAX_THREAD_MESSAGES = 80;
   const MAX_FILE_BYTES = 30 * 1024 * 1024;
 
+  /* ------------------------------------------------- Android ブリッジ（任意） */
+  /* Android 版は WebView で、このページを https://room-chat… から開く。
+     WebView には speechSynthesis が無く、バックグラウンドでは OS の通知も出せないため、
+     MainActivity の AndroidBridge（setGenerating / notifyDone / getVoices / setVoice /
+     speak / stopSpeak / startVoiceInput）に読み上げと生成中の維持を任せる。
+     ブラウザでは window.AndroidBridge が無いので、以下はすべて素通りする。 */
+  function bridge() {
+    try {
+      return typeof window.AndroidBridge !== "undefined" && window.AndroidBridge
+        ? window.AndroidBridge
+        : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** Android 側の TTS ボイス一覧（{name, lang} の形にそろえる）。 */
+  function bridgeVoices() {
+    const b = bridge();
+    if (!b) return [];
+    try {
+      const raw = JSON.parse(b.getVoices() || "[]");
+      if (!Array.isArray(raw)) return [];
+      return raw
+        .filter((v) => v && v.name)
+        .map((v) => ({ name: String(v.name), lang: String(v.locale || ""), quality: v.quality }));
+    } catch (e) {
+      return [];
+    }
+  }
+
+  /** 読み上げを止める（ブラウザ / Android の両方）。 */
+  function cancelSpeech() {
+    const b = bridge();
+    if (b) {
+      try { b.stopSpeak(); } catch (e) {}
+      return;
+    }
+    try { speechSynthesis.cancel(); } catch (e) {}
+  }
+
   const chatEl = $("chat");
   const heroEl = $("hero");
   const greetingEl = $("greeting");
@@ -1535,6 +1576,10 @@
     sendEl.classList.toggle("stop", !!generating);
     sendEl.title = generating ? "停止" : "送信";
     sendEl.setAttribute("aria-label", generating ? "停止" : "送信");
+    // Android: 生成中だけフォアグラウンドサービスを動かし、画面を離れて落とされないようにする
+    if (bridge()) {
+      try { AndroidBridge.setGenerating(!!generating); } catch (e) {}
+    }
   }
 
   function judgeImportance(text, atts) {
@@ -1804,6 +1849,9 @@
         }
         if (roomMode) postRoomMessage("AI", contentText);
         if (S.readAloud) speak(contentText);
+        if (bridge()) {
+          try { AndroidBridge.notifyDone("QwenFree", stripForSpeech(contentText).slice(0, 120) || "回答が届きました"); } catch (e) {}
+        }
         maybeScroll(false);
       }
       setStatus("接続OK・" + modelLabel(usedModel) + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
@@ -1844,6 +1892,7 @@
   /* ---------------------------------------------------------------- 音声 */
 
   function voices() {
+    if (bridge()) return bridgeVoices();
     if (!window.speechSynthesis) return [];
     try {
       return (speechSynthesis.getVoices() || []).slice().sort((a, b) => {
@@ -1884,6 +1933,14 @@
   }
 
   function speak(text) {
+    const b = bridge();
+    if (b) {
+      try {
+        if (S.voiceName) b.setVoice(S.voiceName);
+        b.speak(stripForSpeech(text));
+      } catch (e) {}
+      return;
+    }
     if (!window.speechSynthesis) return;
     try {
       speechSynthesis.cancel();
@@ -1925,7 +1982,7 @@
       $("s-readaloud").checked = S.readAloud;
       toggle.textContent = S.readAloud ? "自動読み上げ ON" : "自動読み上げ OFF";
       toggle.classList.toggle("on", S.readAloud);
-      if (!S.readAloud) { try { speechSynthesis.cancel(); } catch (e) {} }
+      if (!S.readAloud) cancelSpeech();
     });
     head.appendChild(toggle);
     panel.appendChild(head);
@@ -1969,6 +2026,17 @@
     const foot = document.createElement("div");
     foot.className = "op-choices";
     foot.appendChild(readBtn);
+    if (bridge()) {
+      // Android だけ: WebView の音声認識ダイアログを開き、結果を入力欄へ入れる
+      const micBtn = document.createElement("button");
+      micBtn.type = "button";
+      micBtn.className = "op-choice";
+      micBtn.textContent = "音声で入力";
+      micBtn.addEventListener("click", () => {
+        try { AndroidBridge.startVoiceInput(); } catch (e) {}
+      });
+      foot.appendChild(micBtn);
+    }
     panel.appendChild(foot);
   }
 
@@ -2986,9 +3054,7 @@
     S.readAloud = e.target.checked;
     saveSettings();
     syncOps();
-    if (!S.readAloud) {
-      try { speechSynthesis.cancel(); } catch (err) {}
-    }
+    if (!S.readAloud) cancelSpeech();
   });
 
   // 設定: メモリ
@@ -3042,6 +3108,15 @@
     else if (!$("room-modal").hidden) closeRoom();
     else closeOpPanels();
   });
+
+  // Android: 音声認識の結果を受け取って入力欄に入れる（MainActivity が呼ぶ）
+  window.onVoiceResult = (text) => {
+    const v = String(text == null ? "" : text).trim();
+    if (!v) return;
+    inputEl.value = inputEl.value ? inputEl.value.replace(/\s*$/, " ") + v : v;
+    inputEl.dispatchEvent(new Event("input"));
+    inputEl.focus();
+  };
 
   // 音声一覧は非同期で届くことがある
   if (window.speechSynthesis) {

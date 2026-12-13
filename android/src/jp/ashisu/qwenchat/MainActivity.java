@@ -30,7 +30,10 @@ import android.widget.Toast;
 import android.widget.FrameLayout;
 
 public class MainActivity extends Activity {
-    private static final String HOME_URL = "file:///android_asset/index.html";
+    /* v6.0: Web 版（Cloudflare Worker room-chat）をそのまま開く。
+       正規の HTTPS オリジンなので file:// の特権は要らない。 */
+    private static final String HOME_URL = "https://room-chat.natlium0000.workers.dev/";
+    private static final String HOME_HOST = "room-chat.natlium0000.workers.dev";
     private WebView webView;
     private ValueCallback<Uri[]> filePathCallback;
     private static final int FILE_CHOOSER_REQUEST = 1001;
@@ -69,11 +72,12 @@ public class MainActivity extends Activity {
         settings.setSupportMultipleWindows(true);
         settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setMediaPlaybackRequiresUserGesture(true);
-        settings.setAllowFileAccess(true);
+        // v6.0: 画面は HTTPS の room-chat なので、file:// 由来の特権は一切与えない
+        //       （ローカルの HTML を開いたときの CORS 迂回もできなくなる）
+        settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(false);
         settings.setAllowFileAccessFromFileURLs(false);
-        // NVIDIA NIM等CORSヘッダーを返さないAPIへfile://からfetchするため有効化
-        settings.setAllowUniversalAccessFromFileURLs(true);
+        settings.setAllowUniversalAccessFromFileURLs(false);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         }
@@ -180,12 +184,31 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** アプリ内（WebView）で開く URL か。false なら WebView がそのまま読み込む。 */
+    private boolean isInAppUrl(String url) {
+        if (url == null) return false;
+        if (url.startsWith("file:///android_asset/") || url.startsWith("about:")
+                || url.startsWith("data:") || url.startsWith("blob:")) {
+            return true;
+        }
+        try {
+            Uri uri = Uri.parse(url);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme))
+                    && host != null && HOME_HOST.equalsIgnoreCase(host)) {
+                return true;
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     private boolean handleUrl(String url) {
         if (url == null) return true;
-        if (url.startsWith("file:///android_asset/") || url.startsWith("about:")
-                || url.startsWith("data:")) {
-            return false;
-        }
+        // アプリ本体（room-chat）と内部スキームは WebView 内で処理する
+        if (isInAppUrl(url)) return false;
+        // 参考リンクなど外部 URL は従来どおり外部ブラウザで開く
         openExternal(url);
         return true;
     }
