@@ -13,6 +13,8 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET | `/v1/models` | 上流 `https://integrate.api.nvidia.com/v1/models` へ中継 |
 | POST | `/v1/chat/completions` | 上流 `.../v1/chat/completions` へ中継（SSE `stream:true` 透過） |
 | GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
+| GET | `/weather?q=地名` | 天気（Open-Meteo 固定上流）。`{ query, place, current, hourly, daily }`。見つからないときは 404 |
+| GET | `/news?q=検索語` | ニュース見出し。`{ query, source, count, matched, items: [{ title, url, source, published }] }` |
 | GET/POST | `/room/:code/messages` | `{ messages: [{ name, text, at }] }` / `{ ok: true }` |
 | GET/POST | `/room/:code/memory` | `{ memory: string[] }` / `{ ok: true }`（`{add}` / `{remove:index}`） |
 | GET/POST | `/room/:code/presence` | `{ members: {...} }` / `{ ok: true }` |
@@ -21,6 +23,22 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | POST | `/feedback` | フィードバックの保存。`{ kind: bug\|request\|ui\|model, body, context? }` → `{ ok, id, count }`（Durable Object `FeedbackBox`） |
 | POST | `/pair/create` | 設定ペアリングのコード発行。`{ settings, memories?, version? }` → `{ ok, code, expiresAt, expiresIn, settingsCount, memoryCount }`（Durable Object `PairBox`。ペイロード 24KB まで） |
 | POST | `/pair/claim` | コードの引き換え。`{ code }` → `{ ok, settings, memories, version }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+
+## v6.4 の変更（2026-12-14）— 天気・ニュース・生成中の本文共有
+
+- **`GET /weather?q=地名`** を追加。上流は **Open-Meteo**（`geocoding-api.open-meteo.com` で地名検索 →
+  `api.open-meteo.com/v1/forecast` で現在・12 時間・7 日分）に固定し、API キーは不要です。
+  地名は 1〜80 文字、IP 20/分。日本語の県名・主要都市・主要な海外都市は固定の対応表で英語名に寄せてから検索します。
+  返すのは地点・現在の天気（気温・体感・湿度・降水・風・天気コードの日本語説明）・時間別・日別だけで、
+  上流の生データはそのまま返しません。
+- **`GET /news?q=検索語`** を追加。NHK の RSS（トップ＋分野 8 本）を先に取得して見出しを検索語で絞り、
+  合う見出しが無いときだけ Google News RSS / Bing ニュース RSS を 2.5 秒の待ち時間で試します。
+  返すのは見出し・`https` の URL・配信元・日時だけ（`matched` は検索語に合ったか）。
+  XML は DOMParser を使わず、長さ制限つきの安全な抽出で `<item>` だけを読み、タグとエンティティを落とします。
+  IP 15/分。
+- **`/room/:code/presence` に `text` を追加**（生成中の本文の抜粋、最大 1200 字）。既存の部屋のテーブルにも
+  `ALTER TABLE` で後から列を足すので、古い部屋がそのまま使えます。アプリはこれで、生成中のメンバーの
+  入力欄上に「思考」と「生成中の本文」をリアルタイム表示します。
 
 ## v6.3 の変更（2026-12-14）— 設定ペアリング
 
@@ -52,7 +70,7 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 - 認証: クライアントの `Authorization: Bearer ...` があればそれを、無ければ Worker シークレット
   `NVIDIA_API_KEY` を上流へ送る。
 - IP（`CF-Connecting-IP`）単位のレート制限: `/v1/chat/completions` 20/分、`/v1/models` 60/分、
-  `/search` 20/分、ルーム書き込み 120/分、ルームゲームの書き込み 240/分
+  `/search` 20/分、`/weather` 20/分、`/news` 15/分、ルーム書き込み 120/分、ルームゲームの書き込み 240/分
   （さらに DO 側でメッセージ 30/分/部屋/IP）。ゲームの GET 同期は数えない。
 - `/search`: クエリは制御文字を除いて整形し 1〜200 文字（超過 400）。上流は固定で
   DuckDuckGo HTML（`https://html.duckduckgo.com/html/`）→ Wikipedia 検索 API（ja/en）→

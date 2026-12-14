@@ -39,6 +39,9 @@
   </header>
 
   <div class="room-notice" id="room-notice" hidden></div>
+  <div class="timer-bar" id="timer-bar" hidden aria-label="タイマー">
+    <div class="timer-rows" id="timer-rows"></div>
+  </div>
   <div class="pair-banner" id="pair-banner" hidden>
     <span class="pair-banner-text">設定を引き継げます。Web で発行したペアリングコードを入れてください。</span>
     <span class="pair-banner-actions">
@@ -53,7 +56,6 @@
     </section>
   </main>
 
-  <div class="room-gen" id="room-gen-status" hidden></div>
   <div class="typing" id="typing-indicator" hidden></div>
   <section class="room-game" id="room-game-panel" aria-label="ルームゲーム" hidden>
     <div class="rg-head">
@@ -75,6 +77,16 @@
   <div class="room-bar" id="room-bar" hidden>
     <button type="button" class="btn" id="send-user-only">USERのみ</button>
     <button type="button" class="btn primary" id="send-to-ai">AIに送信</button>
+  </div>
+
+  <div class="composer-mist" id="composer-mist" aria-hidden="true"></div>
+  <div class="gen-dock" id="gen-dock" hidden>
+    <button type="button" class="dock-head" id="gen-dock-toggle" aria-expanded="false" aria-controls="gen-dock-body">
+      <span class="dock-dot" aria-hidden="true"></span>
+      <span class="dock-label rainbow-text" id="gen-dock-label">AIが生成中</span>
+      <svg class="dock-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+    </button>
+    <div class="dock-body" id="gen-dock-body"><div class="dock-text" id="gen-dock-text"></div></div>
   </div>
 
   <div class="composer" id="composer">
@@ -102,6 +114,9 @@
     </div>
     <button type="button" class="op-btn" id="voice-btn" aria-label="音声" title="音声">
       <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.6" width="6" height="11" rx="3" /><path d="M5.4 11a6.6 6.6 0 0 0 13.2 0" /><path d="M12 17.6V21M9 21h6" /></svg>
+    </button>
+    <button type="button" class="stop-btn" id="stop" aria-label="停止" title="生成を停止" hidden>
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" stroke="#000" stroke-width="2.2" stroke-linejoin="miter"/></svg>
     </button>
     <button type="button" class="send" id="send" aria-label="送信" title="送信">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h15M13 5l7 7-7 7" stroke="#000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/></svg>
@@ -164,6 +179,11 @@
     <div class="field">
       <label class="field-label" for="s-model-text">モデル名（手入力）</label>
       <input type="text" id="s-model-text" placeholder="nvidia/nemotron-3-ultra-550b-a55b" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="field">
+      <span class="field-label">お気に入りモデル</span>
+      <div class="fav-chips" id="fav-chips"></div>
+      <p class="note">★はコンポーザーのモデル一覧（入力欄のモデル名）で登録・解除できます。お気に入りは一覧の先頭に並びます。</p>
     </div>
     <button type="button" class="btn primary wide" id="test-btn">接続テスト</button>
     <p class="result" id="test-result"></p>
@@ -265,6 +285,37 @@
       <label class="switch"><input type="checkbox" id="s-readaloud" /><span class="track" aria-hidden="true"></span></label>
     </div>
     <p class="note">ブラウザでは音声入力は無効にしているため読み上げのみ使えます（Android 版は「音声で入力」も使えます）。</p>
+
+    <h3 class="sec">メディア生成（画像・動画）</h3>
+    <p class="note">画像・動画を生成する API をここに設定します。未設定のあいだは、チャットで頼まれても案内だけを表示します（生成は呼びません）。チャットで「画像を作って」「動画にして」と頼むと、生成カードが出ます。</p>
+    <div class="field">
+      <label class="field-label" for="s-media-provider">生成 API</label>
+      <select id="s-media-provider">
+        <option value="">未設定（案内のみ）</option>
+        <option value="openai">OpenAI 互換（images/generations）</option>
+        <option value="custom">カスタム（下の URL にそのまま POST）</option>
+      </select>
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-image-url">画像生成 API の URL</label>
+      <input type="url" id="s-media-image-url" placeholder="https://api.openai.com/v1/images/generations" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-image-model">画像モデル<span class="hint">空なら送信しません</span></label>
+      <input type="text" id="s-media-image-model" placeholder="gpt-image-1" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-video-url">動画生成 API の URL</label>
+      <input type="url" id="s-media-video-url" placeholder="https://example.com/v1/videos/generations" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-video-model">動画モデル<span class="hint">空なら送信しません</span></label>
+      <input type="text" id="s-media-video-model" placeholder="veo-3" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-key">APIキー<span class="hint">この端末にだけ保存します</span></label>
+      <input type="password" id="s-media-key" autocomplete="off" placeholder="API キー（必要な場合）" />
+    </div>
 
     <h3 class="sec">メモリ</h3>
     <p class="note">会話をまたいで覚えておくこと。AIが「覚えて」と言われたときだけ自動保存し、それ以外は確認してから保存します。</p>

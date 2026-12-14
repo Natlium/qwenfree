@@ -147,7 +147,7 @@ header .logo .free { color: #93a5e8; }
 .think.open .search-summary { display: flex; }
 .search-count { color: #8a8a8a; font-size: 12.5px; font-weight: 400; }
 /* 生成中: 青・赤・緑のグラデーションが文字の中を流れ、幻想的に発光する */
-.think.live .think-label {
+.think.live .think-label, .rainbow-text {
   background-image: linear-gradient(100deg,
     #1e90ff 0%, #38b6ff 6%, #8be9ff 11%, #ffffff 14%, #6ee7ff 17%,
     #7c6cff 24%, #c44dff 30%, #ff4d6d 38%, #ff2e4d 44%, #ff7a59 50%,
@@ -771,6 +771,204 @@ header .logo .free { color: #93a5e8; }
 /* ---------- 思考ステータスのアイコンログ（ステータス文字の右端） ---------- */
 .think-head .icon-log { margin-left: 2px; }
 .icon-log:empty { display: none; }
+
+
+/* ==========================================================================
+   v6.4 — マルチチャットの生成ボックス／モヤモヤ／停止ボタン／タイマー／生成カード
+   ========================================================================== */
+
+/* ---------- 停止ボタン（送信ボタンの隣・モノクロ線画の四角） ---------- */
+.stop-btn {
+  flex: none; width: 40px; height: 40px; padding: 0; border-radius: 50%;
+  border: 1px solid #3d3d3d; background: #141414; color: #e5e5e5;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-family: inherit; cursor: pointer; align-self: flex-end;
+}
+.stop-btn:hover { border-color: #5b6ee1; background: #1a1a1a; }
+.stop-btn:active { transform: scale(.94); }
+.stop-btn[hidden] { display: none; }
+.stop-btn svg { display: block; }
+.stop-btn svg rect { stroke: currentColor; }
+
+/* ---------- 入力欄から生えている「AI生成内容」ボックス（藍色・展開・スクロール） ---------- */
+.gen-dock {
+  margin: 8px 10px 0; padding: 5px 12px 7px;
+  border: 1px solid rgba(104, 128, 224, .55); border-bottom: none;
+  border-radius: 16px 16px 0 0;
+  background: linear-gradient(180deg, #162347 0%, #1b2b57 100%);
+  box-shadow: 0 -6px 20px rgba(20, 35, 78, .45);
+  position: relative; z-index: 2;
+}
+.gen-dock[hidden] { display: none; }
+#composer.docked {
+  margin-top: 0;
+  border-top-left-radius: 0; border-top-right-radius: 0;
+  border-top-color: rgba(104, 128, 224, .55);
+}
+.dock-head {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  background: none; border: none; padding: 3px 0; cursor: pointer;
+  font-family: inherit; text-align: left;
+}
+.dock-dot {
+  width: 7px; height: 7px; border-radius: 2px; flex: none;
+  background: #cfe0ff; box-shadow: 0 0 8px rgba(150, 190, 255, .9);
+  animation: dock-pulse 1.6s ease-in-out infinite;
+}
+@keyframes dock-pulse { 0%, 100% { opacity: .45; } 50% { opacity: 1; } }
+.dock-label {
+  flex: 1; min-width: 0; font-size: 13px; font-weight: 700; line-height: 1.5;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dock-chev { flex: none; color: #b9c8ff; transition: transform .28s ease; }
+.gen-dock.open .dock-chev { transform: rotate(180deg); }
+.dock-body {
+  max-height: 0; overflow: hidden; transition: max-height .3s ease;
+}
+.gen-dock.open .dock-body { max-height: 168px; overflow-y: auto; overscroll-behavior: contain; }
+.dock-text {
+  padding: 4px 2px 8px; font-size: 12.5px; line-height: 1.7;
+  color: #d7e2ff; white-space: pre-wrap; word-break: break-word;
+  scrollbar-width: thin; scrollbar-color: #465183 transparent;
+}
+.dock-text .dock-sub { display: block; color: #93a5c9; font-size: 11.5px; margin-top: 6px; }
+.dock-text .dock-status { display: block; color: #e6eeff; font-weight: 700; margin-bottom: 2px; }
+
+/* ---------- 生成中のモヤモヤ（生成元=青 / 他のメンバー=灰） ---------- */
+.composer-mist {
+  position: absolute; left: 0; right: 0; bottom: 0; height: 360px;
+  pointer-events: none; z-index: 0; opacity: 0; transition: opacity .6s ease;
+}
+.composer-mist.on { opacity: 1; }
+/* 入力欄のすぐ上の背景がモヤモヤと光る（生成元=青） */
+.composer-mist.mist-blue {
+  background:
+    radial-gradient(58% 42% at 28% 42%, rgba(54, 128, 255, .62) 0%, rgba(54, 128, 255, 0) 72%),
+    radial-gradient(46% 38% at 74% 30%, rgba(96, 184, 255, .50) 0%, rgba(96, 184, 255, 0) 74%),
+    radial-gradient(40% 30% at 50% 66%, rgba(70, 104, 240, .38) 0%, rgba(70, 104, 240, 0) 72%);
+  filter: blur(24px) saturate(1.25);
+  animation: mist-drift-blue 7.5s ease-in-out infinite alternate;
+}
+/* 他のメンバーが生成中は灰色のモヤモヤ */
+.composer-mist.mist-gray {
+  background:
+    radial-gradient(58% 42% at 28% 42%, rgba(196, 196, 196, .44) 0%, rgba(196, 196, 196, 0) 72%),
+    radial-gradient(46% 38% at 74% 30%, rgba(150, 150, 150, .38) 0%, rgba(150, 150, 150, 0) 74%),
+    radial-gradient(40% 30% at 50% 66%, rgba(120, 120, 120, .30) 0%, rgba(120, 120, 120, 0) 72%);
+  filter: blur(24px);
+  animation: mist-drift-gray 8.5s ease-in-out infinite alternate;
+}
+@keyframes mist-drift-blue {
+  from { transform: translate3d(-2%, 8px, 0) scale(1); opacity: .78; }
+  50% { transform: translate3d(2%, -6px, 0) scale(1.08); opacity: 1; }
+  to { transform: translate3d(-1%, 5px, 0) scale(1.03); opacity: .84; }
+}
+@keyframes mist-drift-gray {
+  from { transform: translate3d(2%, 5px, 0) scale(1.02); opacity: .7; }
+  50% { transform: translate3d(-2%, -3px, 0) scale(1.08); opacity: .9; }
+  to { transform: translate3d(1%, 3px, 0) scale(1); opacity: .75; }
+}
+#composer, .gen-dock { position: relative; z-index: 2; }
+
+/* ---------- タイマー（ヘッダー下に並ぶバー） ---------- */
+.timer-bar {
+  padding: 6px 12px; background: #0b0d12; border-bottom: 1px solid #1e2440;
+}
+.timer-bar[hidden] { display: none; }
+.timer-rows { display: flex; flex-direction: column; gap: 5px; }
+.timer-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 8px; border: 1px solid #26304f; border-radius: 6px; background: #101528;
+}
+.timer-row.done { border-color: rgba(46, 230, 168, .5); background: rgba(46, 230, 168, .07); }
+.timer-ico { flex: none; display: inline-flex; color: #93a5e8; }
+.timer-ico svg { display: block; }
+.timer-name {
+  flex: 1; min-width: 0; font-size: 12.5px; color: #cfd8ea;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.timer-time {
+  flex: none; font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums;
+  color: #e8eeff; letter-spacing: .02em;
+}
+.timer-row.done .timer-time { color: #2ee6a8; }
+.timer-row .timer-btns { display: flex; gap: 4px; flex: none; }
+.timer-row .btn { padding: 3px 8px; font-size: 11.5px; }
+
+/* ---------- お気に入りモデル ---------- */
+.fav-chips { display: flex; flex-wrap: wrap; gap: 6px; min-height: 26px; }
+.fav-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 1px solid #333333; border-radius: 999px; background: #141414;
+  padding: 4px 9px; color: #dcdcdc; font-size: 12px; font-family: inherit;
+  max-width: 100%; cursor: pointer;
+}
+.fav-chip:hover { border-color: #4a4a4a; color: #ffffff; }
+.fav-chip .fav-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 210px; }
+.fav-chip svg { flex: none; color: #f2d06b; }
+.fav-empty { color: #8a8a8a; font-size: 12px; }
+.op-group-label {
+  flex: 0 0 100%; padding: 4px 4px 2px; font-size: 11px; letter-spacing: .08em; color: #93a5e8;
+}
+.op-row { display: inline-flex; align-items: center; gap: 0; max-width: 100%; }
+.op-star {
+  flex: none; background: none; border: none; padding: 6px 4px; cursor: pointer;
+  color: #8a8a8a; display: inline-flex; align-items: center;
+}
+.op-star.on { color: #f2d06b; }
+.op-star:hover { color: #f2d06b; }
+.op-star svg { display: block; }
+.op-row .op-choice { max-width: 230px; }
+
+/* ---------- 生成カード（画像・動画） ---------- */
+.media-card {
+  border: 1px solid #333333; border-radius: 10px; background: #0d0d0d;
+  padding: 10px 12px; margin: 10px 0; max-width: 560px;
+}
+.media-head {
+  display: flex; align-items: center; gap: 8px; margin-bottom: 8px;
+}
+.media-kind {
+  border: 1px solid rgba(147, 165, 232, .45); border-radius: 2px;
+  padding: 1px 6px 2px; font-size: 10.5px; letter-spacing: .06em; color: #93a5e8;
+}
+.media-prompt {
+  flex: 1; min-width: 0; font-size: 12px; color: #a3a3a3;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.media-body { font-size: 13px; color: #d0d0d0; line-height: 1.65; }
+.media-body img, .media-body video {
+  max-width: 100%; border-radius: 8px; display: block; margin: 4px 0;
+}
+.media-loading {
+  border: 1px dashed #3a3a3a; border-radius: 8px; padding: 16px 12px;
+  color: #a3a3a3; font-size: 12.5px;
+}
+.media-loading .media-spin {
+  display: inline-block; width: 10px; height: 10px; margin-right: 7px;
+  border: 2px solid #465183; border-top-color: #93a5e8; border-radius: 50%;
+  animation: media-spin 1s linear infinite; vertical-align: -1px;
+}
+@keyframes media-spin { to { transform: rotate(360deg); } }
+.media-note {
+  border: 1px solid #2a3350; border-radius: 8px; padding: 10px 12px;
+  background: #101528; color: #bcd0ff; font-size: 12.5px; line-height: 1.7;
+}
+.media-note strong { color: #dbe6ff; }
+.media-error {
+  border: 1px solid rgba(255, 143, 163, .4); border-radius: 8px; padding: 10px 12px;
+  background: rgba(255, 143, 163, .06); color: #ffb9c9; font-size: 12.5px; line-height: 1.7;
+  word-break: break-word;
+}
+.media-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.media-actions:empty { display: none; }
+.media-btn {
+  font-family: inherit; padding: 5px 12px; border-radius: 999px;
+  border: 1px solid #3a3a3a; background: #1a1a1a; color: #e5e5e5;
+  font-size: 12px; cursor: pointer;
+}
+.media-btn:hover { border-color: #4a4a4a; background: #222222; }
+.media-btn:disabled { opacity: .5; cursor: default; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

@@ -1,5 +1,7 @@
 import { RelayRoom } from "./room";
 import { searchWeb } from "./search";
+import { fetchWeather } from "./weather";
+import { fetchNews } from "./news";
 import { FeedbackBox } from "./feedback";
 import { PairBox } from "./pair";
 
@@ -10,6 +12,8 @@ export { RelayRoom, FeedbackBox, PairBox };
  *
  * - NVIDIA NIM（OpenAI互換）へのプロキシ: GET /v1/models, POST /v1/chat/completions
  * - Web 検索: GET /search?q=... （上流は固定。タイトル・URL・スニペットの JSON を返す）
+ * - 天気: GET /weather?q=... （Open-Meteo の地名検索＋予報。API キー不要・上流固定）
+ * - ニュース: GET /news?q=... （Google News RSS → NHK / Yahoo の順。上流固定）
  * - マルチユーザー部屋 API: /room/:code/{messages,memory,presence}
  * - ルームのマルチゲーム: /room/:code/game（GET 同期 / POST share_game・set_state・send_event・clear_game）
  * - フィードバック: POST /feedback（FEEDBACK_GLOBAL に保存）
@@ -44,6 +48,8 @@ const RATE_ROOM_WRITE = { limit: 120, windowMs: 60_000 };
 /** ゲームの状態書き込みは対戦中に増えるので専用の枠（GET は数えない） */
 const RATE_GAME_WRITE = { limit: 240, windowMs: 60_000 };
 const RATE_SEARCH = { limit: 20, windowMs: 60_000 };
+const RATE_WEATHER = { limit: 20, windowMs: 60_000 };
+const RATE_NEWS = { limit: 15, windowMs: 60_000 };
 const RATE_FEEDBACK = { limit: 6, windowMs: 60_000 };
 const RATE_PAIR_CREATE = { limit: 10, windowMs: 60_000 };
 const RATE_PAIR_CLAIM = { limit: 15, windowMs: 60_000 };
@@ -71,6 +77,10 @@ const MIN_QUERY_CHARS = 1;
 const MAX_QUERY_CHARS = 200;
 /** 検索 API のボディ上限（4KB） */
 const MAX_SEARCH_BODY_BYTES = 4 * 1024;
+/** 天気・ニュースの検索語の長さ制限 */
+const MIN_PLACE_CHARS = 1;
+const MAX_PLACE_CHARS = 80;
+const MAX_NEWS_QUERY_CHARS = 120;
 
 const ROOM_CODE_PATTERN = /^[A-HJ-NP-Z2-9]{8,12}$/;
 const ROOM_PATH_PATTERN = /^\/room\/([^/]+)\/(messages|memory|presence|game)$/;
@@ -254,6 +264,16 @@ export default {
         return await handleSearch(request, url, cors);
       }
 
+      if (url.pathname === "/weather") {
+        if (request.method !== "GET") return errorJson(405, "GET のみ利用できます。", cors);
+        return await handleWeather(request, url, cors);
+      }
+
+      if (url.pathname === "/news") {
+        if (request.method !== "GET") return errorJson(405, "GET のみ利用できます。", cors);
+        return await handleNews(request, url, cors);
+      }
+
       if (url.pathname === "/feedback") {
         if (request.method !== "POST") return errorJson(405, "POST のみ利用できます。", cors);
         return await handleFeedback(request, env, cors);
@@ -408,6 +428,85 @@ async function handleSearch(request: Request, url: URL, cors: Record<string, str
       source: outcome.source,
       count: outcome.results.length,
       results: outcome.results,
+    },
+    200,
+    cors,
+  );
+}
+
+/**
+ * GET /weather?q=地名
+ *
+ * - Origin 完全一致（fetch 入口）、IP 単位 20/分
+ * - 地名は 1〜80 文字（制御文字は落として 1 行に）
+ * - 上流は weather.ts で固定（Open-Meteo。リクエストから URL を受け付けない）
+ * - 返すのは地点・現在の天気・12 時間分・7 日分だけ（上流の生データは返さない）
+ */
+async function handleWeather(request: Request, url: URL, cors: Record<string, string>): Promise<Response> {
+  const ip = clientIp(request);
+  if (isRateLimited("weather:" + ip, RATE_WEATHER.limit, RATE_WEATHER.windowMs)) {
+    return errorJson(429, "天気の取得が多すぎます。少し待ってから試してください。", cors);
+  }
+
+  const query = (url.searchParams.get("q") || "")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (query.length < MIN_PLACE_CHARS) {
+    return errorJson(400, "地名を入力してください。", cors);
+  }
+  if (query.length > MAX_PLACE_CHARS) {
+    return errorJson(400, `地名は ${MAX_PLACE_CHARS} 文字までです。`, cors);
+  }
+
+  const weather = await fetchWeather(query);
+  if (!weather) {
+    return errorJson(404, "その地名の天気が見つかりませんでした。", cors);
+  }
+  return json(
+    {
+      query,
+      place: weather.place,
+      current: weather.current,
+      hourly: weather.hourly,
+      daily: weather.daily,
+    },
+    200,
+    cors,
+  );
+}
+
+/**
+ * GET /news?q=検索語
+ *
+ * - Origin 完全一致（fetch 入口）、IP 単位 15/分
+ * - 検索語は空（＝トップニュース）か 120 文字まで
+ * - 上流は news.ts で固定（Google News RSS → NHK → Yahoo）
+ * - 返すのは見出し・https の URL・配信元・日時だけ
+ */
+async function handleNews(request: Request, url: URL, cors: Record<string, string>): Promise<Response> {
+  const ip = clientIp(request);
+  if (isRateLimited("news:" + ip, RATE_NEWS.limit, RATE_NEWS.windowMs)) {
+    return errorJson(429, "ニュースの取得が多すぎます。少し待ってから試してください。", cors);
+  }
+
+  const query = (url.searchParams.get("q") || "")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (query.length > MAX_NEWS_QUERY_CHARS) {
+    return errorJson(400, `検索語は ${MAX_NEWS_QUERY_CHARS} 文字までです。`, cors);
+  }
+
+  const outcome = await fetchNews(query);
+  return json(
+    {
+      query,
+      source: outcome.source,
+      count: outcome.items.length,
+      matched: outcome.matched,
+      items: outcome.items,
     },
     200,
     cors,

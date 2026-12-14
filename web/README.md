@@ -1,4 +1,4 @@
-# QwenFree Web（v6.3）
+# QwenFree Web（v6.4）
 
 黒基調の AI チャットアプリ。Cloudflare Worker `room-chat` として配信する静的サイト＋
 軽量の Worker スクリプトで、中継 API は別 Worker `qwenfree-relay`（`../qwenfree-relay`）。
@@ -6,7 +6,7 @@
 - 公開URL: <https://room-chat.natlium0000.workers.dev>
 - 中継 API: <https://qwenfree-relay.natlium0000.workers.dev>（`/v1`、既定）
 - 既定モデル: `nvidia/nemotron-3-ultra-550b-a55b`
-- 表記バージョン: **v6.3**（設定画面の「このアプリ」に表示）
+- 表記バージョン: **v6.4**（設定画面の「このアプリ」に表示）
 
 ## 構成
 
@@ -22,6 +22,25 @@
 
 `node_modules` は `/workspace/cloudflare-room-chat/node_modules` へのシンボリックリンク
 （wrangler 4.173.1 を共用）。リポジトリには含めない。
+
+## v6.4 の変更（2026-12-14）— マルチチャット改修・時間/天気/ニュース/タイマー・生成カード・お気に入り
+
+1. **マルチチャット**: 生成中でも「USERのみ」で発言できる（入力欄をロックしない）。送信ボタンは常に送信で、
+   生成中だけ隣の**停止ボタン**（`#stop`、モノクロ線画の四角）が使える。入力欄の上に、入力欄から生えて見える
+   **藍色の生成内容ボックス**（`#gen-dock`）を置き、`status` / `thinking` / 生成中の本文を表示。
+   タップで展開・折りたたみ、展開中は `overflow-y:auto` でスクロール。ステータスは虹色グラデーション。
+   生成元は**青**、他のメンバーが生成中は**灰色**のモヤモヤ（`#composer-mist`）が入力欄付近に出る。
+2. **時間**: システムプロンプトに現在の日時・曜日・タイムゾーン・UTC を毎回入れる（`nowParts()`）。
+3. **天気・ニュース**: 「天気」「気温」などを含む発言では中継の `/weather` を、「ニュース」「最新」などでは
+   `/news` を先に取得して文脈に添え、チャットにカードを出す（`fetchWeatherData` / `fetchNewsData`）。
+4. **タイマー**: ` ```timer ` ブロックを `#timer-bar` のカウントダウンにして、終了時にビープ・通知・
+   `AndroidBridge.notifyDone`。「+1分」「リセット」「停止」つき。
+5. **画像・動画生成**: ` ```image ` / ` ```video ` ブロックで生成カード（読み込み中 → 画像／動画＋ダウンロード）。
+   設定「メディア生成（画像・動画）」に API URL・モデル・キーを保存。**未設定なら生成を呼ばず案内だけ**を出す。
+6. **お気に入りモデル**: モデル一覧の ★ で登録・解除し、一覧の先頭に「お気に入り」グループとして固定。
+   `localStorage` に保存し、ペアリングコードでも引き継ぐ。
+7. **CSP**: `img-src 'self' data: blob: https:` / `media-src 'self' data: blob: https:`（生成物の表示用）。
+   `APP_VERSION = "6.4"`。
 
 ## v6.3 の変更（2026-12-14）— 端末ペアリング
 

@@ -30,6 +30,8 @@ const MAX_MEMORY_CHARS = 200;
 const MAX_MEMORY_ITEMS = 50;
 const MAX_STATUS_CHARS = 200;
 const MAX_THINKING_CHARS = 600;
+/** 生成中の本文（ルームの他メンバーの画面に流す抜粋）の上限 */
+const MAX_PARTIAL_CHARS = 1200;
 const MAX_BODY_BYTES = 32 * 1024;
 /** share_game（アーティファクトHTML）だけは大きいので別枠 */
 const MAX_GAME_BODY_BYTES = 240 * 1024;
@@ -142,6 +144,7 @@ interface PresenceRow extends Record<string, unknown> {
   generating: number;
   status: string;
   thinking: string;
+  text?: string;
 }
 
 interface GameRow extends Record<string, unknown> {
@@ -195,8 +198,17 @@ export class RelayRoom extends DurableObject {
       typing INTEGER NOT NULL DEFAULT 0,
       generating INTEGER NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT '',
-      thinking TEXT NOT NULL DEFAULT ''
+      thinking TEXT NOT NULL DEFAULT '',
+      text TEXT NOT NULL DEFAULT ''
     )`);
+    // v6.4: 生成中の本文を共有する列を足す（既存の部屋のテーブルにも後から追加する）
+    const presenceCols = this.sql
+      .exec<{ name: string }>("PRAGMA table_info(presence)")
+      .toArray()
+      .map((r) => r.name);
+    if (!presenceCols.includes("text")) {
+      this.sql.exec("ALTER TABLE presence ADD COLUMN text TEXT NOT NULL DEFAULT ''");
+    }
     // v6.1: ルームで遊ぶゲーム（1 部屋 1 ゲーム）
     this.sql.exec(`CREATE TABLE IF NOT EXISTS game (
       id TEXT PRIMARY KEY,
@@ -349,11 +361,11 @@ export class RelayRoom extends DurableObject {
     const since = Date.now() - PRESENCE_FRESH_MS;
     const rows = this.sql
       .exec<PresenceRow>(
-        "SELECT name, at, typing, generating, status, thinking FROM presence WHERE at >= ?",
+        "SELECT name, at, typing, generating, status, thinking, text FROM presence WHERE at >= ?",
         since,
       )
       .toArray();
-    const members: Record<string, { at: number; typing: boolean; generating: boolean; status: string; thinking: string }> = {};
+    const members: Record<string, { at: number; typing: boolean; generating: boolean; status: string; thinking: string; text: string }> = {};
     for (const row of rows) {
       members[row.name] = {
         at: row.at,
@@ -361,6 +373,7 @@ export class RelayRoom extends DurableObject {
         generating: row.generating === 1,
         status: row.status,
         thinking: row.thinking,
+        text: row.text || "",
       };
     }
     return json({ members });
@@ -375,23 +388,26 @@ export class RelayRoom extends DurableObject {
     const generating = body.generating === true ? 1 : 0;
     const status = cleanText(body.status, MAX_STATUS_CHARS, false);
     const thinking = cleanText(body.thinking, MAX_THINKING_CHARS, false);
+    const text = cleanText(body.text, MAX_PARTIAL_CHARS, false);
     const at = Date.now();
 
     this.sql.exec(
-      `INSERT INTO presence (name, at, typing, generating, status, thinking)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO presence (name, at, typing, generating, status, thinking, text)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(name) DO UPDATE SET
          at = excluded.at,
          typing = excluded.typing,
          generating = excluded.generating,
          status = excluded.status,
-         thinking = excluded.thinking`,
+         thinking = excluded.thinking,
+         text = excluded.text`,
       name,
       at,
       typing,
       generating,
       status,
       thinking,
+      text,
     );
     // 古い在室情報を掃除
     this.sql.exec("DELETE FROM presence WHERE at < ?", at - PRESENCE_FRESH_MS);

@@ -13,7 +13,9 @@ const APP_CSP = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self'",
-  "img-src 'self' data:",
+  // v6.4: 生成された画像・動画は、設定された API の https URL か data: / blob: で表示する
+  "img-src 'self' data: blob: https:",
+  "media-src 'self' data: blob: https:",
   "font-src 'self'",
   "connect-src 'self' https://qwenfree-relay.natlium0000.workers.dev https://www.bing.com https://html.duckduckgo.com https://api.github.com https:",
   "object-src 'none'",

@@ -1,4 +1,4 @@
-# QwenFree（v6.3）
+# QwenFree（v6.4）
 
 ローカルLLM / OpenAI互換APIで動く、黒基調のチャットアプリ。
 **v6.0 から、Web 版は Cloudflare Workers（静的アセット＋セキュリティヘッダー）＋中継 Worker の
@@ -6,29 +6,29 @@
 Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.dev/`）を WebView で開く構成**
 になりました（同じ画面・同じ機能）。APK は GitHub Actions が自動でビルドします。
 
-- Web 版（v6.3）: <https://room-chat.natlium0000.workers.dev>
+- Web 版（v6.4）: <https://room-chat.natlium0000.workers.dev>
 - 中継 Worker: <https://qwenfree-relay.natlium0000.workers.dev>
 
 ## ディレクトリ構成
 
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
-| `web/` | **最新 v6.3 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
+| `web/` | **最新 v6.4 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
 | `relay/` | **最新の中継 Worker**（NVIDIA NIM へのプロキシ＋`/search`＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / `feedback.ts` / `pair.ts`） | Worker `qwenfree-relay` |
-| `android/` | Android WebView アプリ（v6.3 / aapt2 + javac + d8 + apksigner でビルド） | GitHub Actions（APK） |
-| `index.html` | v6.3 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
+| `android/` | Android WebView アプリ（v6.4 / aapt2 + javac + d8 + apksigner でビルド） | GitHub Actions（APK） |
+| `index.html` | v6.4 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
 | `relay-worker.js` | v5.5 の単一ファイル中継 Worker（旧版。現在は `relay/` を使用） | — |
 
 各ディレクトリの詳細は [`web/README.md`](web/README.md) と [`relay/README.md`](relay/README.md)。
 
 ### `index.html` / `relay-worker.js` の扱い（重要）
 
-- **Android 版 v6.3 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
-  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.3 の画面（端末ペアリング・招待URL・フィードバックなど）が
+- **Android 版 v6.4 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
+  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.4 の画面（端末ペアリング・招待URL・フィードバックなど）が
   そのまま入り、更新は Worker のデプロイだけで反映されます。
 - `android/build.sh` はリポジトリ直下の `index.html` があれば `assets/index.html` に同梱しますが、
   **任意**です（無くてもビルドは通り、`assets/` が空でもエラーになりません）。
-  直下の `index.html` は **v6.3 の単一HTML**（`web/public` の HTML/CSS/JS と
+  直下の `index.html` は **v6.4 の単一HTML**（`web/public` の HTML/CSS/JS と
   `artifact-sandbox.html` を 1 枚にまとめたもの）で、オフライン時の予備として同梱されます。
 - WebView 側は `file://` を使わないので、`setAllowFileAccess(false)` /
   `setAllowUniversalAccessFromFileURLs(false)` にしてあります。`room-chat` の URL と
@@ -38,6 +38,39 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `startVoiceInput`）経由で行います（`web/public/app.js` 側で連携）。
 - `relay-worker.js` は v5.5 の旧中継（CORS `*`・部屋データは Worker メモリ）です。現在の
   中継は `relay/`（Origin 制限・レート制限・Durable Object）を使います。参照用に残しています。
+
+## v6.4 のポイント（2026-12-14）
+
+1. **マルチチャットの改修**:
+   - **AI 生成中でも会話できます**。他のメンバーが生成中でも入力欄はロックされず、「USERのみ」で発言できます
+     （AI への送信だけは、その生成が終わってから有効になります）。
+   - **停止ボタンを送信ボタンの隣に分離**。これまでは生成中に送信ボタン自体が停止に変わり、
+     生成中に押すと AI が止まってしまっていました。v6.4 では送信は常に送信のまま、
+     生成中だけ隣の停止ボタン（モノクロ線画の四角）が使えます。
+   - **AI 生成内容ボックス**（入力欄のすぐ上）: 入力欄から生えているように見える、丸みのある**藍色**の細いボックス。
+     生成中メンバーの `status` / `thinking` / 生成中の本文をリアルタイム表示し、タップで展開・折りたたみ、
+     展開中はスクロールできます。ステータスの文字は従来どおり**虹色グラデーション**で流れます。
+   - **生成中のモヤモヤ**: 自分が生成しているときは入力欄付近の背景が**青く**、他のメンバーが生成しているときは
+     **灰色**に、ゆっくり揺らめきます。
+2. **時間を読める**: システムプロンプトに現在の日時・曜日・タイムゾーン（端末の TZ、既定 `Asia/Tokyo`）と
+   UTC を毎回渡すので、「今何時？」に即答できます。
+3. **天気を読める**: 中継 Worker に **`GET /weather?q=地名`** を追加（Open-Meteo の地名検索＋予報、API キー不要、
+   上流固定・許可 Origin・IP レート制限・入力長制限）。天気を聞かれたら、アプリが先にデータを取得して
+   文脈に添え、チャットに天気カード（現在＋週間）を出します。日本語の地名は主要都市・県名の対応表で解決します。
+4. **ニュースを読める**: 中継 Worker に **`GET /news?q=検索語`** を追加（NHK の RSS を先に取得し、
+   検索語で見出しを絞る。Google News / Bing ニュース RSS も短い待ち時間で試す）。見出し・配信元・URL・日時を返し、
+   チャットにニュースカードを出します。XML は長さ制限つきの安全なパースで、HTML は画面に出しません。
+5. **タイマー**: AI が ` ```timer {"minutes":3,"label":"3分"} ` のブロックを返すと、ヘッダー下にタイマーバーが出て
+   リアルタイムでカウントダウン。終了時は Web Audio のビープ＋ブラウザ通知（許可時）＋`AndroidBridge.notifyDone`。
+   各タイマーに「+1分」「リセット」「停止」があります。
+6. **画像・動画生成の受け皿**: 設定に「メディア生成（画像・動画）」を追加（生成 API の種類・画像/動画の API URL・
+   モデル名・APIキー）。AI が ` ```image {"prompt":"…"} ` / ` ```video {"prompt":"…"} ` を返すと、チャットに生成カード
+   （生成中 → 画像／動画＋ダウンロード）を出します。**API が未設定のときは生成を呼ばず、設定への案内だけ**を表示します。
+   設定値はペアリングコードの引き継ぎ対象にも含まれます。CSP は `img-src` / `media-src` に `https:` と `blob:` を追加。
+7. **お気に入りモデル**: 入力欄のモデル一覧で各モデルに ★（モノクロ線画 SVG）を付け外しでき、
+   お気に入りは「お気に入り」グループとして一覧の先頭に固定されます。`localStorage` に保存し、
+   ペアリングコードの引き継ぎ対象にも含めました。設定画面にもお気に入りのチップを表示します。
+8. **バージョン表記 `v6.4`**（設定画面の「このアプリ」）、Android は `versionCode 49` / `versionName 6.4`。
 
 ## v6.3 のポイント（2026-12-14）
 
@@ -121,13 +154,13 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 
 ### Android
 
-Android 版 v6.3（`versionCode 48` / `versionName 6.3`）は、Web 版 v6.3 を WebView で開く
+Android 版 v6.4（`versionCode 49` / `versionName 6.4`）は、Web 版 v6.4 を WebView で開く
 アプリです。**GitHub Actions（`.github/workflows/android-apk.yml`）が `main` への push ごとに
-APK を自動ビルド**し、Artifact `QwenFree-v6.3.apk` として残します。
+APK を自動ビルド**し、Artifact `QwenFree-v6.4.apk` として残します。
 
 1. GitHub の **Actions** タブ → **Android APK** → 最新の実行を開く
    （直接の URL は `https://github.com/Natlium/qwenfree/actions/workflows/android-apk.yml`）
-2. **Artifacts** から **QwenFree-v6.3.apk** をダウンロード（中身は `QwenFree.apk`）
+2. **Artifacts** から **QwenFree-v6.4.apk** をダウンロード（中身は `QwenFree.apk`）
 3. 端末で「提供元不明のアプリ」を許可してインストール
 
 署名は、リポジトリのシークレット `ANDROID_KEYSTORE_BASE64`（キーストアの base64）と
@@ -163,7 +196,7 @@ CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler deploy
 `wrangler.jsonc` の `account_id` はデプロイ先の識別子（秘密情報ではありません）。
 API トークンや NVIDIA のキーは環境変数／Worker シークレットで渡し、リポジトリには置きません。
 
-## セキュリティ（v6.1 Web 版）
+## セキュリティ（v6.4 Web 版）
 
 - アプリ本体の CSP は `default-src 'self'; script-src 'self'; style-src 'self'` で、
   インライン `<style>` / `<script>` / `style=` / `on*=` は 0 件。
@@ -188,7 +221,7 @@ bash build.sh          # → android/QwenFree.apk
 
 必要な SDK パッケージは `platforms;android-35` と `build-tools;35.0.0`、JDK は 17 です。
 CI はこの 3 つを用意し、キーストアを生成してから `build.sh` を実行し、
-`android/QwenFree.apk` を `QwenFree-v6.3.apk` という Artifact 名でアップロードします。
+`android/QwenFree.apk` を `QwenFree-v6.4.apk` という Artifact 名でアップロードします。
 
 ## ライセンス
 
