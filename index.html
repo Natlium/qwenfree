@@ -1509,6 +1509,10 @@ header .logo .free { color: #93a5e8; }
 
   const defaults = {
     url: DEFAULT_API_URL,
+    /* v6.5: 接続先の選び方（"default" = QwenFree 中継 / "custom" = 自分の URL）。
+       中継の URL は入力欄に一切出さないので、カスタム側の URL は customUrl に持つ。 */
+    urlPreset: "default",
+    customUrl: "",
     apiFormat: "openai", // openai / ollama
     apikey: "",
     model: DEFAULT_MODEL,
@@ -1543,6 +1547,23 @@ header .logo .free { color: #93a5e8; }
   } catch (e) { /* 保存値が壊れていたら既定値のまま */ }
   if (!["none", "low", "mid", "high"].includes(S.thinkLevel)) S.thinkLevel = "mid";
   if (!["openai", "ollama"].includes(S.apiFormat)) S.apiFormat = "openai";
+  /* v6.5: 接続先の状態を保存値と揃える（中継 URL が入力欄に残らないように） */
+  if (typeof S.url !== "string") S.url = DEFAULT_API_URL;
+  if (typeof S.customUrl !== "string" || (S.customUrl && !/^https?:\/\/\S+$/i.test(S.customUrl))) {
+    S.customUrl = "";
+  }
+  const defaultUrlKey = DEFAULT_API_URL.replace(/\/+$/, "");
+  if (S.urlPreset !== "custom" && S.urlPreset !== "default") {
+    // 旧バージョンの保存値には urlPreset がない → URL から判定する（中継だけが default）
+    S.urlPreset = baseUrl() && baseUrl() !== defaultUrlKey ? "custom" : "default";
+  }
+  if (S.urlPreset === "default") {
+    S.url = DEFAULT_API_URL;
+  } else {
+    // カスタム選択中: 保存されていた URL が中継そのものなら空欄から始める
+    if (baseUrl() === defaultUrlKey) S.url = "";
+    if (S.url && /^https?:\/\/\S+$/i.test(S.url)) S.customUrl = S.url.trim();
+  }
   if (!S.model) S.model = DEFAULT_MODEL;
   if (S.model !== AUTO_MODEL && !/^[A-Za-z0-9._:/@+-]{2,120}$/.test(S.model)) S.model = DEFAULT_MODEL;
   S.searchOn = S.searchOn === true;
@@ -1568,7 +1589,12 @@ header .logo .free { color: #93a5e8; }
     return (S.url || "").trim().replace(/\/+$/, "");
   }
   function isDefaultUrl() {
+    // 中継 URL と完全一致したときだけ Default 扱い（空欄はカスタムのまま）
     return baseUrl() === DEFAULT_API_URL.replace(/\/+$/, "");
+  }
+  /** 設定画面に出す接続先 URL（Default のときは中継 URL を出さない） */
+  function urlFieldValue() {
+    return isDefaultUrl() ? "" : S.url;
   }
   function detectApiFormat(url) {
     const u = (url || "").trim().replace(/\/+$/, "");
@@ -2814,6 +2840,7 @@ header .logo .free { color: #93a5e8; }
   }
 
   async function fetchModels() {
+    if (!baseUrl()) throw new Error("接続先URLが未入力です（設定 → 接続先URL）");
     if (apiFormat() === "openai") {
       const res = await fetch(openaiBase() + "/models", { headers: requestHeaders(false) });
       if (!res.ok) throw new Error(await errorSummary(res));
@@ -2859,6 +2886,7 @@ header .logo .free { color: #93a5e8; }
   }
 
   async function streamChatRaw(opts) {
+    if (!baseUrl()) throw new ApiError("接続先URLが未設定です（設定 → 接続先URL）", 0);
     const { model, messages, think, onThink, onContent, signal, disableThinking } = opts;
     const temperature = opts.temperature != null ? opts.temperature : S.temp;
     const maxTokens = opts.maxTokens != null ? opts.maxTokens
@@ -2971,6 +2999,15 @@ header .logo .free { color: #93a5e8; }
 
   async function refreshModels(showResult) {
     const tr = $("test-result");
+    // カスタムURL が空欄のまま中継や相対パスへ取りに行かない
+    if (!baseUrl()) {
+      setStatus("接続先URLが未入力", "");
+      if (showResult && tr) {
+        tr.textContent = "接続先URLを入力してください";
+        tr.className = "result";
+      }
+      return false;
+    }
     try {
       const names = await fetchModels();
       availableModels = names.slice();
@@ -5478,7 +5515,12 @@ header .logo .free { color: #93a5e8; }
     let n = 0;
 
     const url = "url" in raw ? text(raw.url, 300) : null;
-    if (url && /^https?:\/\/\S+$/i.test(url)) { S.url = url.trim(); n += 1; }
+    if (url && /^https?:\/\/\S+$/i.test(url)) {
+      S.url = url.trim();
+      S.urlPreset = isDefaultUrl() ? "default" : "custom";
+      if (S.urlPreset === "custom") S.customUrl = S.url;
+      n += 1;
+    }
     const fmt = "apiFormat" in raw ? text(raw.apiFormat, 10) : null;
     if (fmt === "openai" || fmt === "ollama") { S.apiFormat = fmt; n += 1; }
     const key = "apikey" in raw ? text(raw.apikey, 300) : null;
@@ -6687,7 +6729,8 @@ header .logo .free { color: #93a5e8; }
   /* ---------------------------------------------------------------- 設定の反映 */
 
   function syncSettings() {
-    $("s-url").value = S.url;
+    // 中継 URL は入力欄に入れない（Default のときは空欄・カスタムのときは自分の URL）
+    $("s-url").value = urlFieldValue();
     $("s-url-preset").value = isDefaultUrl() ? "default" : "custom";
     $("field-url").hidden = isDefaultUrl();
     $("s-apiformat").value = apiFormat();
@@ -6961,24 +7004,50 @@ header .logo .free { color: #93a5e8; }
   // 設定: 接続
   $("s-url-preset").addEventListener("change", (e) => {
     if (e.target.value === "default") {
+      S.urlPreset = "default";
       S.url = DEFAULT_API_URL;
       S.apiFormat = "openai";
+      $("s-url").value = "";
+      $("field-url").hidden = true;
+      const trDefault = $("test-result");
+      if (trDefault) { trDefault.textContent = ""; trDefault.className = "result"; }
       saveSettings();
       syncSettings();
+      refreshModels(false);
+      return;
     }
-    $("field-url").hidden = e.target.value === "default";
+    // カスタムURL: 中継 URL は入力欄に出さない。前回自分の URL を入れていればそれを戻す（初回は空欄）
+    S.urlPreset = "custom";
+    S.url = S.customUrl || "";
+    $("s-url").value = S.url;
+    $("field-url").hidden = false;
+    saveSettings();
+    if (!S.url) {
+      const tr = $("test-result");
+      if (tr) { tr.textContent = "接続先URLを入力してください"; tr.className = "result"; }
+      setStatus("接続先URLが未入力", "");
+      return;
+    }
     refreshModels(false);
   });
   $("s-url").addEventListener("input", (e) => {
     S.url = e.target.value.trim();
+    if (S.url) S.customUrl = S.url;
     const detected = detectApiFormat(S.url);
     if (detected) {
       S.apiFormat = detected;
       $("s-apiformat").value = detected;
     }
+    S.urlPreset = isDefaultUrl() ? "default" : "custom";
     saveSettings();
     $("s-url-preset").value = isDefaultUrl() ? "default" : "custom";
     $("field-url").hidden = isDefaultUrl();
+    // 空欄の案内だけは入力に合わせて消す（接続テストの結果表示はそのまま）
+    const trInput = $("test-result");
+    if (trInput && trInput.textContent === "接続先URLを入力してください" && S.url) {
+      trInput.textContent = "";
+      trInput.className = "result";
+    }
   });
   $("s-apiformat").addEventListener("change", (e) => {
     S.apiFormat = e.target.value;
