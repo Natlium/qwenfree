@@ -2898,8 +2898,10 @@ header .logo .free { color: #93a5e8; }
     if (!baseUrl()) throw new ApiError("接続先URLが未設定です（設定 → 接続先URL）", 0);
     const { model, messages, think, onThink, onContent, signal, disableThinking } = opts;
     /* v6.6: 「最適なパフォーマンス」が ON のときは、モデルの種類に合わせて送信パラメータを寄せる。
-       設定のスライダー（temperature / 最大生成トークン）の値はそのまま残し、送る値だけ調整する。 */
-    const optKind = optPerfOn() ? classifyModel(model) : "";
+       設定のスライダー（temperature / 最大生成トークン）の値はそのまま残し、送る値だけ調整する。
+       ただし起動挨拶のような内部の短い呼び出し（disableThinking）は、それぞれの意図で
+       temperature / max_tokens を決めているので、ここでは触らない。 */
+    const optKind = optPerfOn() && !disableThinking ? classifyModel(model) : "";
     let temperature = opts.temperature != null ? opts.temperature : S.temp;
     let maxTokens = opts.maxTokens != null ? opts.maxTokens
       : (S.predict > 0 ? S.predict : UNLIMITED_MAX_TOKENS);
