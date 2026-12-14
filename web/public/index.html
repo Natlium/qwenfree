@@ -47,6 +47,23 @@
 
   <div class="room-gen" id="room-gen-status" hidden></div>
   <div class="typing" id="typing-indicator" hidden></div>
+  <section class="room-game" id="room-game-panel" aria-label="ルームゲーム" hidden>
+    <div class="rg-head">
+      <span class="rg-title" id="rg-title">ルームゲーム</span>
+      <span class="rg-meta" id="rg-meta"></span>
+      <span class="rg-actions">
+        <button type="button" class="btn small" id="rg-expand">全画面</button>
+        <button type="button" class="btn small" id="rg-end">終了</button>
+        <button type="button" class="btn small" id="rg-close">閉じる</button>
+      </span>
+    </div>
+    <iframe id="room-game-frame" class="rg-frame" src="/artifact-sandbox.html" sandbox="allow-scripts allow-forms allow-modals" title="ルームゲーム"></iframe>
+  </section>
+  <div class="room-game-bar" id="room-game-bar" hidden>
+    <button type="button" class="btn" id="room-game-reopen">
+      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 8h9a4.5 4.5 0 0 1 4.4 3.6l.7 4a3 3 0 0 1-5.2 2.5L14.6 16H9.4l-1.8 2.1a3 3 0 0 1-5.2-2.5l.7-4A4.5 4.5 0 0 1 7.5 8z" /><path d="M8.6 12.6h2.2M9.7 11.5v2.2" /></svg><span id="room-game-reopen-label">ゲームを開く</span>
+    </button>
+  </div>
   <div class="room-bar" id="room-bar" hidden>
     <button type="button" class="btn" id="send-user-only">USERのみ</button>
     <button type="button" class="btn primary" id="send-to-ai">AIに送信</button>

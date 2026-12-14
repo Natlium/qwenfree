@@ -8,7 +8,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const APP_VERSION = "6.0";
+  const APP_VERSION = "6.1";
   const RELAY_BASE = "https://qwenfree-relay.natlium0000.workers.dev";
   const DEFAULT_API_URL = RELAY_BASE + "/v1";
   const DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b";
@@ -805,8 +805,14 @@
   let artifactSeq = 0;
   const artifactCodes = new Map();
 
-  function artifactButtons() {
+  /* ルームで遊ぶボタンのアイコン（モノクロ線画SVG。絵文字は使わない） */
+  const GAME_ICON =
+    '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" ' +
+    'stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 8h9a4.5 4.5 0 0 1 4.4 3.6l.7 4a3 3 0 0 1-5.2 2.5L14.6 16H9.4l-1.8 2.1a3 3 0 0 1-5.2-2.5l.7-4A4.5 4.5 0 0 1 7.5 8z" /><path d="M8.6 12.6h2.2M9.7 11.5v2.2" /><circle cx="15" cy="12.1" r=".9" /><circle cx="17" cy="14.1" r="".9" /></svg>';
+
+  function artifactButtons(isHtml) {
     return '<span class="artifact-actions">' +
+      (isHtml ? '<button type="button" class="btn small art-play" data-art="play" title="このアーティファクトを部屋の全員と一緒に遊ぶ">' + GAME_ICON + 'ルームで遊ぶ</button>' : '') +
       '<button type="button" class="btn small" data-art="expand">全画面</button>' +
       '<button type="button" class="btn small" data-art="copy">コピー</button>' +
       '<button type="button" class="btn small" data-art="download">保存</button>' +
@@ -820,11 +826,11 @@
     if (kind === "svg") {
       const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(code);
       return '<div class="artifact" data-art-key="' + id + '">' +
-        '<div class="artifact-head"><span class="artifact-title">' + name + "</span>" + artifactButtons() + "</div>" +
+        '<div class="artifact-head"><span class="artifact-title">' + name + "</span>" + artifactButtons(false) + "</div>" +
         '<div class="artifact-body"><img class="svg-art" alt="" src="' + uri + '"/></div></div>';
     }
     return '<div class="artifact" data-art-key="' + id + '">' +
-      '<div class="artifact-head"><span class="artifact-title">' + name + "</span>" + artifactButtons() + "</div>" +
+      '<div class="artifact-head"><span class="artifact-title">' + name + "</span>" + artifactButtons(true) + "</div>" +
       '<iframe class="artifact-frame" data-art-key="' + id + '" title="' + name + '" src="/artifact-sandbox.html" sandbox="allow-scripts allow-forms allow-modals"></iframe>' +
       "</div>";
   }
@@ -861,6 +867,11 @@
     const id = box.dataset.artKey;
     const code = artifactCodes.get(id) || "";
     const act = btn.dataset.art;
+    if (act === "play") {
+      const title = (box.querySelector(".artifact-title") || {}).textContent || "ルームゲーム";
+      shareGameToRoom(id, title.trim(), code);
+      return;
+    }
     if (act === "expand") {
       box.classList.toggle("expanded");
       btn.textContent = box.classList.contains("expanded") ? "閉じる" : "全画面";
@@ -1619,6 +1630,25 @@
       "5. 選択肢を長文で並べることは禁止です。選択肢を出すときは必ず ```precision ブロックを使ってください。\n";
   }
 
+  /**
+   * v6.1: ルームで遊べるマルチゲームの作り方。
+   * ルームにいるときは API の詳細まで、いないときは短い案内だけを出す。
+   */
+  function roomGamePrompt(shortOnly) {
+    const head =
+      "【ルームのマルチゲーム】ユーザーが「ルームでみんなと遊べる／対戦できるゲーム」を求めたら、" +
+      "```artifact:html タイトル で、window.QwenRoom を使って全員の画面が同期する 1 枚のHTMLゲームを作ってください。\n";
+    if (shortOnly) return head;
+    return head +
+      "window.QwenRoom = { inRoom, me, roomCode, members()->Promise<string[]>, getState()->Promise<any>, setState(state)->Promise<any>, send(payload)->Promise<void>, onUpdate(cb), onMessage(cb), onMembers(cb) }\n" +
+      "・全員に見える盤面・スコアは getState()/setState(state) で共有する（setState で全員の onUpdate が呼ばれる）。\n" +
+      "・着手などの操作は send(payload) で送り、onMessage((payload, from, seq)) で全員が受け取る。自分が送ったものも onMessage に届くので、送信側もそこで表示を更新すれば二重更新を避けられます。\n" +
+      "・開始時に getState() が null なら初期状態を setState してホストになる、といった初期化を入れてください。\n" +
+      "・inRoom が false のときは「部屋に入って『ルームで遊ぶ』を押すと、みんなで遊べます」と画面に出してください。\n" +
+      "・外部ネットワークは使えません（画像・音声・CDN・fetch は不可。すべて HTML/CSS/JS 内で完結させる）。\n" +
+      "・見た目はこのアプリのトーン（黒背景、細い線、角丸2px、絵文字ではなく記号や図形）。1画面に収まるサイズにしてください。\n";
+  }
+
   function systemPrompt(effectiveLevel) {
     const levelPrompt = {
       none: "思考は最小限にして、すぐに簡潔に答えてください。",
@@ -1635,6 +1665,11 @@
       (memories.length ? "【保存されたメモリ】\n" + memories.map((m) => "- " + m).join("\n") + "\n" : "") +
       (roomMode && roomMemoryCache.length ? "【この部屋のメモリ】\n" + roomMemoryCache.map((m) => "- " + neutralize(m)).join("\n") + "\n" : "") +
       (tonePrompt() ? "\n" + tonePrompt() : "") +
+      (roomMode
+        ? "\n" + roomGamePrompt(false)
+        : /(ルーム|部屋).*(ゲーム|遊|対戦)|(ゲーム|遊|対戦).*(ルーム|部屋|みんな|全員)/.test(lastUserText)
+          ? "\n" + roomGamePrompt(true)
+          : "") +
       (S.precisionOn ? precisionPrompt() : "") +
       (levelPrompt ? "\n" + levelPrompt : "")
     );
@@ -1774,6 +1809,7 @@
     const past = historyForApi.slice(0, -1)
       .map((m) => ({ role: m.role, content: m.content.slice(0, 8000) }))
       .slice(-20);
+    lastUserText = String(text || "");
     const messages = [{ role: "system", content: systemPrompt(effectiveLevel) }].concat(past, [userMessage]);
 
     let thinkText = "";
@@ -2338,6 +2374,7 @@
   let roomMode = false;
   let roomCode = "";
   let roomName = "";
+  let lastUserText = ""; // システムプロンプトの振り分け用（直近のユーザー入力）
   let roomTimer = null;
   let roomSeen = 0;
   let roomMemoryCache = [];
@@ -2545,9 +2582,20 @@
     renderRoomMemory();
     knownMembers = new Set([roomName]);
     await postPresence(false);
+    // 入室したら、誰かが共有しているゲームがあれば拾う
+    await pollRoomGame();
     clearInterval(roomTimer);
-    roomTimer = setInterval(() => { pollRoom(); pollPresence(); }, 2000);
+    roomTimer = setInterval(() => { pollRoom(); pollPresence(); pollRoomGame(); }, 2000);
     closeRoom();
+    // 未入室で「ルームで遊ぶ」を押していたアーティファクトを、入室したら共有する
+    if (pendingArtifactShare) {
+      const id = pendingArtifactShare;
+      pendingArtifactShare = "";
+      const box = document.querySelector('.artifact[data-art-key="' + id + '"]');
+      const title = box ? ((box.querySelector(".artifact-title") || {}).textContent || "").trim() : "";
+      const code = artifactCodes.get(id) || "";
+      if (code) await shareGameToRoom(id, title, code);
+    }
   }
 
   function leaveRoom() {
@@ -2555,6 +2603,8 @@
     roomCode = "";
     clearInterval(roomTimer);
     roomTimer = null;
+    clearLocalGame();
+    pendingArtifactShare = "";
     $("room-current").hidden = true;
     $("room-btn").textContent = "部屋";
     $("room-bar").hidden = true;
@@ -2562,6 +2612,470 @@
     $("typing-indicator").hidden = true;
     inputEl.disabled = false;
     $("room-status").textContent = "退出しました";
+  }
+
+  /* ---------------------------------------------------------------- ルームゲーム
+     v6.1: アーティファクト（HTML）を部屋の全員で遊ぶ。
+     共有された HTML は /artifact-sandbox.html の iframe（sandbox="allow-scripts"）で動かし、
+     その中の window.QwenRoom からの要求だけをこの親が受け、/room/:code/game に中継する。
+     iframe から外部ネットワークへは出られない（connect-src 'none'）。 */
+
+  let roomGame = null; // { id, title, host, updatedAt, version }
+  let roomGameCode = "";
+  let roomGameState = null;
+  let roomGameStateVersion = 0;
+  let roomGameLastSeq = 0;
+  let roomGameMembers = [];
+  const roomGameDelivered = new Set();
+  let roomGameShown = false;
+  let rgKeySent = "";
+  let rgFastTimer = null;
+  let rgSetStateAt = 0;
+  let rgSendAt = 0;
+  let rgCodeFetching = false;
+  let rgHelloKey = ""; // hello を返した（＝読み込みが終わった）ゲームのキー
+  let pendingArtifactShare = "";
+
+  const RG_MAX_CODE_BYTES = 200 * 1024;
+  const RG_MAX_STATE_BYTES = 64 * 1024;
+  const RG_MAX_EVENT_BYTES = 8 * 1024;
+  const RG_CALLS = { hello: true, members: true, getState: true, setState: true, send: true };
+
+  function rgFrameEl() {
+    return $("room-game-frame");
+  }
+
+  function rgKeyOf(g) {
+    return g ? g.id + "@" + g.updatedAt : "";
+  }
+
+  function gamePath(query) {
+    return "/room/" + encodeURIComponent(roomCode) + "/game" + (query || "");
+  }
+
+  function byteSize(text) {
+    try {
+      return new Blob([String(text)]).size;
+    } catch (e) {
+      return String(text).length;
+    }
+  }
+
+  function rgPostToGame(win, msg) {
+    try {
+      if (win) win.postMessage(msg, "*");
+    } catch (e) {}
+  }
+
+  function rgReply(source, id, ok, result, error) {
+    try {
+      source.postMessage({ type: "qwenroom:reply", id: id, ok: ok, result: result, error: error }, "*");
+    } catch (e) {}
+  }
+
+  function renderGameMeta() {
+    const el = $("rg-meta");
+    if (!roomGame) {
+      el.textContent = "";
+      return;
+    }
+    const members = roomGameMembers.length ? roomGameMembers : [roomName];
+    el.textContent =
+      "ホスト: " + (roomGame.host || "?") +
+      " ・ メンバー: " + members.join("、") +
+      (members.length < 2 ? "（ひとりで練習中）" : "");
+    $("rg-title").textContent = roomGame.title || "ルームゲーム";
+  }
+
+  /** 共有されたゲームの HTML を取りに行く（共有した本人は手元にあるので不要） */
+  async function ensureGameCode() {
+    if (!roomMode || !roomCode || !roomGame || roomGameCode || rgCodeFetching) return;
+    rgCodeFetching = true;
+    try {
+      const data = await roomFetch(gamePath("?code=1&since=" + roomGameLastSeq + "&sv=" + roomGameStateVersion));
+      if (roomGame && rgKeyOf(data.game) === rgKeyOf(roomGame) && typeof data.code === "string") {
+        roomGameCode = data.code;
+      }
+    } catch (e) {}
+    rgCodeFetching = false;
+    if (roomGameCode) sendGameCodeToFrame();
+  }
+
+  /** ゲームの HTML を iframe に渡す（サンドボックスは 1 文書 1 回だけ描画する） */
+  function sendGameCodeToFrame() {
+    const frame = rgFrameEl();
+    if (!frame || !roomGame || !roomGameCode) return;
+    // 新しい文書から hello が届いていない（＝まだ読み込み中）なら送らない。
+    // 読み込み前の古い文書に送っても、遷移で消えてしまう。
+    if (rgHelloKey !== rgKeyOf(roomGame)) return;
+    if (rgKeySent === rgKeyOf(roomGame)) return;
+    rgPostToGame(frame.contentWindow, { type: "qwenfree-artifact", code: roomGameCode });
+    rgKeySent = rgKeyOf(roomGame);
+  }
+
+  /** 新しいゲームなら iframe を作り直し、同じゲームなら HTML を送る */
+  function syncGameFrame() {
+    const frame = rgFrameEl();
+    if (!frame || !roomGame) return;
+    const want = "/artifact-sandbox.html?g=" + encodeURIComponent(roomGame.id);
+    if (frame.dataset.key !== rgKeyOf(roomGame)) {
+      // 新しい文書を読み直す。HTML は、新しい文書からの hello を受けてから渡す
+      // （読み込みが終わる前に送ると届かない）。
+      frame.dataset.key = rgKeyOf(roomGame);
+      rgKeySent = "";
+      rgHelloKey = "";
+      frame.src = want;
+      return;
+    }
+    if (roomGameCode && rgKeySent !== rgKeyOf(roomGame)) sendGameCodeToFrame();
+  }
+
+  function openRoomGame() {
+    if (!roomGame) return;
+    roomGameShown = true;
+    $("room-game-panel").hidden = false;
+    $("room-game-bar").hidden = true;
+    renderGameMeta();
+    syncGameFrame();
+    startGameFastPoll();
+  }
+
+  function hideRoomGame() {
+    roomGameShown = false;
+    $("room-game-panel").hidden = true;
+    $("room-game-panel").classList.remove("expanded");
+    $("rg-expand").textContent = "全画面";
+    stopGameFastPoll();
+    if (roomGame) {
+      $("room-game-bar").hidden = false;
+      $("room-game-reopen-label").textContent = "ゲームを開く: " + (roomGame.title || "ルームゲーム");
+    }
+  }
+
+  function clearLocalGame() {
+    roomGame = null;
+    roomGameCode = "";
+    roomGameState = null;
+    roomGameStateVersion = 0;
+    roomGameLastSeq = 0;
+    roomGameMembers = [];
+    roomGameDelivered.clear();
+    roomGameShown = false;
+    rgKeySent = "";
+    rgHelloKey = "";
+    $("room-game-panel").hidden = true;
+    $("room-game-panel").classList.remove("expanded");
+    $("room-game-bar").hidden = true;
+    stopGameFastPoll();
+    const frame = rgFrameEl();
+    if (frame) {
+      frame.dataset.key = "";
+      frame.src = "/artifact-sandbox.html";
+    }
+  }
+
+  function startGameFastPoll() {
+    if (rgFastTimer) return;
+    rgFastTimer = setInterval(() => { pollRoomGame(); }, 800);
+  }
+
+  function stopGameFastPoll() {
+    clearInterval(rgFastTimer);
+    rgFastTimer = null;
+  }
+
+  /** アーティファクトを部屋に共有する（ホストになる） */
+  async function shareGameToRoom(id, title, code) {
+    if (!roomMode || !roomCode) {
+      pendingArtifactShare = id;
+      openRoom();
+      $("room-status").textContent = "部屋に入ると、このアーティファクトをみんなで遊べます。";
+      return;
+    }
+    if (!code) {
+      showRoomNotice("共有できる HTML が見つかりません");
+      return;
+    }
+    if (byteSize(code) > RG_MAX_CODE_BYTES) {
+      showRoomNotice("ゲームが大きすぎます（200KB まで）");
+      return;
+    }
+    const name = title || "ルームゲーム";
+    try {
+      const res = await roomFetch(gamePath(), {
+        method: "POST",
+        body: JSON.stringify({ action: "share_game", id: id, title: name, code: code, host: roomName }),
+      });
+      roomGame = res.game || null;
+      roomGameCode = code;
+      roomGameState = null;
+      roomGameStateVersion = Number(res.stateVersion) || 0;
+      roomGameLastSeq = Number(res.lastSeq) || 0;
+      roomGameMembers = Array.isArray(res.members) ? res.members : [roomName];
+      roomGameDelivered.clear();
+      openRoomGame();
+      showRoomNotice("ゲームを共有しました。みんなの画面に開きます。");
+    } catch (e) {
+      showRoomNotice("ゲームを共有できませんでした");
+    }
+  }
+
+  /** 全員の画面からゲームを消す */
+  async function endGameForAll() {
+    if (!roomMode || !roomCode || !roomGame) return;
+    try {
+      await roomFetch(gamePath(), { method: "POST", body: JSON.stringify({ action: "clear_game", from: roomName }) });
+    } catch (e) {}
+    clearLocalGame();
+    showRoomNotice("ゲームを終了しました");
+  }
+
+  async function pollRoomGame() {
+    if (!roomMode || !roomCode) return;
+    try {
+      const data = await roomFetch(
+        gamePath("?since=" + roomGameLastSeq + "&sv=" + roomGameStateVersion),
+      );
+      applyGameSync(data);
+      // HTML の取得に失敗しても、次のポーリングで自動的にやり直す
+      if (roomGame && roomGameShown && !roomGameCode) ensureGameCode();
+    } catch (e) {}
+  }
+
+  function applyGameSync(data) {
+    if (!data || typeof data !== "object" || !("game" in data)) return;
+    const g = data.game;
+
+    if (!g) {
+      if (roomGame) {
+        clearLocalGame();
+        showRoomNotice("ゲームが終了しました");
+      }
+      return;
+    }
+
+    const members = Array.isArray(data.members) ? data.members.map(String).slice(0, 64) : roomGameMembers;
+
+    if (!roomGame) {
+      // 誰かが共有したゲームが届いた: 全員の画面に自動で開く
+      roomGame = g;
+      roomGameCode = "";
+      roomGameState = "state" in data ? data.state : null;
+      roomGameStateVersion = Number(data.stateVersion) || 0;
+      roomGameLastSeq = Number(data.lastSeq) || 0;
+      roomGameMembers = members;
+      roomGameDelivered.clear();
+      openRoomGame();
+      if (g.host !== roomName) showRoomNotice(g.host + " がゲームを共有しました");
+      return;
+    }
+
+    if (rgKeyOf(g) !== rgKeyOf(roomGame)) {
+      // 別のゲームに差し替えられた
+      roomGame = g;
+      roomGameCode = "";
+      roomGameState = "state" in data ? data.state : null;
+      roomGameStateVersion = Number(data.stateVersion) || 0;
+      roomGameLastSeq = Number(data.lastSeq) || 0;
+      roomGameMembers = members;
+      roomGameDelivered.clear();
+      openRoomGame();
+      showRoomNotice(g.host + " が新しいゲームを共有しました");
+      return;
+    }
+
+    roomGameMembers = members;
+    const frame = rgFrameEl();
+    const win = frame ? frame.contentWindow : null;
+
+    if ("state" in data) {
+      roomGameState = data.state;
+      roomGameStateVersion = Number(data.stateVersion) || roomGameStateVersion;
+      rgPostToGame(win, {
+        type: "qwenroom:update",
+        state: roomGameState,
+        stateVersion: roomGameStateVersion,
+      });
+    }
+
+    const events = Array.isArray(data.events) ? data.events : [];
+    for (const ev of events) {
+      const seq = Number(ev && ev.seq) || 0;
+      if (!seq || roomGameDelivered.has(seq)) continue;
+      roomGameDelivered.add(seq);
+      rgPostToGame(win, { type: "qwenroom:message", payload: ev.payload, from: String(ev.from || ""), seq: seq });
+    }
+    if (roomGameDelivered.size > 400) {
+      const keep = Array.from(roomGameDelivered).filter((s) => s > roomGameLastSeq - 60);
+      roomGameDelivered.clear();
+      for (const s of keep) roomGameDelivered.add(s);
+    }
+    roomGameLastSeq = Math.max(roomGameLastSeq, Number(data.lastSeq) || 0);
+
+    if (roomGameShown) renderGameMeta();
+  }
+
+  /** ゲームの iframe からの要求（hello / members / getState / setState / send）の入口 */
+  function isArtifactFrameWindow(source) {
+    let hit = false;
+    document.querySelectorAll("iframe.artifact-frame[data-art-key]").forEach((frame) => {
+      if (frame.contentWindow === source) hit = true;
+    });
+    return hit;
+  }
+
+  window.addEventListener("message", async (event) => {
+    const data = event.data;
+    if (!data || typeof data !== "object" || data.type !== "qwenroom") return;
+    const source = event.source;
+    if (!source) return;
+    const frame = rgFrameEl();
+    const isGameFrame = !!(frame && source === frame.contentWindow && roomMode && roomCode && roomGame);
+    const isOtherArtifact = !isGameFrame && isArtifactFrameWindow(source);
+    if (!isGameFrame && !isOtherArtifact) return;
+
+    const call = typeof data.call === "string" ? data.call : "";
+    const id = typeof data.id === "string" ? data.id.slice(0, 32) : "";
+    if (!RG_CALLS[call]) {
+      if (id) rgReply(source, id, false, null, "unsupported");
+      return;
+    }
+
+    // ルームの文脈（どのアーティファクトにも返すが、inRoom はルームのゲームだけ true）
+    if (call === "hello") {
+      rgPostToGame(source, {
+        type: "qwenroom:hello",
+        inRoom: isGameFrame,
+        me: roomName,
+        roomCode: isGameFrame ? roomCode : "",
+        stateVersion: roomGameStateVersion,
+        hasState: roomGameState !== null,
+        state: roomGameState,
+        members: roomGameMembers,
+        lastSeq: roomGameLastSeq,
+      });
+      // hello への返事のあとに HTML を渡す（ゲーム側は inRoom=true の状態で動き出す）
+      if (isGameFrame) {
+        rgHelloKey = rgKeyOf(roomGame);
+        if (roomGameCode) sendGameCodeToFrame();
+        else ensureGameCode();
+      }
+      return;
+    }
+
+    // ここから先はルームのゲーム（共有された HTML）だけ
+    if (!isGameFrame) {
+      if (id) rgReply(source, id, false, null, "ルームのゲームではありません");
+      return;
+    }
+
+    if (call === "members") {
+      try {
+        const d = await roomFetch(gamePath("?since=" + roomGameLastSeq + "&sv=" + roomGameStateVersion));
+        if (Array.isArray(d.members)) roomGameMembers = d.members.map(String).slice(0, 64);
+        if (roomGameShown) renderGameMeta();
+      } catch (e) {}
+      rgReply(source, id, true, roomGameMembers.slice());
+      return;
+    }
+
+    if (call === "getState") {
+      await pollRoomGame();
+      rgReply(source, id, true, roomGameState);
+      return;
+    }
+
+    if (call === "setState") {
+      const state = Array.isArray(data.args) ? data.args[0] : undefined;
+      let json;
+      try {
+        json = JSON.stringify(state);
+      } catch (e) {
+        json = null;
+      }
+      if (typeof json !== "string") {
+        rgReply(source, id, false, null, "state は JSON にできる値にしてください");
+        return;
+      }
+      if (byteSize(json) > RG_MAX_STATE_BYTES) {
+        rgReply(source, id, false, null, "state が大きすぎます（64KB まで）");
+        return;
+      }
+      if (Date.now() - rgSetStateAt < 100) {
+        rgReply(source, id, false, null, "更新が速すぎます");
+        return;
+      }
+      rgSetStateAt = Date.now();
+      try {
+        const res = await roomFetch(gamePath(), {
+          method: "POST",
+          body: JSON.stringify({ action: "set_state", state: state }),
+        });
+        roomGameState = state;
+        roomGameStateVersion = Number(res.stateVersion) || roomGameStateVersion + 1;
+        rgReply(source, id, true, { stateVersion: roomGameStateVersion });
+      } catch (e) {
+        rgReply(source, id, false, null, "状態を保存できませんでした");
+      }
+      return;
+    }
+
+    if (call === "send") {
+      const payload = Array.isArray(data.args) ? data.args[0] : undefined;
+      let json;
+      try {
+        json = JSON.stringify(payload);
+      } catch (e) {
+        json = null;
+      }
+      if (typeof json !== "string") {
+        rgReply(source, id, false, null, "payload は JSON にできる値にしてください");
+        return;
+      }
+      if (byteSize(json) > RG_MAX_EVENT_BYTES) {
+        rgReply(source, id, false, null, "payload が大きすぎます（8KB まで）");
+        return;
+      }
+      if (Date.now() - rgSendAt < 50) {
+        rgReply(source, id, false, null, "送信が速すぎます");
+        return;
+      }
+      rgSendAt = Date.now();
+      try {
+        const res = await roomFetch(gamePath(), {
+          method: "POST",
+          body: JSON.stringify({ action: "send_event", payload: payload, from: roomName }),
+        });
+        const seq = Number(res.seq) || 0;
+        if (seq) roomGameDelivered.add(seq);
+        // 自分の操作は待たずに自分の画面へも届ける（他プレイヤーへはポーリングで）
+        rgPostToGame(source, { type: "qwenroom:message", payload: payload, from: roomName, seq: seq });
+        rgReply(source, id, true, { seq: seq });
+      } catch (e) {
+        rgReply(source, id, false, null, "送信できませんでした");
+      }
+    }
+  });
+
+  function initRoomGame() {
+    const frame = rgFrameEl();
+    if (!frame) return;
+    // HTML は hello への返事の後に渡す（load では HTML の取得だけ進める）
+    frame.addEventListener("load", () => {
+      if (!roomGame) return;
+      if (!roomGameCode) ensureGameCode();
+    });
+    $("rg-close").addEventListener("click", hideRoomGame);
+    $("rg-end").addEventListener("click", () => {
+      if (!roomGame) return;
+      if (window.confirm("ゲームを終了して、全員の画面から消しますか？")) endGameForAll();
+    });
+    $("rg-expand").addEventListener("click", () => {
+      const panel = $("room-game-panel");
+      panel.classList.toggle("expanded");
+      $("rg-expand").textContent = panel.classList.contains("expanded") ? "戻す" : "全画面";
+    });
+    $("room-game-reopen").addEventListener("click", () => openRoomGame());
   }
 
   /* ---------------------------------------------------------------- UI 部品 */
@@ -3140,6 +3654,7 @@
     resetChatView();
     setSendMode(false);
     $("app-url").textContent = location.origin;
+    initRoomGame();
     refreshModels(false);
     startupGreeting();
     inputEl.focus();

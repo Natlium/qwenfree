@@ -94,7 +94,9 @@ header .logo .free { color: #93a5e8; }
 .bubble .chart { width: 100%; max-width: 640px; height: auto; display: block; margin: 8px 0; background: #0a0a0a; border: 1px solid #262626; border-radius: 8px; }
 .bubble .artifact { border: 1px solid #333333; border-radius: 10px; overflow: hidden; margin: 10px 0; background: #0d0d0d; }
 .bubble .artifact-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; background: #161616; font-size: 13px; font-weight: 700; }
-.bubble .artifact-actions button { font-family: inherit; margin-left: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid #3a3a3a; background: #1f1f1f; color: #e5e5e5; font-size: 12px; cursor: pointer; }
+.bubble .artifact-actions button { font-family: inherit; margin-left: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid #3a3a3a; background: #1f1f1f; color: #e5e5e5; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
+.bubble .artifact-actions button.art-play { border-color: #4a5678; color: #cdd9ff; }
+.bubble .artifact-actions button.art-play:hover { background: #1a2133; }
 .bubble .artifact-frame { width: 100%; height: 380px; border: none; background: #ffffff; display: block; }
 .bubble .artifact-body { padding: 10px; }
 .bubble .artifact-body svg { max-width: 100%; height: auto; }
@@ -615,6 +617,33 @@ header .logo .free { color: #93a5e8; }
 .typing { padding: 4px 16px; color: #8a8a8a; font-size: 12px; }
 .room-bar { display: flex; gap: 8px; padding: 4px 14px 0; }
 .room-bar .btn { flex: 1; }
+
+/* ---------- ルームゲーム（v6.1） ---------- */
+.room-game {
+  display: flex; flex-direction: column;
+  border-top: 1px solid #1f1f1f; background: #060606;
+}
+.room-game[hidden], .room-game-bar[hidden] { display: none; }
+.rg-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 12px; background: #0d0d0d; border-bottom: 1px solid #1f1f1f;
+}
+.rg-title {
+  font-size: 12.5px; font-weight: 700; color: #e5e5e5;
+  max-width: 38%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rg-meta {
+  flex: 1; font-size: 11px; color: #8a8a8a;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rg-actions { display: flex; gap: 6px; flex: none; }
+.rg-actions .btn { padding: 4px 10px; font-size: 12px; }
+.rg-frame { width: 100%; height: 44vh; min-height: 220px; max-height: 520px; border: none; background: #ffffff; display: block; }
+.room-game.expanded { position: fixed; inset: 0; z-index: 90; }
+.room-game.expanded .rg-head { padding-top: calc(6px + env(safe-area-inset-top, 0px)); }
+.room-game.expanded .rg-frame { flex: 1; height: auto; max-height: none; }
+.room-game-bar { display: flex; padding: 4px 14px 0; }
+.room-game-bar .btn { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .bubble-name {
   display: block; margin-bottom: 3px;
   font-size: 11px; font-weight: 700; letter-spacing: .06em; color: #93a5e8;

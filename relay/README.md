@@ -16,6 +16,8 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET/POST | `/room/:code/messages` | `{ messages: [{ name, text, at }] }` / `{ ok: true }` |
 | GET/POST | `/room/:code/memory` | `{ memory: string[] }` / `{ ok: true }`（`{add}` / `{remove:index}`） |
 | GET/POST | `/room/:code/presence` | `{ members: {...} }` / `{ ok: true }` |
+| GET | `/room/:code/game[?since=N&sv=V]` | `{ game, stateVersion, state?, events, lastSeq, members }`（`sv` が現行版と同じなら `state` は省く。`?code=1` でゲームの HTML も返す） |
+| POST | `/room/:code/game` | `{ action }`: `share_game` `{id,title,code,host}` / `set_state` `{state}` / `send_event` `{payload,from}` / `clear_game` |
 
 ## セキュリティ
 
@@ -26,15 +28,19 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 - 認証: クライアントの `Authorization: Bearer ...` があればそれを、無ければ Worker シークレット
   `NVIDIA_API_KEY` を上流へ送る。
 - IP（`CF-Connecting-IP`）単位のレート制限: `/v1/chat/completions` 20/分、`/v1/models` 60/分、
-  `/search` 20/分、ルーム書き込み 120/分（さらに DO 側でメッセージ 30/分/部屋/IP）。
+  `/search` 20/分、ルーム書き込み 120/分、ルームゲームの書き込み 240/分
+  （さらに DO 側でメッセージ 30/分/部屋/IP）。ゲームの GET 同期は数えない。
 - `/search`: クエリは制御文字を除いて整形し 1〜200 文字（超過 400）。上流は固定で
   DuckDuckGo HTML（`https://html.duckduckgo.com/html/`）→ Wikipedia 検索 API（ja/en）→
   DuckDuckGo Instant Answer の順（DuckDuckGo と Wikipedia は並行取得し、結果のあった方を採用）。
   リクエストから URL を受け付けない（SSRF 防止）。返すのはタイトル・`http(s)` の URL・
   スニペット（最大 8 件）だけで、HTML はそのまま返さない。
-- ボディサイズ: API 2MB（超過 413）、ルーム 32KB。JSON バリデーション。
+- ボディサイズ: API 2MB（超過 413）、ルーム 32KB、ルームゲーム 240KB。JSON バリデーション。
 - ルームコード `/^[A-HJ-NP-Z2-9]{8,12}$/`。名前 24 文字、メッセージ 4000 文字・履歴 200 件、
-  メモリ 200 文字・50 件。無操作 30 分で Alarm が部屋データを削除。
+  メモリ 200 文字・50 件。無操作 30 分で Alarm が部屋データを削除（ゲーム・状態・イベントも削除）。
+- ゲーム（v6.1）: HTML 200KB まで、共有状態 64KB（版番号 `stateVersion` は `set_state` ごとに +1）、
+  イベントは直近 60 件（`seq` 連番、`?since=` で差分）。`{action}` 以外は 400、
+  ゲームが無いときの `set_state` / `send_event` は 409。
 - 全レスポンスに `X-Content-Type-Options: nosniff` / `Cache-Control: no-store` /
   `Referrer-Policy: no-referrer` / `X-Frame-Options: DENY`。
 - エラー時は内部情報・スタックトレース・キーを返さない。

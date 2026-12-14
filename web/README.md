@@ -1,4 +1,4 @@
-# QwenFree Web（v6.0）
+# QwenFree Web（v6.1）
 
 黒基調の AI チャットアプリ。Cloudflare Worker `room-chat` として配信する静的サイト＋
 軽量の Worker スクリプトで、中継 API は別 Worker `qwenfree-relay`（`../qwenfree-relay`）。
@@ -6,7 +6,7 @@
 - 公開URL: <https://room-chat.natlium0000.workers.dev>
 - 中継 API: <https://qwenfree-relay.natlium0000.workers.dev>（`/v1`、既定）
 - 既定モデル: `nvidia/nemotron-3-ultra-550b-a55b`
-- 表記バージョン: **v6.0**（設定画面の「このアプリ」に表示）
+- 表記バージョン: **v6.1**（設定画面の「このアプリ」に表示）
 
 ## 構成
 
@@ -22,6 +22,54 @@
 
 `node_modules` は `/workspace/cloudflare-room-chat/node_modules` へのシンボリックリンク
 （wrangler 4.173.1 を共用）。リポジトリには含めない。
+
+## v6.1 の変更（2026-12-14）— ルームのマルチゲーム
+
+ルームにいる全員が、同じアーティファクト（HTML）をその場で一緒に遊べる。
+
+### 1. 「ルームで遊ぶ」ボタン（アーティファクトのヘッダー）
+
+- `artifactButtons(isHtml)` が HTML アーティファクトにだけ
+  `data-art="play"` のボタン（モノクロ線画 SVG のゲームパッド＋`ルームで遊ぶ`）を足す。
+- 押すと `shareGameToRoom(id, title, code)` が `/room/:code/game` に
+  `{ action: "share_game", id, title, code, host }` を送り、その HTML を
+  **部屋の現在のゲーム**にする。未入室なら部屋モーダルを開いて案内し、
+  入室した時点で自動的に共有する（`pendingArtifactShare`）。
+
+### 2. ルームゲームのパネル（`#room-game-panel`）
+
+- チャットの下・ルームバーの上に、ヘッダー（タイトル／ホスト／メンバー／
+  `全画面`・`終了`・`閉じる`）と `sandbox="allow-scripts allow-forms allow-modals"` の
+  iframe（`#room-game-frame` → `/artifact-sandbox.html`）。
+- 誰かが共有したゲームは**全員の画面に自動で開く**（`applyGameSync`）。
+  ゲーム中は 800ms、通常は 2 秒間隔で `/room/:code/game` を同期。
+- `閉じる` は自分の画面だけ閉じ、`#room-game-bar` の「ゲームを開く」で戻せる。
+  `終了` は確認のうえ `clear_game` を送り、全員の画面から消す。
+
+### 3. `window.QwenRoom` ブリッジ（`public/artifact-sandbox.html`）
+
+- アーティファクトの HTML が動き出す前に `window.QwenRoom` を用意する
+  （`inRoom` / `me` / `roomCode` / `members()` / `getState()` / `setState()` /
+  `send()` / `onUpdate()` / `onMessage()` / `onMembers()`）。
+- すべて親への `postMessage`（`type: "qwenroom"`）で、親が `event.source` の一致・
+  型・サイズ（state 64KB、payload 8KB）を検証してから中継する。
+  ルームのゲーム iframe 以外からの `setState` / `send` は拒否する。
+- HTML は **新しい文書からの `hello` を受けてから**渡す（読み込み前に送ると遷移で消える）。
+  `document.open()` はブラウザによって window のリスナーも外すため、
+  書き込み後に `bind()` で付け直す。
+- `inRoom=false`（チャット内のふつうのアーティファクト）では、ゲーム側が
+  「部屋に入って『ルームで遊ぶ』を押すと、みんなで遊べます」と案内できる。
+
+### 4. システムプロンプト
+
+- `roomGamePrompt()`: ルーム内では `window.QwenRoom` の API と同期の作法
+  （盤面は `getState`/`setState`、着手は `send`/`onMessage`、外部ネットワーク禁止）まで、
+  ルーム外では短い案内を出す。
+
+### 5. そのほか
+
+- `APP_VERSION = "6.1"`。`artifact-sandbox.html` に、描き込み前の状態を示す
+  「準備しています」の一行を追加（真っ白な iframe を避ける）。
 
 ## v6.0 の変更（2026-12-13）
 

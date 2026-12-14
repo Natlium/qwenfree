@@ -11,7 +11,14 @@ import { DurableObject } from "cloudflare:workers";
  *   GET  /room/:code/presence   -> { members: { [name]: { at, typing, generating, status, thinking } } }
  *   POST /room/:code/presence   -> { ok: true }   body: { name, typing, ... }
  *
- * 放置された部屋は 30 分の無操作で Alarm が発火し、全データを削除する。
+ * v6.1 マルチゲーム:
+ *   GET  /room/:code/game[?since=N&sv=V&code=1]
+ *     -> { game: { id, title, host, updatedAt, version } | null,
+ *          stateVersion, state?  (sv と違うときだけ),
+ *          events: [{ seq, from, payload, at }], lastSeq, members: string[], code? }
+ *   POST /room/:code/game  body: { action: "share_game" | "set_state" | "send_event" | "clear_game", ... }
+ *
+ * 放置された部屋は 30 分の無操作で Alarm が発火し、全データ（ゲームを含む）を削除する。
  */
 
 const IDLE_TTL_MS = 30 * 60 * 1000;
@@ -24,6 +31,14 @@ const MAX_MEMORY_ITEMS = 50;
 const MAX_STATUS_CHARS = 200;
 const MAX_THINKING_CHARS = 600;
 const MAX_BODY_BYTES = 32 * 1024;
+/** share_game（アーティファクトHTML）だけは大きいので別枠 */
+const MAX_GAME_BODY_BYTES = 240 * 1024;
+const MAX_GAME_CODE_BYTES = 200 * 1024;
+const MAX_GAME_TITLE_CHARS = 120;
+const MAX_GAME_ID_CHARS = 64;
+const MAX_STATE_BYTES = 64 * 1024;
+const MAX_EVENT_BYTES = 8 * 1024;
+const MAX_EVENTS = 60;
 const PRESENCE_FRESH_MS = 10 * 60 * 1000;
 
 /** メッセージ連投のレート制限（部屋 × IP 単位、DO インスタンス内） */
@@ -69,6 +84,38 @@ function cleanText(raw: unknown, maxChars: number, keepNewlines: boolean): strin
   return chars.length > maxChars ? chars.slice(0, maxChars).join("") : text;
 }
 
+/** UTF-8 でのバイト数（コードのサイズ上限判定用） */
+function byteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+/**
+ * 共有状態 / イベントのペイロードを検証して JSON 文字列にする。
+ * 関数・undefined・循環参照を含む値は JSON 化の時点で落ちる（400 を返す）。
+ */
+function stringifyJsonValue(raw: unknown, maxBytes: number, label: string): string {
+  if (raw === undefined) throw new BadRequest(400, label + " が必要です。");
+  let json: string;
+  try {
+    json = JSON.stringify(raw);
+  } catch {
+    throw new BadRequest(400, label + " は JSON にできる値にしてください。");
+  }
+  if (typeof json !== "string") throw new BadRequest(400, label + " は JSON にできる値にしてください。");
+  if (byteLength(json) > maxBytes) {
+    throw new BadRequest(400, label + " は " + Math.round(maxBytes / 1024) + "KB までです。");
+  }
+  return json;
+}
+
+function parseJsonSafe(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -95,6 +142,27 @@ interface PresenceRow extends Record<string, unknown> {
   generating: number;
   status: string;
   thinking: string;
+}
+
+interface GameRow extends Record<string, unknown> {
+  id: string;
+  title: string;
+  code: string;
+  host: string;
+  updated_at: number;
+  version: number;
+}
+
+interface GameStateRow extends Record<string, unknown> {
+  json: string;
+  version: number;
+}
+
+interface GameEventRow extends Record<string, unknown> {
+  seq: number;
+  from_name: string;
+  payload: string;
+  at: number;
 }
 
 export class RelayRoom extends DurableObject {
@@ -129,6 +197,27 @@ export class RelayRoom extends DurableObject {
       status TEXT NOT NULL DEFAULT '',
       thinking TEXT NOT NULL DEFAULT ''
     )`);
+    // v6.1: ルームで遊ぶゲーム（1 部屋 1 ゲーム）
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS game (
+      id TEXT PRIMARY KEY,
+      title TEXT NOT NULL,
+      code TEXT NOT NULL,
+      host TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      version INTEGER NOT NULL DEFAULT 1
+    )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS game_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      json TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 0,
+      at INTEGER NOT NULL
+    )`);
+    this.sql.exec(`CREATE TABLE IF NOT EXISTS game_events (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      from_name TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      at INTEGER NOT NULL
+    )`);
   }
 
   /** 書き込みのたびに「最後の操作時刻」を更新し、30 分後の Alarm を予約する */
@@ -158,6 +247,11 @@ export class RelayRoom extends DurableObject {
       if (kind === "presence") {
         if (method === "GET") return this.getPresence();
         if (method === "POST") return await this.postPresence(request);
+        return json({ error: { message: "GET / POST のみ利用できます。" } }, 405);
+      }
+      if (kind === "game") {
+        if (method === "GET") return this.getGame(url);
+        if (method === "POST") return await this.postGame(request);
         return json({ error: { message: "GET / POST のみ利用できます。" } }, 405);
       }
       return json({ error: { message: "Not found" } }, 404);
@@ -243,6 +337,14 @@ export class RelayRoom extends DurableObject {
 
   // ------------------------------------------------------------- presence
 
+  private memberNames(): string[] {
+    const since = Date.now() - PRESENCE_FRESH_MS;
+    return this.sql
+      .exec<PresenceRow>("SELECT name, at FROM presence WHERE at >= ? ORDER BY at DESC", since)
+      .toArray()
+      .map((r) => r.name);
+  }
+
   private getPresence(): Response {
     const since = Date.now() - PRESENCE_FRESH_MS;
     const rows = this.sql
@@ -297,15 +399,167 @@ export class RelayRoom extends DurableObject {
     return json({ ok: true });
   }
 
+  // ----------------------------------------------------------------- game
+
+  private currentGame(): { id: string; title: string; host: string; updatedAt: number; version: number } | null {
+    const row = this.sql
+      .exec<GameRow>("SELECT id, title, host, updated_at, version FROM game LIMIT 1")
+      .toArray()[0];
+    if (!row) return null;
+    return {
+      id: row.id,
+      title: row.title,
+      host: row.host,
+      updatedAt: row.updated_at,
+      version: row.version,
+    };
+  }
+
+  private getGame(url: URL): Response {
+    const sinceRaw = Number(url.searchParams.get("since") ?? "0");
+    const since = Number.isFinite(sinceRaw) && sinceRaw > 0 ? Math.floor(sinceRaw) : 0;
+    const svRaw = Number(url.searchParams.get("sv") ?? "-1");
+    const sv = Number.isFinite(svRaw) ? Math.floor(svRaw) : -1;
+    const wantCode = url.searchParams.get("code") === "1";
+
+    const game = this.currentGame();
+    if (!game) {
+      return json({ game: null, stateVersion: 0, events: [], lastSeq: 0, members: this.memberNames() });
+    }
+
+    const stateRow = this.sql
+      .exec<GameStateRow>("SELECT json, version FROM game_state WHERE id = 1")
+      .toArray()[0];
+    const stateVersion = stateRow ? stateRow.version : 0;
+
+    const events = this.sql
+      .exec<GameEventRow>(
+        "SELECT seq, from_name, payload, at FROM game_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+        since,
+        MAX_EVENTS,
+      )
+      .toArray()
+      .map((r) => ({ seq: r.seq, from: r.from_name, payload: parseJsonSafe(r.payload), at: r.at }));
+
+    const lastSeq = this.sql
+      .exec<{ m: number | null }>("SELECT MAX(seq) AS m FROM game_events")
+      .toArray()[0]?.m ?? 0;
+
+    const body: Record<string, unknown> = {
+      game,
+      stateVersion,
+      events,
+      lastSeq,
+      members: this.memberNames(),
+    };
+    // 状態は「クライアントが持っている版と違うとき」だけ返す（高頻度ポーリングを軽くする）
+    if (stateRow && sv !== stateVersion) body.state = parseJsonSafe(stateRow.json);
+    if (wantCode) {
+      const codeRow = this.sql.exec<{ code: string }>("SELECT code FROM game LIMIT 1").toArray()[0];
+      body.code = codeRow ? codeRow.code : "";
+    }
+    return json(body);
+  }
+
+  private async postGame(request: Request): Promise<Response> {
+    const body = (await this.readJson(request, MAX_GAME_BODY_BYTES)) as Record<string, unknown>;
+    const action = typeof body.action === "string" ? body.action : "";
+
+    if (action === "share_game") {
+      const title = cleanText(body.title, MAX_GAME_TITLE_CHARS, false) || "ルームゲーム";
+      const host = cleanText(body.host, MAX_NAME_CHARS, false) || "?";
+      const rawCode = body.code;
+      if (typeof rawCode !== "string" || !rawCode.trim()) {
+        throw new BadRequest(400, "code（ゲームのHTML）が必要です。");
+      }
+      if (byteLength(rawCode) > MAX_GAME_CODE_BYTES) {
+        throw new BadRequest(413, "ゲームが大きすぎます（" + Math.round(MAX_GAME_CODE_BYTES / 1024) + "KB まで）。");
+      }
+      const id = cleanText(body.id, MAX_GAME_ID_CHARS, false) || "game-" + Date.now().toString(36);
+      const at = Date.now();
+
+      this.sql.exec("DELETE FROM game");
+      this.sql.exec("DELETE FROM game_state");
+      this.sql.exec("DELETE FROM game_events");
+      this.sql.exec(
+        "INSERT INTO game (id, title, code, host, updated_at, version) VALUES (?, ?, ?, ?, ?, 1)",
+        id,
+        title,
+        rawCode,
+        host,
+        at,
+      );
+      await this.touch();
+      return json({
+        ok: true,
+        game: { id, title, host, updatedAt: at, version: 1 },
+        stateVersion: 0,
+        lastSeq: 0,
+        members: this.memberNames(),
+      });
+    }
+
+    if (action === "set_state") {
+      if (!this.currentGame()) throw new BadRequest(409, "ゲームがありません。");
+      const stateJson = stringifyJsonValue(body.state, MAX_STATE_BYTES, "state");
+      const at = Date.now();
+      const current = this.sql
+        .exec<GameStateRow>("SELECT json, version FROM game_state WHERE id = 1")
+        .toArray()[0];
+      const nextVersion = (current ? current.version : 0) + 1;
+      this.sql.exec(
+        `INSERT INTO game_state (id, json, version, at) VALUES (1, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET json = excluded.json, version = excluded.version, at = excluded.at`,
+        stateJson,
+        nextVersion,
+        at,
+      );
+      await this.touch();
+      return json({ ok: true, stateVersion: nextVersion, at });
+    }
+
+    if (action === "send_event") {
+      if (!this.currentGame()) throw new BadRequest(409, "ゲームがありません。");
+      const from = cleanText(body.from, MAX_NAME_CHARS, false) || "?";
+      const payloadJson = stringifyJsonValue(body.payload, MAX_EVENT_BYTES, "payload");
+      const at = Date.now();
+      this.sql.exec(
+        "INSERT INTO game_events (from_name, payload, at) VALUES (?, ?, ?)",
+        from,
+        payloadJson,
+        at,
+      );
+      this.sql.exec(
+        "DELETE FROM game_events WHERE seq NOT IN (SELECT seq FROM game_events ORDER BY seq DESC LIMIT ?)",
+        MAX_EVENTS,
+      );
+      const seq = this.sql
+        .exec<{ s: number | null }>("SELECT last_insert_rowid() AS s")
+        .toArray()[0]?.s ?? 0;
+      await this.touch();
+      return json({ ok: true, seq, at });
+    }
+
+    if (action === "clear_game") {
+      this.sql.exec("DELETE FROM game");
+      this.sql.exec("DELETE FROM game_state");
+      this.sql.exec("DELETE FROM game_events");
+      await this.touch();
+      return json({ ok: true });
+    }
+
+    throw new BadRequest(400, "action が正しくありません。");
+  }
+
   // -------------------------------------------------------------- helpers
 
-  private async readJson(request: Request): Promise<unknown> {
+  private async readJson(request: Request, maxBytes = MAX_BODY_BYTES): Promise<unknown> {
     const declared = Number(request.headers.get("content-length") || "0");
-    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    if (Number.isFinite(declared) && declared > maxBytes) {
       throw new BadRequest(413, "リクエストが大きすぎます。");
     }
     const buffer = await request.arrayBuffer();
-    if (buffer.byteLength > MAX_BODY_BYTES) {
+    if (buffer.byteLength > maxBytes) {
       throw new BadRequest(413, "リクエストが大きすぎます。");
     }
     const text = new TextDecoder().decode(buffer);
@@ -324,10 +578,13 @@ export class RelayRoom extends DurableObject {
   async alarm(): Promise<void> {
     const last = (await this.ctx.storage.get<number>("lastActive")) || 0;
     if (Date.now() - last >= IDLE_TTL_MS) {
-      // 30 分以上操作がなければ部屋のデータをすべて削除する
+      // 30 分以上操作がなければ部屋のデータをすべて削除する（ゲームも含む）
       this.sql.exec("DELETE FROM messages");
       this.sql.exec("DELETE FROM memory");
       this.sql.exec("DELETE FROM presence");
+      this.sql.exec("DELETE FROM game");
+      this.sql.exec("DELETE FROM game_state");
+      this.sql.exec("DELETE FROM game_events");
       await this.ctx.storage.delete("lastActive");
     } else {
       await this.ctx.storage.setAlarm(last + IDLE_TTL_MS);

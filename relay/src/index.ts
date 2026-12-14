@@ -9,6 +9,7 @@ export { RelayRoom };
  * - NVIDIA NIM（OpenAI互換）へのプロキシ: GET /v1/models, POST /v1/chat/completions
  * - Web 検索: GET /search?q=... （上流は固定。タイトル・URL・スニペットの JSON を返す）
  * - マルチユーザー部屋 API: /room/:code/{messages,memory,presence}
+ * - ルームのマルチゲーム: /room/:code/game（GET 同期 / POST share_game・set_state・send_event・clear_game）
  *
  * セキュリティ:
  * - 許可 Origin（room-chat / qwenfree-spin のサイト）以外は 403
@@ -28,10 +29,14 @@ const NVIDIA_BASE = "https://integrate.api.nvidia.com/v1";
 const MAX_API_BODY_BYTES = 2 * 1024 * 1024;
 /** ルーム API のリクエストボディ上限（32KB） */
 const MAX_ROOM_BODY_BYTES = 32 * 1024;
+/** ルームゲーム API のボディ上限（share_game のHTML 200KB + JSON の余裕） */
+const MAX_GAME_BODY_BYTES = 240 * 1024;
 
 const RATE_MODELS = { limit: 60, windowMs: 60_000 };
 const RATE_CHAT = { limit: 20, windowMs: 60_000 };
 const RATE_ROOM_WRITE = { limit: 120, windowMs: 60_000 };
+/** ゲームの状態書き込みは対戦中に増えるので専用の枠（GET は数えない） */
+const RATE_GAME_WRITE = { limit: 240, windowMs: 60_000 };
 const RATE_SEARCH = { limit: 20, windowMs: 60_000 };
 
 /** 検索クエリの長さ制限 */
@@ -41,7 +46,7 @@ const MAX_QUERY_CHARS = 200;
 const MAX_SEARCH_BODY_BYTES = 4 * 1024;
 
 const ROOM_CODE_PATTERN = /^[A-HJ-NP-Z2-9]{8,12}$/;
-const ROOM_PATH_PATTERN = /^\/room\/([^/]+)\/(messages|memory|presence)$/;
+const ROOM_PATH_PATTERN = /^\/room\/([^/]+)\/(messages|memory|presence|game)$/;
 
 interface Env {
   RELAY_ROOM: DurableObjectNamespace;
@@ -353,13 +358,17 @@ async function handleRoom(
     return errorJson(405, "GET / POST のみ利用できます。", cors);
   }
 
+  const isGame = kind === "game";
+  const bodyLimit = isGame ? MAX_GAME_BODY_BYTES : MAX_ROOM_BODY_BYTES;
+
   if (request.method === "POST") {
     const ip = clientIp(request);
-    if (isRateLimited("roomwrite:" + ip, RATE_ROOM_WRITE.limit, RATE_ROOM_WRITE.windowMs)) {
+    const rate = isGame ? RATE_GAME_WRITE : RATE_ROOM_WRITE;
+    if (isRateLimited((isGame ? "gamewrite:" : "roomwrite:") + ip, rate.limit, rate.windowMs)) {
       return errorJson(429, "送信が多すぎます。しばらく待ってください。", cors);
     }
     const declared = Number(request.headers.get("content-length") || "0");
-    if (Number.isFinite(declared) && declared > MAX_ROOM_BODY_BYTES) {
+    if (Number.isFinite(declared) && declared > bodyLimit) {
       return errorJson(413, "リクエストが大きすぎます。", cors);
     }
   }
