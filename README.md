@@ -55,6 +55,7 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
      （なし・低 → `low`、中 → `medium`、高 → `high`。NIM が受け付けることは実測確認済み）
    - 大型: `temperature` を 0.3 以下に
    - 小型: `temperature` を 0.2 以下、`max_tokens` を 800 以下に
+   （起動挨拶など内部の短い呼び出しは、それぞれの意図で決めた temperature / max_tokens を保つため対象外）
 5. **ペアリング**: 設定のエクスポート／インポートに `optPerf` を追加（v6.5 以前の端末は ON 扱い）。
 6. **表記**: `v6.6`（`APP_VERSION = "6.6"`）、Android は `versionCode 55` / `versionName 6.6`。
 
