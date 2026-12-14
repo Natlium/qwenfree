@@ -19,6 +19,19 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET | `/room/:code/game[?since=N&sv=V]` | `{ game, stateVersion, state?, events, lastSeq, members }`（`sv` が現行版と同じなら `state` は省く。`?code=1` でゲームの HTML も返す） |
 | POST | `/room/:code/game` | `{ action }`: `share_game` `{id,title,code,host}` / `set_state` `{state}` / `send_event` `{payload,from}` / `clear_game` |
 | POST | `/feedback` | フィードバックの保存。`{ kind: bug\|request\|ui\|model, body, context? }` → `{ ok, id, count }`（Durable Object `FeedbackBox`） |
+| POST | `/pair/create` | 設定ペアリングのコード発行。`{ settings, memories?, version? }` → `{ ok, code, expiresAt, expiresIn, settingsCount, memoryCount }`（Durable Object `PairBox`。ペイロード 24KB まで） |
+| POST | `/pair/claim` | コードの引き換え。`{ code }` → `{ ok, settings, memories, version }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+
+## v6.3 の変更（2026-12-14）— 設定ペアリング
+
+- **`POST /pair/create`**: アプリの設定 JSON（24KB まで）を Durable Object `PairBox`（SQLite、
+  migration `v3`）に **5 分だけ**預け、8 文字のコードを返します。返すのはコードと期限だけで、設定は返しません。
+- **`POST /pair/claim`**: コードを 1 回だけ引き換えて `{ settings, memories, version }` を返し、同時に削除。
+  コードは `I`/`O`/`0`/`1` を除く 32 文字 × 8 桁（約 40 bit、`crypto.getRandomValues` を `& 31` で使うので偏りなし）。
+- **安全性**: コードは **SHA-256 のハッシュだけ**を保存。IP もハッシュ（先頭 32 文字）のみ。許可 Origin 必須、
+  レート制限は発行 10/分・読み取り 15/分。同じ IP が **5 回失敗すると 10 分ロック**（`429` + `Retry-After`）。
+  期限切れは発行・読み取りのたびに掃除し、全体 500 件を超えたら古いものから削除します。
+- レスポンスは `Cache-Control: no-store`。設定に API キーが含まれるため、値は一切ログに出しません。
 
 ## v6.2 の変更（2026-12-14）
 

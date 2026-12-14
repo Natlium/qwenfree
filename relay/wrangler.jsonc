@@ -17,6 +17,10 @@
       {
         "name": "FEEDBACK_GLOBAL",
         "class_name": "FeedbackBox"
+      },
+      {
+        "name": "PAIR_BOX",
+        "class_name": "PairBox"
       }
     ]
   },
@@ -29,6 +33,10 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["FeedbackBox"]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": ["PairBox"]
     }
   ],
 

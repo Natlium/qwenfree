@@ -1,4 +1,4 @@
-# QwenFree（v6.2）
+# QwenFree（v6.3）
 
 ローカルLLM / OpenAI互換APIで動く、黒基調のチャットアプリ。
 **v6.0 から、Web 版は Cloudflare Workers（静的アセット＋セキュリティヘッダー）＋中継 Worker の
@@ -6,29 +6,29 @@
 Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.dev/`）を WebView で開く構成**
 になりました（同じ画面・同じ機能）。APK は GitHub Actions が自動でビルドします。
 
-- Web 版（v6.2）: <https://room-chat.natlium0000.workers.dev>
+- Web 版（v6.3）: <https://room-chat.natlium0000.workers.dev>
 - 中継 Worker: <https://qwenfree-relay.natlium0000.workers.dev>
 
 ## ディレクトリ構成
 
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
-| `web/` | **最新 v6.2 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
-| `relay/` | **最新の中継 Worker**（NVIDIA NIM へのプロキシ＋`/search`＋部屋API＋`/feedback`。`src/index.ts` / `room.ts` / `search.ts` / `feedback.ts`） | Worker `qwenfree-relay` |
-| `android/` | Android WebView アプリ（v6.2 / aapt2 + javac + d8 + apksigner でビルド） | GitHub Actions（APK） |
-| `index.html` | v6.2 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
+| `web/` | **最新 v6.3 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
+| `relay/` | **最新の中継 Worker**（NVIDIA NIM へのプロキシ＋`/search`＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / `feedback.ts` / `pair.ts`） | Worker `qwenfree-relay` |
+| `android/` | Android WebView アプリ（v6.3 / aapt2 + javac + d8 + apksigner でビルド） | GitHub Actions（APK） |
+| `index.html` | v6.3 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
 | `relay-worker.js` | v5.5 の単一ファイル中継 Worker（旧版。現在は `relay/` を使用） | — |
 
 各ディレクトリの詳細は [`web/README.md`](web/README.md) と [`relay/README.md`](relay/README.md)。
 
 ### `index.html` / `relay-worker.js` の扱い（重要）
 
-- **Android 版 v6.2 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
-  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.2 の画面（招待URL・フィードバックなど）が
+- **Android 版 v6.3 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
+  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.3 の画面（端末ペアリング・招待URL・フィードバックなど）が
   そのまま入り、更新は Worker のデプロイだけで反映されます。
 - `android/build.sh` はリポジトリ直下の `index.html` があれば `assets/index.html` に同梱しますが、
   **任意**です（無くてもビルドは通り、`assets/` が空でもエラーになりません）。
-  直下の `index.html` は **v6.2 の単一HTML**（`web/public` の HTML/CSS/JS と
+  直下の `index.html` は **v6.3 の単一HTML**（`web/public` の HTML/CSS/JS と
   `artifact-sandbox.html` を 1 枚にまとめたもの）で、オフライン時の予備として同梱されます。
 - WebView 側は `file://` を使わないので、`setAllowFileAccess(false)` /
   `setAllowUniversalAccessFromFileURLs(false)` にしてあります。`room-chat` の URL と
@@ -38,6 +38,23 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `startVoiceInput`）経由で行います（`web/public/app.js` 側で連携）。
 - `relay-worker.js` は v5.5 の旧中継（CORS `*`・部屋データは Worker メモリ）です。現在の
   中継は `relay/`（Origin 制限・レート制限・Durable Object）を使います。参照用に残しています。
+
+## v6.3 のポイント（2026-12-14）
+
+1. **端末ペアリング（設定引き継ぎ）**: 設定画面の「端末ペアリング」で、この端末の設定
+   （接続先URL・API形式・APIキー・モデル・口調・生成の調整）とメモリを、**8 文字のペアリングコード**で
+   別の端末（Android APK）へそのまま引き継げます。
+   - 発行側は「ペアリングコードを発行」でコードを大きく表示（残り時間のカウントダウン付き）。
+     「メモリも一緒に渡す」のオン／オフあり。コードは **有効期限 5 分・1 回だけ**。
+   - 受け取り側は「ペアリングコードで引き継ぐ」にコードを入れて「読み込む」。設定とメモリが保存され、
+     思考レベル・口調・モデルなどの画面表示にも即反映されます（受け取った値は項目ごとに型・範囲を検証）。
+   - APK 版で設定がまだ空のときは、画面上部の案内バーと設定内の案内からコード入力へ進めます。
+2. **中継 Worker に `POST /pair/create` / `POST /pair/claim` を追加**: 設定 JSON（24KB まで）を
+   Durable Object `PairBox`（SQLite）に 5 分だけ預け、コードを 1 回だけ引き換えます。
+   許可 Origin 必須・IP レート制限（発行 10/分、読み取り 15/分）・**同じ IP の 5 回失敗で 10 分ロック**。
+   コード自体は保存せず SHA-256 のハッシュだけを持ち、IP もハッシュのみ。使った／期限切れのコードは即削除。
+3. **バージョン表記 `v6.3`**（設定画面の「このアプリ」）、Android は `versionCode 48` /
+   `versionName 6.3`。
 
 ## v6.2 のポイント（2026-12-14）
 
@@ -104,13 +121,13 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 
 ### Android
 
-Android 版 v6.2（`versionCode 47` / `versionName 6.2`）は、Web 版 v6.2 を WebView で開く
+Android 版 v6.3（`versionCode 48` / `versionName 6.3`）は、Web 版 v6.3 を WebView で開く
 アプリです。**GitHub Actions（`.github/workflows/android-apk.yml`）が `main` への push ごとに
-APK を自動ビルド**し、Artifact `QwenFree-v6.2.apk` として残します。
+APK を自動ビルド**し、Artifact `QwenFree-v6.3.apk` として残します。
 
 1. GitHub の **Actions** タブ → **Android APK** → 最新の実行を開く
    （直接の URL は `https://github.com/Natlium/qwenfree/actions/workflows/android-apk.yml`）
-2. **Artifacts** から **QwenFree-v6.2.apk** をダウンロード（中身は `QwenFree.apk`）
+2. **Artifacts** から **QwenFree-v6.3.apk** をダウンロード（中身は `QwenFree.apk`）
 3. 端末で「提供元不明のアプリ」を許可してインストール
 
 署名は、リポジトリのシークレット `ANDROID_KEYSTORE_BASE64`（キーストアの base64）と
@@ -171,7 +188,7 @@ bash build.sh          # → android/QwenFree.apk
 
 必要な SDK パッケージは `platforms;android-35` と `build-tools;35.0.0`、JDK は 17 です。
 CI はこの 3 つを用意し、キーストアを生成してから `build.sh` を実行し、
-`android/QwenFree.apk` を `QwenFree-v6.2.apk` という Artifact 名でアップロードします。
+`android/QwenFree.apk` を `QwenFree-v6.3.apk` という Artifact 名でアップロードします。
 
 ## ライセンス
 

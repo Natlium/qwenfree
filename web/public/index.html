@@ -39,6 +39,13 @@
   </header>
 
   <div class="room-notice" id="room-notice" hidden></div>
+  <div class="pair-banner" id="pair-banner" hidden>
+    <span class="pair-banner-text">設定を引き継げます。Web で発行したペアリングコードを入れてください。</span>
+    <span class="pair-banner-actions">
+      <button type="button" class="btn small" id="pair-banner-open">コードを入力</button>
+      <button type="button" class="btn small" id="pair-banner-close">閉じる</button>
+    </span>
+  </div>
 
   <main class="chat" id="chat">
     <section class="hero" id="hero">
@@ -160,6 +167,35 @@
     </div>
     <button type="button" class="btn primary wide" id="test-btn">接続テスト</button>
     <p class="result" id="test-result"></p>
+
+    <h3 class="sec" id="pair-sec">端末ペアリング</h3>
+    <p class="note">この端末の接続先・APIキー・口調・生成設定・メモリを、8文字のコードで別の端末（APK）にそのまま引き継げます。</p>
+    <p class="pair-apk" id="pair-apk-note" hidden>APK版の設定がまだ入っていません。Web（または別の端末）で「ペアリングコードを発行」して、下の欄に入力すると一度に引き継げます。</p>
+    <div class="field">
+      <label class="field-label" for="pair-code-input">ペアリングコードで引き継ぐ</label>
+      <div class="row2">
+        <input type="text" id="pair-code-input" class="pair-code-input" maxlength="12" placeholder="8文字のコード" autocapitalize="characters" autocomplete="off" spellcheck="false" inputmode="text" />
+        <button type="button" class="btn primary" id="pair-claim">読み込む</button>
+      </div>
+      <p class="pair-status" id="pair-claim-status" role="status"></p>
+    </div>
+    <div class="pair-issue">
+      <div class="switch-row">
+        <span>メモリも一緒に渡す</span>
+        <label class="switch"><input type="checkbox" id="pair-include-memory" checked /><span class="track" aria-hidden="true"></span></label>
+      </div>
+      <button type="button" class="btn wide" id="pair-create">ペアリングコードを発行</button>
+      <p class="pair-status" id="pair-issue-status" role="status"></p>
+      <div class="pair-code-box" id="pair-code-box" hidden>
+        <div class="pair-code" id="pair-code" aria-live="polite"></div>
+        <p class="pair-expiry" id="pair-expiry"></p>
+        <div class="row2">
+          <button type="button" class="btn" id="pair-copy">コードをコピー</button>
+          <button type="button" class="btn" id="pair-discard">閉じる</button>
+        </div>
+      </div>
+      <p class="note" id="pair-issue-note">有効期限は5分で、1回だけ使えます。コードを知っている人はこの端末の設定（APIキーを含む）を受け取れるので、人に見せないでください。</p>
+    </div>
 
     <h3 class="sec">生成</h3>
     <div class="field">

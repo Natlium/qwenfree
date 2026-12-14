@@ -1,8 +1,9 @@
 import { RelayRoom } from "./room";
 import { searchWeb } from "./search";
 import { FeedbackBox } from "./feedback";
+import { PairBox } from "./pair";
 
-export { RelayRoom, FeedbackBox };
+export { RelayRoom, FeedbackBox, PairBox };
 
 /**
  * QwenFree 用の中継 Worker。
@@ -12,6 +13,9 @@ export { RelayRoom, FeedbackBox };
  * - マルチユーザー部屋 API: /room/:code/{messages,memory,presence}
  * - ルームのマルチゲーム: /room/:code/game（GET 同期 / POST share_game・set_state・send_event・clear_game）
  * - フィードバック: POST /feedback（FEEDBACK_GLOBAL に保存）
+ * - 設定ペアリング: POST /pair/create（コード発行）, POST /pair/claim（1 回だけ引き継ぎ）
+ *   設定・メモリを 5 分だけ PAIR_BOX に預け、8 文字のコードで別端末へ渡す。
+ *   API キーを運ぶので、許可 Origin・IP レート制限・5 回失敗でロック・コードはハッシュ保存。
  *
  * セキュリティ:
  * - 許可 Origin（room-chat / qwenfree-spin のサイト）以外は 403
@@ -41,11 +45,19 @@ const RATE_ROOM_WRITE = { limit: 120, windowMs: 60_000 };
 const RATE_GAME_WRITE = { limit: 240, windowMs: 60_000 };
 const RATE_SEARCH = { limit: 20, windowMs: 60_000 };
 const RATE_FEEDBACK = { limit: 6, windowMs: 60_000 };
+const RATE_PAIR_CREATE = { limit: 10, windowMs: 60_000 };
+const RATE_PAIR_CLAIM = { limit: 15, windowMs: 60_000 };
 
 /** フィードバック本文の上限（文字数）とボディ上限 */
 const MAX_FEEDBACK_CHARS = 4000;
 const MAX_FEEDBACK_BODY_BYTES = 16 * 1024;
 const FEEDBACK_KINDS = new Set(["bug", "request", "ui", "model"]);
+
+/** ペアリングで預ける設定 JSON の上限（DO 側の上限と揃える） */
+const MAX_PAIR_BODY_BYTES = 32 * 1024;
+const MAX_PAIR_PAYLOAD_BYTES = 24 * 1024;
+/** ペアリングコード（I / O / 0 / 1 を除いた 32 文字 × 8 桁） */
+const PAIR_CODE_PATTERN = /^[A-HJ-NP-Z2-9]{8}$/;
 
 /**
  * 無制限（32768）で上げた max_tokens を上流が拒否したときに、順に下げて再試行する値。
@@ -66,6 +78,7 @@ const ROOM_PATH_PATTERN = /^\/room\/([^/]+)\/(messages|memory|presence|game)$/;
 interface Env {
   RELAY_ROOM: DurableObjectNamespace;
   FEEDBACK_GLOBAL: DurableObjectNamespace;
+  PAIR_BOX: DurableObjectNamespace;
   NVIDIA_API_KEY?: string;
 }
 
@@ -244,6 +257,16 @@ export default {
       if (url.pathname === "/feedback") {
         if (request.method !== "POST") return errorJson(405, "POST のみ利用できます。", cors);
         return await handleFeedback(request, env, cors);
+      }
+
+      if (url.pathname === "/pair/create") {
+        if (request.method !== "POST") return errorJson(405, "POST のみ利用できます。", cors);
+        return await handlePairCreate(request, env, cors);
+      }
+
+      if (url.pathname === "/pair/claim") {
+        if (request.method !== "POST") return errorJson(405, "POST のみ利用できます。", cors);
+        return await handlePairClaim(request, env, cors);
       }
 
       const roomMatch = url.pathname.match(ROOM_PATH_PATTERN);
@@ -450,6 +473,172 @@ async function handleFeedback(request: Request, env: Env, cors: Record<string, s
     200,
     cors,
   );
+}
+
+/**
+ * POST /pair/create — この端末の設定・メモリを預かり、8 文字のコードを発行する。
+ *
+ * - Origin 完全一致（fetch 入口）、IP 単位 10/分
+ * - body 32KB・預けるペイロード 24KB まで
+ * - 設定は素通しで預かるだけで、こちらでは中身を使わない（返すのはコードだけ）
+ * - API キーを含むため、ログにも残さず no-store で返す
+ */
+async function handlePairCreate(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
+  const ip = clientIp(request);
+  if (isRateLimited("paircreate:" + ip, RATE_PAIR_CREATE.limit, RATE_PAIR_CREATE.windowMs)) {
+    return errorJson(429, "発行が多すぎます。少し待ってからお試しください。", cors);
+  }
+
+  const raw = await readJsonBody(request, MAX_PAIR_BODY_BYTES);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return errorJson(400, "JSON オブジェクトが必要です。", cors);
+  }
+  const rec = raw as Record<string, unknown>;
+
+  const settings = rec.settings;
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+    return errorJson(400, "settings（設定）が必要です。", cors);
+  }
+
+  const memories: string[] = [];
+  if (Array.isArray(rec.memories)) {
+    for (const m of rec.memories.slice(0, 100)) {
+      if (typeof m === "string") {
+        const t = m.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trim();
+        if (t) memories.push(t.slice(0, 200));
+      }
+    }
+  }
+
+  const payload = JSON.stringify({
+    settings,
+    memories,
+    version: typeof rec.version === "string" ? rec.version.slice(0, 16) : "",
+  });
+  if (new TextEncoder().encode(payload).byteLength > MAX_PAIR_PAYLOAD_BYTES) {
+    return errorJson(413, "引き継ぐ設定が大きすぎます。メモリを外して試してください。", cors);
+  }
+
+  const stub = env.PAIR_BOX.get(env.PAIR_BOX.idFromName("global"));
+  const saved = await stub.fetch(
+    new Request("https://pair.internal/pair/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ payload }),
+    }),
+  );
+  const data = (await saved.json().catch(() => null)) as
+    | { ok?: boolean; code?: string; expiresAt?: number; expiresIn?: number }
+    | null;
+  if (!saved.ok || !data || !data.ok || typeof data.code !== "string") {
+    return errorJson(502, "ペアリングコードを発行できませんでした。", cors);
+  }
+
+  return json(
+    {
+      ok: true,
+      code: data.code,
+      expiresAt: Number(data.expiresAt) || 0,
+      expiresIn: Number(data.expiresIn) || 300,
+      settingsCount: Object.keys(settings).length,
+      memoryCount: memories.length,
+    },
+    200,
+    cors,
+  );
+}
+
+/**
+ * POST /pair/claim — コードを 1 回だけ引き換え、預けられた設定・メモリを返す。
+ *
+ * - Origin 完全一致（fetch 入口）、IP 単位 15/分、同じ IP の 5 回失敗で 10 分ロック
+ * - コードは形式を先に見てから DO へ渡す（大文字・空白・ハイフンは吸収する）
+ * - 使った／期限切れのコードは DO 側で即座に消える
+ */
+async function handlePairClaim(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
+  const ip = clientIp(request);
+  if (isRateLimited("pairclaim:" + ip, RATE_PAIR_CLAIM.limit, RATE_PAIR_CLAIM.windowMs)) {
+    return errorJson(429, "読み込みが多すぎます。少し待ってからお試しください。", cors);
+  }
+
+  const raw = await readJsonBody(request, 4 * 1024);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return errorJson(400, "JSON オブジェクトが必要です。", cors);
+  }
+  const rec = raw as Record<string, unknown>;
+  const code = typeof rec.code === "string" ? rec.code.replace(/[^A-Za-z0-9]/g, "").toUpperCase() : "";
+  if (!PAIR_CODE_PATTERN.test(code)) {
+    return errorJson(400, "コードは 8 文字です。入力をもう一度確認してください。", cors);
+  }
+
+  const ipHash = await sha256Hex(clientIp(request));
+  const stub = env.PAIR_BOX.get(env.PAIR_BOX.idFromName("global"));
+  const claimed = await stub.fetch(
+    new Request("https://pair.internal/pair/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, ip: ipHash.slice(0, 32) }),
+    }),
+  );
+
+  const data = (await claimed.json().catch(() => null)) as
+    | { ok?: boolean; payload?: string; reason?: string; retryAfter?: number; error?: string }
+    | null;
+
+  if (!claimed.ok || !data || !data.ok) {
+    const reason = data && data.reason ? data.reason : "not_found";
+    if (claimed.status === 429) {
+      const retry = Math.max(1, Number(data && data.retryAfter) || 60);
+      return json(
+        {
+          ok: false,
+          reason: "locked",
+          retryAfter: retry,
+          error: "試行回数が多すぎます。" + Math.ceil(retry / 60) + " 分ほど待ってからもう一度お試しください。",
+        },
+        429,
+        Object.assign({ "Retry-After": String(retry) }, cors),
+      );
+    }
+    if (claimed.status === 410 || reason === "expired") {
+      return json(
+        { ok: false, reason: "expired", error: "コードの有効期限（5 分）が切れています。もう一度発行してください。" },
+        410,
+        cors,
+      );
+    }
+    return json(
+      { ok: false, reason: "not_found", error: "コードが見つかりません。期限切れか、すでに使われています。" },
+      404,
+      cors,
+    );
+  }
+
+  let parsed: { settings?: unknown; memories?: unknown; version?: unknown } = {};
+  try {
+    parsed = JSON.parse(String(data.payload || "{}"));
+  } catch {
+    parsed = {};
+  }
+  const memories = Array.isArray(parsed.memories)
+    ? parsed.memories.filter((m): m is string => typeof m === "string").slice(0, 100)
+    : [];
+  return json(
+    {
+      ok: true,
+      settings: parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {},
+      memories,
+      version: typeof parsed.version === "string" ? parsed.version : "",
+    },
+    200,
+    cors,
+  );
+}
+
+/** IP のハッシュ（ペアリングのロックで IP そのものを残さないため） */
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 async function handleRoom(

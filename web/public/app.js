@@ -8,7 +8,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const APP_VERSION = "6.2";
+  const APP_VERSION = "6.3";
   /* 「最大生成トークン」が無制限（0）のときに送る max_tokens。
      以前は 0 のとき max_tokens を一切送らず、NVIDIA NIM 側のモデル既定上限（小さい値）に当たって
      思考だけで使い切られ、GLM / MiniMax / Mistral でアーティファクトが切れていた。
@@ -2760,6 +2760,254 @@
     }
   }
 
+  /* ---------------------------------------------------------------- 端末ペアリング */
+  /* Web（または別の端末）で発行した 8 文字のコードで、設定 S とメモリを引き継ぐ。
+     実体は中継 Worker の /pair/create と /pair/claim（PAIR_BOX に 5 分だけ預ける）。
+     - コードは 32 文字（I/O/0/1 を除く）× 8 桁、1 回だけ、有効期限 5 分
+     - 受け取った設定は信用せず、項目ごとに型・範囲を確かめてから S に入れる */
+  const PAIR_CODE_RE = /^[A-HJ-NP-Z2-9]{8}$/;
+  const PAIR_TTL_MS = 5 * 60 * 1000;
+  let pairBusy = false;
+  let pairTimer = null;
+  let pairBannerClosed = false;
+
+  function isApk() {
+    return !!bridge();
+  }
+
+  /** 設定がまだ何も入っていない（APK を入れたばかり）かどうか */
+  function settingsUntouched() {
+    return (
+      !S.apikey &&
+      isDefaultUrl() &&
+      (!S.tone || S.tone === "standard") &&
+      !S.toneCustom &&
+      memories.length === 0
+    );
+  }
+
+  /** APK の初回起動時に、引き継ぎの案内を出す（設定が入ったら消える） */
+  function updatePairHints() {
+    const apk = isApk();
+    const untouched = settingsUntouched();
+    const apkNote = $("pair-apk-note");
+    if (apkNote) apkNote.hidden = !(apk && untouched);
+    const banner = $("pair-banner");
+    if (banner) banner.hidden = !(apk && untouched && !pairBannerClosed);
+  }
+
+  function setPairStatus(id, text, cls) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = text || "";
+    el.className = "pair-status" + (cls ? " " + cls : "");
+  }
+
+  function pairErrorMessage(data, status) {
+    if (data && data.reason === "expired") return "このコードは期限切れです（5分）。もう一度発行してください。";
+    if (data && data.reason === "locked") {
+      const min = Math.max(1, Math.ceil((Number(data.retryAfter) || 60) / 60));
+      return "試行回数が多すぎます。約" + min + "分待ってからもう一度お試しください。";
+    }
+    if (data && data.reason === "not_found") return "コードが見つかりません。期限切れか、すでに使われています。";
+    const raw = data && (data.error && (data.error.message || data.error) || data.error);
+    if (typeof raw === "string" && raw) return raw;
+    if (status === 429) return "回数が多すぎます。少し待ってからお試しください。";
+    return "通信できませんでした（HTTP " + status + "）。中継サーバーに接続できるか確認してください。";
+  }
+
+  /* 発行したコードの表示と残り時間 */
+  function showPairCode(code, ttlMs) {
+    const box = $("pair-code-box");
+    const codeEl = $("pair-code");
+    const exp = $("pair-expiry");
+    if (!box || !codeEl || !exp) return;
+    box.hidden = false;
+    codeEl.textContent = code;
+    $("pair-copy").disabled = false;
+    const started = Date.now();
+    if (pairTimer) clearInterval(pairTimer);
+    const tick = () => {
+      const left = ttlMs - (Date.now() - started);
+      if (left <= 0) {
+        exp.textContent = "有効期限が切れました。もう一度発行してください。";
+        exp.classList.add("expired");
+        codeEl.textContent = "········";
+        $("pair-copy").disabled = true;
+        if (pairTimer) clearInterval(pairTimer);
+        pairTimer = null;
+        return;
+      }
+      const total = Math.ceil(left / 1000);
+      const m = Math.floor(total / 60);
+      const s = String(total % 60).padStart(2, "0");
+      exp.textContent = "残り " + m + ":" + s + "（1回だけ使えます）";
+      exp.classList.remove("expired");
+    };
+    tick();
+    pairTimer = setInterval(tick, 1000);
+  }
+
+  function hidePairCode() {
+    if (pairTimer) clearInterval(pairTimer);
+    pairTimer = null;
+    $("pair-code-box").hidden = true;
+    $("pair-code").textContent = "";
+  }
+
+  /** 発行: この端末の設定（とメモリ）を預けてコードを受け取る */
+  async function issuePairCode() {
+    if (pairBusy) return;
+    const includeMemory = !!($("pair-include-memory") && $("pair-include-memory").checked);
+    const body = {
+      version: APP_VERSION,
+      settings: Object.assign({}, S),
+      memories: includeMemory ? memories.slice(0, 100) : [],
+    };
+    pairBusy = true;
+    $("pair-create").disabled = true;
+    setPairStatus("pair-issue-status", "コードを発行しています…");
+    try {
+      const res = await fetch(RELAY_BASE + "/pair/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data || !data.ok || typeof data.code !== "string") {
+        throw new Error(pairErrorMessage(data, res.status));
+      }
+      const ttl = Math.max(30, Math.min(600, Number(data.expiresIn) || 300)) * 1000 || PAIR_TTL_MS;
+      showPairCode(data.code, ttl);
+      const memCount = Number(data.memoryCount) || 0;
+      setPairStatus(
+        "pair-issue-status",
+        "発行しました" + (memCount ? "（メモリ " + memCount + " 件も含む）" : "") + "。5分以内に新しい端末で入力してください。",
+        "ok",
+      );
+    } catch (e) {
+      setPairStatus("pair-issue-status", (e && e.message) || "発行できませんでした。", "err");
+    } finally {
+      pairBusy = false;
+      $("pair-create").disabled = false;
+      updatePairHints();
+    }
+  }
+
+  /* 受け取った設定を、項目ごとに型と範囲を確かめてから S に入れる（信用しない） */
+  function applyImportedSettings(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return 0;
+    const text = (v, max) =>
+      typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]/g, "").slice(0, max) : null;
+    const num = (v, min, max) =>
+      typeof v === "number" && isFinite(v) && v >= min && v <= max ? v : null;
+    const bool = (v) => (typeof v === "boolean" ? v : null);
+    let n = 0;
+
+    const url = "url" in raw ? text(raw.url, 300) : null;
+    if (url && /^https?:\/\/\S+$/i.test(url)) { S.url = url.trim(); n += 1; }
+    const fmt = "apiFormat" in raw ? text(raw.apiFormat, 10) : null;
+    if (fmt === "openai" || fmt === "ollama") { S.apiFormat = fmt; n += 1; }
+    const key = "apikey" in raw ? text(raw.apikey, 300) : null;
+    if (key && key.trim()) { S.apikey = key.trim(); n += 1; }
+    const model = "model" in raw ? text(raw.model, 120) : null;
+    if (model && (model === AUTO_MODEL || /^[A-Za-z0-9._:/@+-]{2,120}$/.test(model))) {
+      S.model = model;
+      n += 1;
+    }
+
+    const think = "thinkLevel" in raw ? text(raw.thinkLevel, 8) : null;
+    if (think && ["none", "low", "mid", "high"].includes(think)) { S.thinkLevel = think; n += 1; }
+    const judge = "autoJudge" in raw ? bool(raw.autoJudge) : null;
+    if (judge !== null) { S.autoJudge = judge; n += 1; }
+    const ctx = "ctx" in raw ? num(raw.ctx, 256, 200000) : null;
+    if (ctx !== null) { S.ctx = Math.round(ctx); n += 1; }
+    const temp = "temp" in raw ? num(raw.temp, 0, 2) : null;
+    if (temp !== null) { S.temp = temp; n += 1; }
+    const topp = "topp" in raw ? num(raw.topp, 0, 1) : null;
+    if (topp !== null) { S.topp = topp; n += 1; }
+    const predict = "predict" in raw ? num(raw.predict, 0, 131072) : null;
+    if (predict !== null) { S.predict = Math.round(predict); n += 1; }
+    const repeat = "repeat" in raw ? num(raw.repeat, 1, 1.5) : null;
+    if (repeat !== null) { S.repeat = repeat; n += 1; }
+    const search = "searchOn" in raw ? bool(raw.searchOn) : null;
+    if (search !== null) { S.searchOn = search; n += 1; }
+    const precision = "precisionOn" in raw ? bool(raw.precisionOn) : null;
+    if (precision !== null) { S.precisionOn = precision; n += 1; }
+    const readAloud = "readAloud" in raw ? bool(raw.readAloud) : null;
+    if (readAloud !== null) { S.readAloud = readAloud; n += 1; }
+    const voice = "voiceName" in raw ? text(raw.voiceName, 120) : null;
+    if (voice !== null) { S.voiceName = voice; n += 1; }
+
+    const tones = ["standard", "polite", "frank", "kansai", "butler", "gal", "professor", "custom"];
+    const tone = "tone" in raw ? text(raw.tone, 16) : null;
+    if (tone && tones.includes(tone)) { S.tone = tone; n += 1; }
+    const toneCustom = "toneCustom" in raw ? text(raw.toneCustom, 200) : null;
+    if (toneCustom !== null) { S.toneCustom = toneCustom.trim(); n += 1; }
+
+    return n;
+  }
+
+  /** 受け取ったメモリを重複なく追加する（上限 100 件） */
+  function mergeImportedMemories(list) {
+    if (!Array.isArray(list)) return 0;
+    let added = 0;
+    for (const m of list.slice(0, 100)) {
+      if (typeof m !== "string") continue;
+      const t = m.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200);
+      if (!t || memories.includes(t) || memories.length >= 100) continue;
+      memories.push(t);
+      added += 1;
+    }
+    if (added) saveMemories();
+    return added;
+  }
+
+  /** 受け取り: コードを引き換えて設定を反映する */
+  async function claimPairCode() {
+    if (pairBusy) return;
+    const input = $("pair-code-input");
+    const code = String(input.value || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
+    if (!PAIR_CODE_RE.test(code)) {
+      setPairStatus("pair-claim-status", "コードは8文字です（I・O・0・1 は使いません）。入力をもう一度確認してください。", "err");
+      return;
+    }
+    pairBusy = true;
+    $("pair-claim").disabled = true;
+    setPairStatus("pair-claim-status", "読み込んでいます…");
+    try {
+      const res = await fetch(RELAY_BASE + "/pair/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data || !data.ok) {
+        throw new Error(pairErrorMessage(data, res.status));
+      }
+      const applied = applyImportedSettings(data.settings);
+      const addedMem = mergeImportedMemories(data.memories);
+      saveSettings();
+      syncSettings();
+      syncOps();
+      renderMemoryList();
+      input.value = "";
+      setPairStatus(
+        "pair-claim-status",
+        "引き継ぎました（設定 " + applied + " 項目" + (addedMem ? "・メモリ " + addedMem + " 件" : "") +
+          "）。この端末に反映しました。",
+        "ok",
+      );
+      setStatus("設定を引き継ぎました", "ok");
+      updatePairHints();
+    } catch (e) {
+      setPairStatus("pair-claim-status", (e && e.message) || "読み込めませんでした。", "err");
+    } finally {
+      pairBusy = false;
+      $("pair-claim").disabled = false;
+    }
+  }
+
   /* ---------------------------------------------------------------- 部屋 */
 
   let roomMode = false;
@@ -3512,6 +3760,7 @@
   function openSettings() {
     syncSettings();
     renderMemoryList();
+    updatePairHints();
     $("settings-panel").hidden = false;
     $("settings-backdrop").hidden = false;
     refreshModels(false);
@@ -4092,6 +4341,34 @@
   $("feedback-backdrop").addEventListener("click", closeFeedback);
   $("feedback-send").addEventListener("click", submitFeedback);
 
+  // 端末ペアリング
+  function focusPairInput() {
+    const sec = $("pair-sec");
+    if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: "start" });
+    setTimeout(() => { try { $("pair-code-input").focus(); } catch (e) {} }, 80);
+  }
+  $("pair-create").addEventListener("click", issuePairCode);
+  $("pair-claim").addEventListener("click", claimPairCode);
+  $("pair-code-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      claimPairCode();
+    }
+  });
+  $("pair-copy").addEventListener("click", async () => {
+    const btn = $("pair-copy");
+    const ok = await copyText($("pair-code").textContent || "");
+    btn.textContent = ok ? "コピーしました" : "コピーできません";
+    setTimeout(() => { btn.textContent = "コードをコピー"; }, 1500);
+  });
+  $("pair-discard").addEventListener("click", hidePairCode);
+  $("pair-banner-open").addEventListener("click", () => { openSettings(); focusPairInput(); });
+  $("pair-banner-close").addEventListener("click", () => { pairBannerClosed = true; updatePairHints(); });
+  /* APK に戻ってきたときに、まだ設定が空なら案内を出し直す */
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) updatePairHints();
+  });
+
   // キーボード（Escape で閉じる）
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
@@ -4135,6 +4412,7 @@
     $("app-url").textContent = location.origin;
     initRoomGame();
     buildFeedbackKinds();
+    updatePairHints();
     handleInviteFromUrl();
     refreshModels(false);
     startupGreeting();

@@ -1,4 +1,4 @@
-# QwenFree Web（v6.2）
+# QwenFree Web（v6.3）
 
 黒基調の AI チャットアプリ。Cloudflare Worker `room-chat` として配信する静的サイト＋
 軽量の Worker スクリプトで、中継 API は別 Worker `qwenfree-relay`（`../qwenfree-relay`）。
@@ -6,7 +6,7 @@
 - 公開URL: <https://room-chat.natlium0000.workers.dev>
 - 中継 API: <https://qwenfree-relay.natlium0000.workers.dev>（`/v1`、既定）
 - 既定モデル: `nvidia/nemotron-3-ultra-550b-a55b`
-- 表記バージョン: **v6.2**（設定画面の「このアプリ」に表示）
+- 表記バージョン: **v6.3**（設定画面の「このアプリ」に表示）
 
 ## 構成
 
@@ -22,6 +22,20 @@
 
 `node_modules` は `/workspace/cloudflare-room-chat/node_modules` へのシンボリックリンク
 （wrangler 4.173.1 を共用）。リポジトリには含めない。
+
+## v6.3 の変更（2026-12-14）— 端末ペアリング
+
+- 設定画面の「端末ペアリング」セクション（接続の下）を追加。
+  - **発行**: 「ペアリングコードを発行」→ `POST {relay}/pair/create` に `{ settings: S, memories, version }` を送り、
+    8 文字のコードを大きな等幅で表示。残り時間（5 分）のカウントダウン、「コードをコピー」、「メモリも一緒に渡す」。
+  - **受け取り**: 「ペアリングコードで引き継ぐ」にコードを入れて「読み込む」→ `POST {relay}/pair/claim`。
+    返ってきた設定は項目ごとに型・範囲・候補値を検証してから `S` に入れ、`saveSettings()` → `syncSettings()` /
+    `syncOps()` / `renderMemoryList()` で即反映。メモリは重複を除いて追加（上限 100 件）。
+  - **APK 向け案内**: `window.AndroidBridge` があり、設定が空（APIキーなし・既定URL・口調標準・メモリなし）のとき、
+    上部に案内バー、設定内に案内文を表示。
+- 入力は `I` `/` `O` `/` `0` `/` `1` を除いた 32 文字（`A-HJ-NP-Z2-9`）× 8 桁。ハイフン・空白・小文字は吸収。
+- 失敗時は「期限切れ／すでに使われています」「試行回数が多すぎます（残り分数）」などを日本語で表示。
+- バージョン表記 `v6.3`（`APP_VERSION`）。
 
 ## v6.2 の変更（2026-12-14）
 
