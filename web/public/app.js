@@ -2581,15 +2581,14 @@
       startGreetingCycle();
     };
     try {
-      let model = (S.model || "").trim();
-      if (!model || model === AUTO_MODEL) {
-        // 挨拶は短いので、自動選択でも既定のモデルで作る（未取得なら一覧から選ぶ）
-        model = DEFAULT_MODEL;
-        if (!availableModels.length) {
-          try { availableModels = await fetchModels(); } catch (e) {}
-        }
-        if (availableModels.length && !availableModels.includes(DEFAULT_MODEL)) model = availableModels[0];
+      /* 挨拶は短いので、選んでいるモデルに関係なく既定のモデルで作る。
+         遅いモデル（mistral-large など）を選んでいるときに、起動直後の「起動中…」が
+         数分残ってしまうのを防ぐ。未取得なら一覧から選ぶ。 */
+      let model = DEFAULT_MODEL;
+      if (!availableModels.length) {
+        try { availableModels = await fetchModels(); } catch (e) {}
       }
+      if (availableModels.length && !availableModels.includes(DEFAULT_MODEL)) model = availableModels[0];
       if (!alive()) return;
       const ctrl = new AbortController();
       greetingAbort = ctrl;
