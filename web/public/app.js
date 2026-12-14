@@ -2874,7 +2874,7 @@
     /* v6.4: ルームでは AI 生成中でも「USERのみ」で会話できる。
        自分の生成中に送信を押したときは、AI を止めずに発言だけを流す。 */
     if (sending) {
-      if (roomMode && !roomSendToAI && !/@AI/i.test(text0)) {
+      if (roomMode && !/@AI/i.test(text0)) {
         pendingAttachments = [];
         renderAttachPreview();
         inputEl.value = "";
@@ -5141,6 +5141,8 @@
   // 送信・停止（v6.4: 送信は常に送信。停止は専用ボタン）
   sendEl.addEventListener("click", () => {
     ensureAudio();
+    /* 生成中に送信を押したときは「USERのみ」として発言する（AI は止めない） */
+    if (sending && roomMode) roomSendToAI = false;
     send();
   });
   $("stop").addEventListener("click", () => {
