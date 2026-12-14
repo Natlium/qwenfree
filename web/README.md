@@ -1,4 +1,4 @@
-# QwenFree Web（v6.1）
+# QwenFree Web（v6.2）
 
 黒基調の AI チャットアプリ。Cloudflare Worker `room-chat` として配信する静的サイト＋
 軽量の Worker スクリプトで、中継 API は別 Worker `qwenfree-relay`（`../qwenfree-relay`）。
@@ -6,7 +6,7 @@
 - 公開URL: <https://room-chat.natlium0000.workers.dev>
 - 中継 API: <https://qwenfree-relay.natlium0000.workers.dev>（`/v1`、既定）
 - 既定モデル: `nvidia/nemotron-3-ultra-550b-a55b`
-- 表記バージョン: **v6.1**（設定画面の「このアプリ」に表示）
+- 表記バージョン: **v6.2**（設定画面の「このアプリ」に表示）
 
 ## 構成
 
@@ -22,6 +22,20 @@
 
 `node_modules` は `/workspace/cloudflare-room-chat/node_modules` へのシンボリックリンク
 （wrangler 4.173.1 を共用）。リポジトリには含めない。
+
+## v6.2 の変更（2026-12-14）
+
+- **生成トークンの「無制限」**: `S.predict === 0`（無制限）のとき `max_tokens: 32768` を送る
+  （`UNLIMITED_MAX_TOKENS`）。これまでは送っておらず、モデル既定上限で思考だけで使い切っていた。
+  設定のスライダーは 0〜32768（0 = 無制限）。中継 Worker 側に 16384 → 8192 のフォールバックあり。
+- **GLM / MiniMax / Mistral 対策**: システムプロンプトに「思考にコードを書かず、すぐ出力する」指示を追加。
+  `minimaxai/*` は「思考: 高」以外で `chat_template_kwargs.enable_thinking=false`、
+  `mistralai/*` は `reasoning_effort`（low/medium/high）を設定の思考レベルに合わせて送る。
+- **招待URL**: 入室中パネルに `?room=CODE` の表示と「URLをコピー」。起動時に `?room=` を読み、
+  名前が保存済み（`qwenfree-v6-room-name-v1`）なら自動入室。入室後は `history.replaceState` でクエリを消す。
+- **フィードバック**: 設定と AI 回答の下の「フィードバック」から、種類・本文・（任意で）直前の状態を送信。
+  `POST {relay}/feedback` → Durable Object に保存。送信後は受付番号を表示。
+- 入室中はヘッダーの部屋ボタンにコード先頭 4 文字のバッジを添える（アイコンは残す）。
 
 ## v6.1 の変更（2026-12-14）— ルームのマルチゲーム
 

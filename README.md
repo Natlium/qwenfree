@@ -1,4 +1,4 @@
-# QwenFree（v6.1）
+# QwenFree（v6.2）
 
 ローカルLLM / OpenAI互換APIで動く、黒基調のチャットアプリ。
 **v6.0 から、Web 版は Cloudflare Workers（静的アセット＋セキュリティヘッダー）＋中継 Worker の
@@ -6,29 +6,29 @@
 Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.dev/`）を WebView で開く構成**
 になりました（同じ画面・同じ機能）。APK は GitHub Actions が自動でビルドします。
 
-- Web 版（v6.1）: <https://room-chat.natlium0000.workers.dev>
+- Web 版（v6.2）: <https://room-chat.natlium0000.workers.dev>
 - 中継 Worker: <https://qwenfree-relay.natlium0000.workers.dev>
 
 ## ディレクトリ構成
 
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
-| `web/` | **最新 v6.1 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
-| `relay/` | **最新の中継 Worker**（NVIDIA NIM へのプロキシ＋`/search`＋部屋API。`src/index.ts` / `room.ts` / `search.ts`） | Worker `qwenfree-relay` |
-| `android/` | Android WebView アプリ（v6.1 / aapt2 + javac + d8 + apksigner でビルド） | GitHub Actions（APK） |
-| `index.html` | v6.1 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
+| `web/` | **最新 v6.2 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
+| `relay/` | **最新の中継 Worker**（NVIDIA NIM へのプロキシ＋`/search`＋部屋API＋`/feedback`。`src/index.ts` / `room.ts` / `search.ts` / `feedback.ts`） | Worker `qwenfree-relay` |
+| `android/` | Android WebView アプリ（v6.2 / aapt2 + javac + d8 + apksigner でビルド） | GitHub Actions（APK） |
+| `index.html` | v6.2 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
 | `relay-worker.js` | v5.5 の単一ファイル中継 Worker（旧版。現在は `relay/` を使用） | — |
 
 各ディレクトリの詳細は [`web/README.md`](web/README.md) と [`relay/README.md`](relay/README.md)。
 
 ### `index.html` / `relay-worker.js` の扱い（重要）
 
-- **Android 版 v6.1 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
-  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.1 の画面（究極精度・自動モデル選択・ルームのマルチゲームなど）が
+- **Android 版 v6.2 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
+  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.2 の画面（招待URL・フィードバックなど）が
   そのまま入り、更新は Worker のデプロイだけで反映されます。
 - `android/build.sh` はリポジトリ直下の `index.html` があれば `assets/index.html` に同梱しますが、
   **任意**です（無くてもビルドは通り、`assets/` が空でもエラーになりません）。
-  直下の `index.html` は **v6.1 の単一HTML**（`web/public` の HTML/CSS/JS と
+  直下の `index.html` は **v6.2 の単一HTML**（`web/public` の HTML/CSS/JS と
   `artifact-sandbox.html` を 1 枚にまとめたもの）で、オフライン時の予備として同梱されます。
 - WebView 側は `file://` を使わないので、`setAllowFileAccess(false)` /
   `setAllowUniversalAccessFromFileURLs(false)` にしてあります。`room-chat` の URL と
@@ -38,6 +38,29 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `startVoiceInput`）経由で行います（`web/public/app.js` 側で連携）。
 - `relay-worker.js` は v5.5 の旧中継（CORS `*`・部屋データは Worker メモリ）です。現在の
   中継は `relay/`（Origin 制限・レート制限・Durable Object）を使います。参照用に残しています。
+
+## v6.2 のポイント（2026-12-14）
+
+1. **生成トークンの「無制限」が本当に効くようになりました**: これまでは設定が「無制限」（0）のとき
+   `max_tokens` を送っていなかったため、NVIDIA NIM 側のモデル既定上限（小さい値）に当たり、
+   推論を多く使うモデルでは思考だけで枠を使い切って本文が 0 字・アーティファクトが途中で切れていました。
+   v6.2 では無制限のとき **`max_tokens: 32768`** を送り、上流がその値を受け付けない（400/422）場合は
+   中継 Worker が **16384 → 8192 に自動で下げて再試行**します。設定のスライダーも 0〜32768 に広げました。
+2. **GLM / MiniMax / Mistral のアーティファクト対策**:
+   - システムプロンプトに「設計やコードの下書きを思考に長く書かず、すぐコードブロックを出力する」指示を追加
+     （GLM はこれで思考が約 6千字で収まり、本文が最後まで出るようになりました）。
+   - `minimaxai/minimax-m3.1-flash` は推論だけで枠を使い切ることがあるため、「思考: 高」以外では
+     `chat_template_kwargs.enable_thinking=false` を送ってモデル側の思考を切ります（実測で 30 秒台に短縮）。
+   - 3 モデルとも本番で、タイピング速度ツールのアーティファクトが最後まで生成・描画されることを確認しました。
+3. **招待コード ＋ 招待URL**: 入室中パネルに `https://room-chat.natlium0000.workers.dev/?room=XXXXXXXX`
+   の表示と「URLをコピー」を追加。URL を開くと部屋モーダルがコード入りで開き、名前が保存済みなら
+   そのまま自動入室、未入力なら名前入力を促します。入室後は URL の `?room=` を消します。
+4. **フィードバック機能**: 設定パネルと AI 回答の下の「フィードバック」から、
+   種類（バグ／要望／UI／モデル・生成）と本文を送れます。「直前のモデル・エラー・画面状態を添付」も選べます。
+   中継 Worker の **`POST /feedback`**（許可 Origin・IP 6回/分・本文 4000 字・16KB まで）が
+   Durable Object `FeedbackBox` に保存し、受付番号を返します（IP は保存せず国だけ）。
+5. **バージョン表記 `v6.2`**（設定画面の「このアプリ」）、Android は `versionCode 47` /
+   `versionName 6.2`。
 
 ## v6.1 のポイント（2026-12-14）
 
@@ -81,13 +104,13 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 
 ### Android
 
-Android 版 v6.1（`versionCode 46` / `versionName 6.1`）は、Web 版 v6.1 を WebView で開く
+Android 版 v6.2（`versionCode 47` / `versionName 6.2`）は、Web 版 v6.2 を WebView で開く
 アプリです。**GitHub Actions（`.github/workflows/android-apk.yml`）が `main` への push ごとに
-APK を自動ビルド**し、Artifact `QwenFree-v6.1.apk` として残します。
+APK を自動ビルド**し、Artifact `QwenFree-v6.2.apk` として残します。
 
 1. GitHub の **Actions** タブ → **Android APK** → 最新の実行を開く
    （直接の URL は `https://github.com/Natlium/qwenfree/actions/workflows/android-apk.yml`）
-2. **Artifacts** から **QwenFree-v6.1.apk** をダウンロード（中身は `QwenFree.apk`）
+2. **Artifacts** から **QwenFree-v6.2.apk** をダウンロード（中身は `QwenFree.apk`）
 3. 端末で「提供元不明のアプリ」を許可してインストール
 
 署名は、リポジトリのシークレット `ANDROID_KEYSTORE_BASE64`（キーストアの base64）と
@@ -148,7 +171,7 @@ bash build.sh          # → android/QwenFree.apk
 
 必要な SDK パッケージは `platforms;android-35` と `build-tools;35.0.0`、JDK は 17 です。
 CI はこの 3 つを用意し、キーストアを生成してから `build.sh` を実行し、
-`android/QwenFree.apk` を `QwenFree-v6.1.apk` という Artifact 名でアップロードします。
+`android/QwenFree.apk` を `QwenFree-v6.2.apk` という Artifact 名でアップロードします。
 
 ## ライセンス
 

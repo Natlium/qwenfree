@@ -8,7 +8,12 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const APP_VERSION = "6.1";
+  const APP_VERSION = "6.2";
+  /* 「最大生成トークン」が無制限（0）のときに送る max_tokens。
+     以前は 0 のとき max_tokens を一切送らず、NVIDIA NIM 側のモデル既定上限（小さい値）に当たって
+     思考だけで使い切られ、GLM / MiniMax / Mistral でアーティファクトが切れていた。
+     上流がこの値を受け付けない（400 / 422）場合は、中継 Worker が 16384 → 8192 に下げて再試行する。 */
+  const UNLIMITED_MAX_TOKENS = 32768;
   /* アーティファクト（とゲーム）を動かすサンドボックス文書。
      配信版は /artifact-sandbox.html、単一HTML版は blob URL を window.QF_SANDBOX_URL で渡す。 */
   const SANDBOX_PAGE = (typeof window !== "undefined" && window.QF_SANDBOX_URL) || "/artifact-sandbox.html";
@@ -36,6 +41,7 @@
   const AUTO_FALLBACKS = [DEFAULT_MODEL, AUTO_FAST];
   const LS_SETTINGS = "qwenfree-v6-settings-v1";
   const LS_THREADS = "qwenfree-v6-threads-v1";
+  const LS_ROOM_NAME = "qwenfree-v6-room-name-v1";
   const LS_MEMORY = "qwenfree-v6-memory-v1";
   const MAX_THREADS = 30;
   const MAX_THREAD_MESSAGES = 80;
@@ -604,6 +610,24 @@
       const ok = await copyText(getText());
       btn.textContent = ok ? "コピーしました" : "コピーできません";
       setTimeout(() => { btn.textContent = "コピー"; }, 1500);
+    });
+    row.appendChild(btn);
+  }
+
+  /* 回答の下の「フィードバック」— 直前の回答とモデルを添えて報告画面を開く */
+  function addRowFeedback(row, getText) {
+    if (row.querySelector(".feedback-btn")) return;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "copy-btn feedback-btn";
+    btn.textContent = "フィードバック";
+    btn.title = "この回答について報告する";
+    btn.addEventListener("click", () => {
+      openFeedback({
+        kind: "model",
+        note: "直前の回答（モデル: " + (lastRun.model || modelLabel()) + "）について送ります。",
+        reply: String(getText ? getText() : "").slice(0, 600),
+      });
     });
     row.appendChild(btn);
   }
@@ -1385,13 +1409,25 @@
   async function streamChatRaw(opts) {
     const { model, messages, think, onThink, onContent, signal, disableThinking } = opts;
     const temperature = opts.temperature != null ? opts.temperature : S.temp;
-    const maxTokens = opts.maxTokens != null ? opts.maxTokens : (S.predict > 0 ? S.predict : 0);
+    const maxTokens = opts.maxTokens != null ? opts.maxTokens
+      : (S.predict > 0 ? S.predict : UNLIMITED_MAX_TOKENS);
     let res;
     if (apiFormat() === "openai") {
       const body = { model, messages, stream: true, temperature, top_p: S.topp };
       if (maxTokens > 0) body.max_tokens = maxTokens;
       // 短い用途（起動挨拶など）は推論を切って本文だけ返させる
-      if (disableThinking) body.chat_template_kwargs = { enable_thinking: false };
+      // MiniMax の Flash は推論だけで出力の枠を使い切ることがあるため、
+      // 「思考: 高」を選んでいるとき以外はモデル側の思考を切る（2026-12-14 に実測）。
+      const modelId = String(model || "");
+      const heavyReasoner = /^minimaxai\/minimax/i.test(modelId);
+      if (disableThinking || (heavyReasoner && S.thinkLevel !== "high")) {
+        body.chat_template_kwargs = { enable_thinking: false };
+      }
+      // Mistral の大型モデルは推論が非常に長く、出力が終わるまで数分かかる。
+      // NIM の reasoning_effort で思考の量を設定に合わせる（none は 400 なので low に寄せる）。
+      if (/^mistralai\//i.test(modelId)) {
+        body.reasoning_effort = { none: "low", low: "low", mid: "medium", high: "high" }[S.thinkLevel] || "medium";
+      }
       res = await fetch(openaiBase() + "/chat/completions", {
         method: "POST",
         headers: requestHeaders(true),
@@ -1873,6 +1909,7 @@
       "動くWebページは ```artifact:html タイトル、SVGの図は ```artifact:svg タイトル のコードブロックに書くと、アプリ内でサンドボックス表示されます。\n" +
       "アーティファクトは1つのコードブロックに1つだけ書き、閉じる ``` を必ず付けてください。本文の中に Markdown のコードブロック（```）を入れないでください。\n" +
       "アーティファクトは1枚で完結させてください。外部のファイルは読み込めません（CDN・Tailwind・外部フォント・外部画像・fetch・import は使えません）。CSS と JavaScript はすべてその中に書いてください。\n" +
+      "【アーティファクトを書くときの注意】設計メモやコードの下書きを思考（reasoning）に長く書かず、すぐにコードブロックの出力を始めてください。思考で長いコードを書くと出力の上限に達し、ユーザーには何も届きません。\n" +
       "グラフは ```chart に {\"type\":\"bar|line|pie\",\"title\":\"題\",\"labels\":[...],\"data\":[...]} のJSONを書いてください。\n" +
       "画像は ![説明](https://…)、動画は [説明](https://…mp4) と書くと、アプリ内でタップ読み込みできます。\n" +
       "覚えてほしいと頼まれたときだけ、回答の最後に [[memory: 内容]] と書いてください（表示からは消えます）。\n" +
@@ -2033,8 +2070,10 @@
 
     try {
       let lastFailReason = "";
+      lastRun = { model: modelList[0] || "", error: "", status: "", at: Date.now() };
       for (let attempt = 0; attempt < modelList.length; attempt += 1) {
         usedModel = modelList[attempt];
+        lastRun.model = usedModel;
         if (attempt > 0) {
           addNoticeBubble(
             "「" + modelList[attempt - 1] + "」で開始できなかったため、「" + usedModel + "」で再試行します。" +
@@ -2083,7 +2122,7 @@
       if (roomMode) postPresence(false, { generating: false, status: "", thinking: "" });
       if (!contentText) {
         addNoticeBubble(thinkText
-          ? "（回答の本文が空でした。思考でトークンの上限に達した可能性があります。設定の「最大生成トークン」を増やすか、別のモデルを試してください）"
+          ? "（回答の本文が空でした。思考だけでトークンを使い切った可能性があります。もう一度送るか、別のモデルを試してください）"
           : "（回答が空でした）");
       } else {
         thread.messages.push({ role: "assistant", content: contentText, at: Date.now() });
@@ -2097,8 +2136,12 @@
           bubble.innerHTML = renderMarkdown(contentText);
           wireArtifacts(bubble);
           const row = bubble.parentElement;
-          if (row) addRowCopy(row, () => contentText);
+          if (row) {
+            addRowCopy(row, () => contentText);
+            addRowFeedback(row, () => contentText);
+          }
         }
+        lastReply = contentText.slice(0, 600);
         if (roomMode) postRoomMessage("AI", contentText);
         if (S.readAloud) speak(contentText);
         if (bridge()) {
@@ -2109,6 +2152,8 @@
       setStatus("接続OK・" + modelLabel(usedModel) + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
     } catch (e) {
       const aborted = activeController && activeController.signal.aborted;
+      lastRun.error = String((e && e.message) || e || "").slice(0, 300);
+      lastRun.status = String((e && e.status) || "");
       tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)), !!aborted);
       if (roomMode) postPresence(false, { generating: false, status: "", thinking: "" });
       if (aborted) {
@@ -2512,6 +2557,12 @@
 
   async function startupGreeting() {
     if (!greetingEl) return;
+    /* 招待URLで入室したときは挨拶を出さない */
+    if (roomMode) {
+      greetingEl.textContent = "";
+      greetingEl.className = "greeting";
+      return;
+    }
     const seq = ++greetingSeq;
     greetingShown = true;
     greetingTexts = [];
@@ -2589,6 +2640,124 @@
       }
     } catch (e) {
       if (alive()) fallback();
+    }
+  }
+
+  /* ---------------------------------------------------------------- フィードバック */
+  /* 直前の生成の状態。フィードバックに「添付」する。 */
+  let lastRun = { model: "", error: "", status: "", at: 0 };
+  let lastReply = "";
+  let feedbackKind = "bug";
+  let feedbackSending = false;
+  let feedbackReplyExcerpt = "";
+
+  const FEEDBACK_KINDS = [
+    { key: "bug", label: "バグ" },
+    { key: "request", label: "要望" },
+    { key: "ui", label: "UI" },
+    { key: "model", label: "モデル・生成" },
+  ];
+
+  function feedbackContext() {
+    let page = "";
+    try {
+      page = (location.origin && location.origin !== "null" ? location.origin : "") + location.pathname;
+    } catch (e) {}
+    return {
+      version: APP_VERSION,
+      page: page.slice(0, 200),
+      model: String(lastRun.model || S.model || "").slice(0, 120),
+      error: String(lastRun.error || "").slice(0, 300),
+      status: String(($("status-text") || {}).textContent || "").slice(0, 80),
+      room: roomCode ? "yes" : "no",
+      screen: window.innerWidth + "x" + window.innerHeight,
+      reply: String(feedbackReplyExcerpt || lastReply || "").slice(0, 400),
+      ua: String(navigator.userAgent || "").slice(0, 180),
+    };
+  }
+
+  function setFeedbackKind(kind) {
+    feedbackKind = FEEDBACK_KINDS.some((k) => k.key === kind) ? kind : "bug";
+    const box = $("feedback-kinds");
+    if (!box) return;
+    for (const b of box.querySelectorAll(".seg-btn")) {
+      b.classList.toggle("on", b.dataset.kind === feedbackKind);
+    }
+  }
+
+  function buildFeedbackKinds() {
+    const box = $("feedback-kinds");
+    if (!box || box.children.length) return;
+    for (const k of FEEDBACK_KINDS) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "seg-btn";
+      b.dataset.kind = k.key;
+      b.textContent = k.label;
+      b.addEventListener("click", () => setFeedbackKind(k.key));
+      box.appendChild(b);
+    }
+    setFeedbackKind(feedbackKind);
+  }
+
+  function openFeedback(prefill) {
+    if (feedbackSending) return;
+    buildFeedbackKinds();
+    $("feedback-body").value = "";
+    $("feedback-context").checked = false;
+    feedbackReplyExcerpt = (prefill && prefill.reply) ? String(prefill.reply) : "";
+    $("feedback-detail").textContent = (prefill && prefill.note) ? prefill.note : "";
+    $("feedback-status").textContent = "";
+    $("feedback-status").className = "feedback-status";
+    setFeedbackKind((prefill && prefill.kind) || "bug");
+    $("feedback-modal").hidden = false;
+    $("feedback-backdrop").hidden = false;
+    setTimeout(() => { try { $("feedback-body").focus(); } catch (e) {} }, 30);
+  }
+
+  function closeFeedback() {
+    $("feedback-modal").hidden = true;
+    $("feedback-backdrop").hidden = true;
+    feedbackReplyExcerpt = "";
+  }
+
+  async function submitFeedback() {
+    if (feedbackSending) return;
+    const st = $("feedback-status");
+    const text = $("feedback-body").value.trim();
+    if (!text) {
+      st.textContent = "内容を入力してください";
+      st.className = "feedback-status err";
+      return;
+    }
+    const payload = {
+      kind: feedbackKind,
+      body: text.slice(0, 4000),
+      context: $("feedback-context").checked ? feedbackContext() : { version: APP_VERSION },
+    };
+    feedbackSending = true;
+    $("feedback-send").disabled = true;
+    st.textContent = "送信中…";
+    st.className = "feedback-status";
+    try {
+      const res = await fetch(RELAY_BASE + "/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json().catch(() => ({}));
+      const id = data && data.id ? String(data.id).replace(/[^a-z0-9]/gi, "").slice(0, 8) : "";
+      st.textContent = "送信しました。ありがとうございます。" + (id ? "（受付番号 " + id + "）" : "");
+      st.className = "feedback-status ok";
+      $("feedback-body").value = "";
+      setTimeout(() => { if (!feedbackSending) closeFeedback(); }, 1600);
+    } catch (e) {
+      st.textContent = "送信できませんでした（" + ((e && e.message) || "通信エラー") + "）。少し待ってからもう一度お試しください。";
+      st.className = "feedback-status err";
+    } finally {
+      feedbackSending = false;
+      $("feedback-send").disabled = false;
     }
   }
 
@@ -2786,13 +2955,36 @@
     return Array.from(buf, (b) => A[b % 32]).join("");
   }
 
+  /* 招待URL（このルームに直接入れるURL） */
+  function inviteUrl(code) {
+    const c = String(code || "").trim().toUpperCase();
+    if (!c) return "";
+    try {
+      const u = new URL(location.href);
+      u.hash = "";
+      u.search = "";
+      u.searchParams.set("room", c);
+      return u.toString();
+    } catch (e) {
+      return location.origin + "/?room=" + encodeURIComponent(c);
+    }
+  }
+
   async function enterRoom(code) {
     roomCode = code;
     roomMode = true;
     roomSeen = 0;
     $("room-current").hidden = false;
     $("room-code-display").textContent = code;
-    $("room-btn").textContent = "部屋: " + code.slice(0, 4);
+    $("room-invite").textContent = inviteUrl(code);
+    const roomLabel = $("room-btn-label");
+    if (roomLabel) { roomLabel.textContent = code.slice(0, 4); roomLabel.hidden = false; }
+    $("room-btn").classList.add("has-room");
+    $("room-btn").title = "部屋: " + code;
+    $("room-btn").setAttribute("aria-label", "部屋: " + code);
+    if (roomName) {
+      try { localStorage.setItem(LS_ROOM_NAME, roomName); } catch (e) {}
+    }
     $("room-bar").hidden = false;
     $("room-status").textContent = "部屋「" + code + "」に入室中（" + roomName + "）";
     renderRoomMemory();
@@ -2810,6 +3002,7 @@
     clearInterval(roomTimer);
     roomTimer = setInterval(() => { pollRoom(); pollPresence(); pollRoomGame(); }, 2000);
     closeRoom();
+    clearInviteQuery();
     // 未入室で「ルームで遊ぶ」を押していたアーティファクトを、入室したら共有する
     if (pendingArtifactShare) {
       const id = pendingArtifactShare;
@@ -2824,12 +3017,17 @@
   function leaveRoom() {
     roomMode = false;
     roomCode = "";
+    $("room-invite").textContent = "";
+    const roomLabel = $("room-btn-label");
+    if (roomLabel) { roomLabel.textContent = ""; roomLabel.hidden = true; }
+    $("room-btn").classList.remove("has-room");
+    $("room-btn").title = "マルチユーザーチャット（部屋）";
+    $("room-btn").setAttribute("aria-label", "部屋");
     clearInterval(roomTimer);
     roomTimer = null;
     clearLocalGame();
     pendingArtifactShare = "";
     $("room-current").hidden = true;
-    $("room-btn").textContent = "部屋";
     $("room-bar").hidden = true;
     $("room-gen-status").hidden = true;
     $("typing-indicator").hidden = true;
@@ -3332,6 +3530,41 @@
     $("room-backdrop").hidden = true;
   }
 
+  /* 招待URL（?room=CODE）で開かれたとき:
+     コードを入れて、名前が保存済みならそのまま入室し、未入力なら名前入力を促す。 */
+  function handleInviteFromUrl() {
+    let code = "";
+    try {
+      code = String(new URL(location.href).searchParams.get("room") || "").trim().toUpperCase();
+    } catch (e) { return false; }
+    if (!/^[A-HJ-NP-Z2-9]{8,12}$/.test(code)) return false;
+    let saved = "";
+    try { saved = String(localStorage.getItem(LS_ROOM_NAME) || "").trim(); } catch (e) {}
+    $("room-code").value = code;
+    if (saved) $("room-name").value = saved;
+    openRoom();
+    if (saved) {
+      $("room-status").textContent = "招待された部屋「" + code + "」に入室します…";
+      roomName = saved;
+      enterRoom(code);
+    } else {
+      $("room-status").textContent = "招待された部屋「" + code + "」です。名前を入れて「入室」を押してください。";
+      setTimeout(() => { try { $("room-name").focus(); } catch (e) {} }, 40);
+    }
+    return true;
+  }
+
+  /* 入室後、URL の ?room= を消す（再読み込みで二重に入らないように） */
+  function clearInviteQuery() {
+    try {
+      const u = new URL(location.href);
+      if (!u.searchParams.has("room")) return;
+      u.searchParams.delete("room");
+      const q = u.searchParams.toString();
+      history.replaceState(null, "", u.pathname + (q ? "?" + q : "") + (u.hash || ""));
+    } catch (e) {}
+  }
+
   function closeOpPanels(except) {
     for (const id of ["op-model-panel", "op-think-panel", "op-voice-panel"]) {
       if (id !== except) $(id).classList.remove("open");
@@ -3827,6 +4060,23 @@
     $("room-copy").textContent = ok ? "コピーしました" : "コピーできません";
     setTimeout(() => { $("room-copy").textContent = "コピー"; }, 1500);
   });
+  $("room-invite-copy").addEventListener("click", async () => {
+    const url = $("room-invite").textContent || inviteUrl(roomCode);
+    const ok = await copyText(url);
+    const btn = $("room-invite-copy");
+    btn.textContent = ok ? "コピーしました" : "コピーできません";
+    setTimeout(() => { btn.textContent = "URLをコピー"; }, 1500);
+  });
+  /* 招待URLをタップしたら全選択する（長押しでコピーしやすく） */
+  $("room-invite").addEventListener("click", () => {
+    try {
+      const range = document.createRange();
+      range.selectNodeContents($("room-invite"));
+      const sel = window.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch (e) {}
+  });
   $("room-leave").addEventListener("click", leaveRoom);
   $("send-user-only").addEventListener("click", () => { roomSendToAI = false; send(); });
   $("send-to-ai").addEventListener("click", () => { roomSendToAI = true; send(); });
@@ -3837,10 +4087,17 @@
     await addRoomMemory(v);
   });
 
+  // フィードバック
+  $("feedback-open").addEventListener("click", () => { closeSettings(); openFeedback(null); });
+  $("feedback-close").addEventListener("click", closeFeedback);
+  $("feedback-backdrop").addEventListener("click", closeFeedback);
+  $("feedback-send").addEventListener("click", submitFeedback);
+
   // キーボード（Escape で閉じる）
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!$("settings-panel").hidden) closeSettings();
+    if (!$("feedback-modal").hidden) closeFeedback();
+    else if (!$("settings-panel").hidden) closeSettings();
     else if (!$("history-drawer").hidden) closeHistory();
     else if (!$("room-modal").hidden) closeRoom();
     else closeOpPanels();
@@ -3878,6 +4135,8 @@
     setSendMode(false);
     $("app-url").textContent = location.origin;
     initRoomGame();
+    buildFeedbackKinds();
+    handleInviteFromUrl();
     refreshModels(false);
     startupGreeting();
     inputEl.focus();

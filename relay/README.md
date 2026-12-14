@@ -18,6 +18,17 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET/POST | `/room/:code/presence` | `{ members: {...} }` / `{ ok: true }` |
 | GET | `/room/:code/game[?since=N&sv=V]` | `{ game, stateVersion, state?, events, lastSeq, members }`（`sv` が現行版と同じなら `state` は省く。`?code=1` でゲームの HTML も返す） |
 | POST | `/room/:code/game` | `{ action }`: `share_game` `{id,title,code,host}` / `set_state` `{state}` / `send_event` `{payload,from}` / `clear_game` |
+| POST | `/feedback` | フィードバックの保存。`{ kind: bug\|request\|ui\|model, body, context? }` → `{ ok, id, count }`（Durable Object `FeedbackBox`） |
+
+## v6.2 の変更（2026-12-14）
+
+- **`max_tokens` の自動フォールバック**: `/v1/chat/completions` で上流が `400`/`422` を返し、
+  その本文が `max_tokens` 超過を示す場合は **16384 → 8192** に下げて自動で再試行します
+  （アプリは無制限時に 32768 を送るため、モデル側の上限が変わっても本文が切れない）。
+- **`POST /feedback` を追加**: 種類（`bug` / `request` / `ui` / `model`）と本文 1〜4000 字、
+  ボディ 16KB まで。IP 6 回/分のレート制限。Durable Object `FeedbackBox`（SQLite）に保存し、
+  受付番号（UUID）と累計件数を返します。IP アドレスは保存せず、国だけを残します。
+- `wrangler.jsonc` に `FEEDBACK_GLOBAL`（`FeedbackBox`）と migration `v2` を追加。
 
 ## セキュリティ
 

@@ -1,7 +1,8 @@
 import { RelayRoom } from "./room";
 import { searchWeb } from "./search";
+import { FeedbackBox } from "./feedback";
 
-export { RelayRoom };
+export { RelayRoom, FeedbackBox };
 
 /**
  * QwenFree 用の中継 Worker。
@@ -10,6 +11,7 @@ export { RelayRoom };
  * - Web 検索: GET /search?q=... （上流は固定。タイトル・URL・スニペットの JSON を返す）
  * - マルチユーザー部屋 API: /room/:code/{messages,memory,presence}
  * - ルームのマルチゲーム: /room/:code/game（GET 同期 / POST share_game・set_state・send_event・clear_game）
+ * - フィードバック: POST /feedback（FEEDBACK_GLOBAL に保存）
  *
  * セキュリティ:
  * - 許可 Origin（room-chat / qwenfree-spin のサイト）以外は 403
@@ -38,6 +40,19 @@ const RATE_ROOM_WRITE = { limit: 120, windowMs: 60_000 };
 /** ゲームの状態書き込みは対戦中に増えるので専用の枠（GET は数えない） */
 const RATE_GAME_WRITE = { limit: 240, windowMs: 60_000 };
 const RATE_SEARCH = { limit: 20, windowMs: 60_000 };
+const RATE_FEEDBACK = { limit: 6, windowMs: 60_000 };
+
+/** フィードバック本文の上限（文字数）とボディ上限 */
+const MAX_FEEDBACK_CHARS = 4000;
+const MAX_FEEDBACK_BODY_BYTES = 16 * 1024;
+const FEEDBACK_KINDS = new Set(["bug", "request", "ui", "model"]);
+
+/**
+ * 無制限（32768）で上げた max_tokens を上流が拒否したときに、順に下げて再試行する値。
+ * 2026-12-14 の確認では GLM / MiniMax / Mistral はいずれも 32768 を受け付けたが、
+ * モデル側の上限が変わってもアーティファクトが切れないように保険を置く。
+ */
+const MAX_TOKEN_FALLBACKS = [16384, 8192];
 
 /** 検索クエリの長さ制限 */
 const MIN_QUERY_CHARS = 1;
@@ -50,6 +65,7 @@ const ROOM_PATH_PATTERN = /^\/room\/([^/]+)\/(messages|memory|presence|game)$/;
 
 interface Env {
   RELAY_ROOM: DurableObjectNamespace;
+  FEEDBACK_GLOBAL: DurableObjectNamespace;
   NVIDIA_API_KEY?: string;
 }
 
@@ -158,8 +174,11 @@ function clientAuthorization(request: Request): string | null {
   return /^Bearer\s+\S+/i.test(auth.trim()) ? auth.trim() : null;
 }
 
-/** 上流のエラー応答を、内部情報を含まない形に整える */
-async function upstreamErrorResponse(upstream: Response, extra: Record<string, string>): Promise<Response> {
+/**
+ * 上流のエラー応答を、内部情報を含まない形に整える。
+ * detail だけを取り出す版（max_tokens 超過のときだけ再試行したいので、本文を先に読む）。
+ */
+async function upstreamDetail(upstream: Response): Promise<string> {
   let detail = "";
   try {
     const text = await upstream.text();
@@ -177,7 +196,12 @@ async function upstreamErrorResponse(upstream: Response, extra: Record<string, s
   } catch {
     /* 本文は読めなくてもよい */
   }
-  detail = String(detail).replace(/\s+/g, " ").slice(0, 240);
+  return String(detail).replace(/\s+/g, " ").slice(0, 240);
+}
+
+/** 上流のエラー応答を、内部情報を含まない形に整える */
+async function upstreamErrorResponse(upstream: Response, extra: Record<string, string>): Promise<Response> {
+  const detail = await upstreamDetail(upstream);
   const status = upstream.status >= 500 ? 502 : upstream.status;
   return errorJson(status, "上流 API がエラーを返しました。" + (detail ? " " + detail : ""), extra);
 }
@@ -215,6 +239,11 @@ export default {
           return errorJson(405, "GET / POST のみ利用できます。", cors);
         }
         return await handleSearch(request, url, cors);
+      }
+
+      if (url.pathname === "/feedback") {
+        if (request.method !== "POST") return errorJson(405, "POST のみ利用できます。", cors);
+        return await handleFeedback(request, env, cors);
       }
 
       const roomMatch = url.pathname.match(ROOM_PATH_PATTERN);
@@ -266,15 +295,34 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
   if (!auth) return errorJson(503, "サーバーの API キーが未設定です。", cors);
 
   // 上流 URL は固定（入力から URL を受け付けない）
-  const upstream = await fetch(NVIDIA_BASE + "/chat/completions", {
-    method: "POST",
-    headers: {
-      Authorization: auth,
-      "Content-Type": "application/json",
-      Accept: request.headers.get("Accept") || "text/event-stream",
-    },
-    body: JSON.stringify(body),
-  });
+  const accept = request.headers.get("Accept") || "text/event-stream";
+  const callUpstream = (payload: unknown) =>
+    fetch(NVIDIA_BASE + "/chat/completions", {
+      method: "POST",
+      headers: {
+        Authorization: auth,
+        "Content-Type": "application/json",
+        Accept: accept,
+      },
+      body: JSON.stringify(payload),
+    });
+
+  let payload = body as Record<string, unknown>;
+  let upstream = await callUpstream(payload);
+
+  /* max_tokens が大きすぎて上流が 400 / 422 を返したときは、小さい値で自動再試行する
+     （アプリは無制限時に 32768 を送るため、モデル側の上限が下がっても本文が切れない）。 */
+  for (let retry = 0; !upstream.ok && retry < MAX_TOKEN_FALLBACKS.length; retry += 1) {
+    if (upstream.status !== 400 && upstream.status !== 422) break;
+    const detail = await upstreamDetail(upstream);
+    const requested = typeof payload.max_tokens === "number" ? (payload.max_tokens as number) : 0;
+    const next = MAX_TOKEN_FALLBACKS.find((v) => v < requested);
+    if (!next || !/max_tokens|max tokens|token/i.test(detail)) {
+      return errorJson(upstream.status, "上流 API がエラーを返しました。" + (detail ? " " + detail : ""), cors);
+    }
+    payload = { ...payload, max_tokens: next };
+    upstream = await callUpstream(payload);
+  }
 
   if (!upstream.ok) return upstreamErrorResponse(upstream, cors);
 
@@ -338,6 +386,67 @@ async function handleSearch(request: Request, url: URL, cors: Record<string, str
       count: outcome.results.length,
       results: outcome.results,
     },
+    200,
+    cors,
+  );
+}
+
+/**
+ * POST /feedback — アプリからのバグ報告・要望を保存する。
+ *
+ * - Origin 完全一致（fetch 入口）、IP 単位 6/分のレート制限
+ * - 種類は bug / request / ui / model の 4 つ、本文 1〜4000 文字、ボディ 16KB まで
+ * - 本文は HTML として描画しないのでエスケープせず、JSON のまま DO に保存する
+ * - IP アドレスは保存しない（国だけを残す）
+ */
+async function handleFeedback(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
+  const ip = clientIp(request);
+  if (isRateLimited("feedback:" + ip, RATE_FEEDBACK.limit, RATE_FEEDBACK.windowMs)) {
+    return errorJson(429, "送信が多すぎます。しばらく待ってからお試しください。", cors);
+  }
+
+  const raw = await readJsonBody(request, MAX_FEEDBACK_BODY_BYTES);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return errorJson(400, "JSON オブジェクトが必要です。", cors);
+  }
+  const rec = raw as Record<string, unknown>;
+
+  const kind = typeof rec.kind === "string" ? rec.kind.trim().toLowerCase() : "";
+  if (!FEEDBACK_KINDS.has(kind)) {
+    return errorJson(400, "kind（種類）が正しくありません。", cors);
+  }
+
+  const text = typeof rec.body === "string"
+    ? rec.body.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trim()
+    : "";
+  if (!text) return errorJson(400, "内容（body）が必要です。", cors);
+  if (text.length > MAX_FEEDBACK_CHARS) {
+    return errorJson(413, `内容は ${MAX_FEEDBACK_CHARS} 文字までです。`, cors);
+  }
+
+  let context = "{}";
+  if (rec.context && typeof rec.context === "object" && !Array.isArray(rec.context)) {
+    try {
+      context = JSON.stringify(rec.context).slice(0, 6000);
+    } catch {
+      context = "{}";
+    }
+  }
+
+  const country = (request.cf as IncomingRequestCfProperties | undefined)?.country || "";
+  const stub = env.FEEDBACK_GLOBAL.get(env.FEEDBACK_GLOBAL.idFromName("global"));
+  const saved = await stub.fetch(
+    new Request("https://feedback.internal/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind, body: text, context, country }),
+    }),
+  );
+
+  if (!saved.ok) return errorJson(502, "フィードバックを保存できませんでした。", cors);
+  const data = (await saved.json().catch(() => null)) as { id?: string; count?: number } | null;
+  return json(
+    { ok: true, id: data?.id || "", count: typeof data?.count === "number" ? data.count : null },
     200,
     cors,
   );
