@@ -8,7 +8,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const APP_VERSION = "6.5";
+  const APP_VERSION = "6.6";
   /* 「最大生成トークン」が無制限（0）のときに送る max_tokens。
      以前は 0 のとき max_tokens を一切送らず、NVIDIA NIM 側のモデル既定上限（小さい値）に当たって
      思考だけで使い切られ、GLM / MiniMax / Mistral でアーティファクトが切れていた。
@@ -107,6 +107,8 @@
     model: DEFAULT_MODEL,
     searchOn: false, // 検索を許可するか（コンポーザーの「検索」トグル）
     precisionOn: false, // 究極精度（好みを絞り込んで、いちばん好みのものを見つける）
+    /* v6.6: 最適なパフォーマンス（モデルの種類に合わせてプロンプトとパラメータを自動最適化） */
+    optPerf: true,
     thinkLevel: "mid", // none / low / mid / high
     autoJudge: true,
     ctx: 4096,
@@ -157,6 +159,8 @@
   if (S.model !== AUTO_MODEL && !/^[A-Za-z0-9._:/@+-]{2,120}$/.test(S.model)) S.model = DEFAULT_MODEL;
   S.searchOn = S.searchOn === true;
   S.precisionOn = S.precisionOn === true;
+  /* v6.6: 未保存（v6.5 以前から更新した端末）は ON として扱う */
+  S.optPerf = S.optPerf !== false;
   /* v6.4: 追加項目の検証（壊れた保存値で動かなくならないように） */
   if (!Array.isArray(S.favorites)) S.favorites = [];
   S.favorites = S.favorites.filter((m) => typeof m === "string" && /^[A-Za-z0-9._:/@+-]{2,120}$/.test(m)).slice(0, 24);
@@ -1477,9 +1481,21 @@
   async function streamChatRaw(opts) {
     if (!baseUrl()) throw new ApiError("接続先URLが未設定です（設定 → 接続先URL）", 0);
     const { model, messages, think, onThink, onContent, signal, disableThinking } = opts;
-    const temperature = opts.temperature != null ? opts.temperature : S.temp;
-    const maxTokens = opts.maxTokens != null ? opts.maxTokens
+    /* v6.6: 「最適なパフォーマンス」が ON のときは、モデルの種類に合わせて送信パラメータを寄せる。
+       設定のスライダー（temperature / 最大生成トークン）の値はそのまま残し、送る値だけ調整する。 */
+    const optKind = optPerfOn() ? classifyModel(model) : "";
+    let temperature = opts.temperature != null ? opts.temperature : S.temp;
+    let maxTokens = opts.maxTokens != null ? opts.maxTokens
       : (S.predict > 0 ? S.predict : UNLIMITED_MAX_TOKENS);
+    if (optKind === "small") {
+      /* 小型は温度を下げて暴走を防ぎ、長文出力で崩れるのを防ぐため上限を抑える */
+      temperature = Math.min(temperature, 0.2);
+      maxTokens = Math.min(maxTokens, S.predict > 0 ? Math.min(S.predict, 800) : 800);
+    } else if (optKind === "large") {
+      /* 大型は 0.3 以下にして余分な装飾・前置きをカット（トークン上限は設定を尊重） */
+      temperature = Math.min(temperature, 0.3);
+    }
+    /* reasoning（推論モデル）は、思考で出力枠を使い切って答えが空にならないよう上限を下げない */
     let res;
     if (apiFormat() === "openai") {
       const body = { model, messages, stream: true, temperature, top_p: S.topp };
@@ -1495,6 +1511,11 @@
       // Mistral の大型モデルは推論が非常に長く、出力が終わるまで数分かかる。
       // NIM の reasoning_effort で思考の量を設定に合わせる（none は 400 なので low に寄せる）。
       if (/^mistralai\//i.test(modelId)) {
+        body.reasoning_effort = { none: "low", low: "low", mid: "medium", high: "high" }[S.thinkLevel] || "medium";
+      }
+      /* v6.6: 推論モデルは「思考: なし／低」を reasoning_effort で抑える。
+         NIM はこのパラメータを受け付けることを実測済み（未対応のモデルでは無視されるだけ）。 */
+      if (optKind === "reasoning") {
         body.reasoning_effort = { none: "low", low: "low", mid: "medium", high: "high" }[S.thinkLevel] || "medium";
       }
       res = await fetch(openaiBase() + "/chat/completions", {
@@ -1805,6 +1826,52 @@
       out.push(m);
     }
     return out.length ? out : [primary];
+  }
+
+  /* ------------------------------------------------ 最適なパフォーマンス（v6.6） */
+  /* モデルごとに1本ずつプロンプトを書くのではなく、モデルを3種類に分けて、
+     専用のシステムプロンプト（英語・短め＝入力トークンを増やさない）と生成パラメータを当てる。
+     NIM / Groq はモデルの入れ替わりが速いので、ID の特徴から分類する。 */
+  const OPT_PERF_PROMPTS = {
+    /* A. 推論モデル: 考えすぎ・冗長な前置きを抑える（思考も出力トークンとして消費される） */
+    reasoning:
+      "Answer in Japanese. Be concise.\n" +
+      "Conclusion first, then at most 3 reasons, one sentence each.\n" +
+      "Do not overthink simple questions.\n" +
+      "If unsure, write \"不確実\".",
+    /* B. 通常の大型モデル: 聞かれたことだけ、前置き・まとめなし */
+    large:
+      "Answer in Japanese. Answer only what is asked.\n" +
+      "Bullets, one sentence each. No preamble, no summary.\n" +
+      "For hard problems, write a 3-line plan first, then the answer.\n" +
+      "For code, output only the changed parts.",
+    /* C. 小型モデル: 長い指示を守れないので、命令は短く */
+    small:
+      "Answer in Japanese in 3 lines or fewer.\n" +
+      "Follow the output format exactly.\n" +
+      "Be direct. No preamble.",
+  };
+
+  /**
+   * モデル ID から種類を返す（"reasoning" / "small" / "large"）。
+   * サイズの目安（8b / 4b / 2b …）は区切り付きでだけ見る。
+   * そうしないと MoE の「-a3b」「-a12b」のような専門家数を小型と誤判定してしまう
+   * （例: nvidia/nemotron-3.5-super-vl-120b-a12b は 120B の視覚モデル）。
+   */
+  function classifyModel(modelId) {
+    const id = String(modelId || "").toLowerCase();
+    if (/(deepseek.*r1|glm.*4.*plus|glm.*zero|minimax|step|kimi.*think|gpt-oss|qwq|o1|o3|reason)/.test(id)) {
+      return "reasoning";
+    }
+    if (/(^|[^0-9a-z])(8b|7b|3b|2b|1b|1\.5b|4b|mini|instant|small)(?![0-9a-z])|gemma.*(2b|7b|9b)/.test(id)) {
+      return "small";
+    }
+    return "large";
+  }
+
+  /** 「最適なパフォーマンス」が ON か（未保存は ON） */
+  function optPerfOn() {
+    return S.optPerf !== false;
   }
 
   /** プロンプトに埋め込む前に、外部由来の文字列を無害化する */
@@ -2851,7 +2918,7 @@
       "・見た目はこのアプリのトーン（黒背景、細い線、角丸2px、絵文字ではなく記号や図形）。1画面に収まるサイズにしてください。\n";
   }
 
-  function systemPrompt(effectiveLevel) {
+  function systemPrompt(effectiveLevel, modelId) {
     const levelPrompt = {
       none: "思考は最小限にして、すぐに簡潔に答えてください。",
       low: "思考は短く要点だけにしてください。回答も簡潔にまとめてください。",
@@ -2886,7 +2953,10 @@
           ? "\n" + roomGamePrompt(true)
           : "") +
       (S.precisionOn ? precisionPrompt() : "") +
-      (levelPrompt ? "\n" + levelPrompt : "")
+      (levelPrompt ? "\n" + levelPrompt : "") +
+      (optPerfOn()
+        ? "\n【最適化指示】\n" + OPT_PERF_PROMPTS[classifyModel(modelId || S.model)]
+        : "")
     );
   }
 
@@ -3119,7 +3189,7 @@
       .map((m) => ({ role: m.role, content: m.content.slice(0, 8000) }))
       .slice(-20);
     lastUserText = String(text || "");
-    const messages = [{ role: "system", content: systemPrompt(effectiveLevel) }].concat(past, [userMessage]);
+    const messages = [{ role: "system", content: systemPrompt(effectiveLevel, modelList[0] || S.model) }].concat(past, [userMessage]);
 
     let thinkText = "";
     let contentText = "";
@@ -3135,6 +3205,8 @@
       for (let attempt = 0; attempt < modelList.length; attempt += 1) {
         usedModel = modelList[attempt];
         lastRun.model = usedModel;
+        /* v6.6: フォールバックで種類の違うモデルに切り替わったら、最適化プロンプトも合わせる */
+        if (optPerfOn()) messages[0] = { role: "system", content: systemPrompt(effectiveLevel, usedModel) };
         if (attempt > 0) {
           addNoticeBubble(
             "「" + modelList[attempt - 1] + "」で開始できなかったため、「" + usedModel + "」で再試行します。" +
@@ -4124,6 +4196,8 @@
     if (think && ["none", "low", "mid", "high"].includes(think)) { S.thinkLevel = think; n += 1; }
     const judge = "autoJudge" in raw ? bool(raw.autoJudge) : null;
     if (judge !== null) { S.autoJudge = judge; n += 1; }
+    const optPerf = "optPerf" in raw ? bool(raw.optPerf) : null;
+    if (optPerf !== null) { S.optPerf = optPerf; n += 1; }
     const ctx = "ctx" in raw ? num(raw.ctx, 256, 200000) : null;
     if (ctx !== null) { S.ctx = Math.round(ctx); n += 1; }
     const temp = "temp" in raw ? num(raw.temp, 0, 2) : null;
@@ -5330,6 +5404,7 @@
       ? "自動選択中（入力するとそのモデルに固定）"
       : DEFAULT_MODEL;
     $("s-autojudge").checked = S.autoJudge !== false;
+    $("s-opt-perf").checked = optPerfOn();
     $("s-ctx").value = S.ctx;
     $("s-temp").value = S.temp;
     $("s-topp").value = S.topp;
@@ -5700,6 +5775,10 @@
   });
   $("s-autojudge").addEventListener("change", (e) => {
     S.autoJudge = e.target.checked;
+    saveSettings();
+  });
+  $("s-opt-perf").addEventListener("change", (e) => {
+    S.optPerf = e.target.checked;
     saveSettings();
   });
   $("s-ctx").addEventListener("input", (e) => { S.ctx = +e.target.value; updateVals(); saveSettings(); });
