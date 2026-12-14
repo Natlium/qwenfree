@@ -4,8 +4,9 @@ import { fetchWeather } from "./weather";
 import { fetchNews } from "./news";
 import { FeedbackBox } from "./feedback";
 import { PairBox } from "./pair";
+import { RateBox } from "./rate";
 
-export { RelayRoom, FeedbackBox, PairBox };
+export { RelayRoom, FeedbackBox, PairBox, RateBox };
 
 /**
  * QwenFree 用の中継 Worker。
@@ -17,15 +18,17 @@ export { RelayRoom, FeedbackBox, PairBox };
  * - マルチユーザー部屋 API: /room/:code/{messages,memory,presence}
  * - ルームのマルチゲーム: /room/:code/game（GET 同期 / POST share_game・set_state・send_event・clear_game）
  * - フィードバック: POST /feedback（FEEDBACK_GLOBAL に保存）
- * - 設定ペアリング: POST /pair/create（コード発行）, POST /pair/claim（1 回だけ引き継ぎ）
- *   設定・メモリを 5 分だけ PAIR_BOX に預け、8 文字のコードで別端末へ渡す。
- *   API キーを運ぶので、許可 Origin・IP レート制限・5 回失敗でロック・コードはハッシュ保存。
+ * - 設定ペアリング: POST /pair/create, POST /pair/claim（1 回だけ引き継ぎ）
+ *   v6.5 からは完全ゼロ知識: コードも暗号鍵もクライアントが作り、サーバーは
+ *   idHash（コードのハッシュ）と AES-GCM の暗号文だけを 5 分預かる。
+ *   API キーを運ぶので、許可 Origin・IP レート制限・5 回失敗でロック。
  *
  * セキュリティ:
  * - 許可 Origin（room-chat / qwenfree-spin のサイト）以外は 403
  * - 上流 URL は固定（入力から URL を受け付けない = SSRF 防止）
  * - API キーはクライアント指定 > 環境変数。値は一切返さない
- * - IP 単位のレート制限、ボディサイズ・JSON バリデーション
+ * - IP 単位のレート制限は Durable Object `RateBox` に集約（拠点・インスタンスをまたいで共有）
+ * - ボディサイズ・JSON バリデーション
  */
 
 /** 中継を許可するフロントエンドの Origin（このどちらかと完全一致した場合のみ許可） */
@@ -59,11 +62,17 @@ const MAX_FEEDBACK_CHARS = 4000;
 const MAX_FEEDBACK_BODY_BYTES = 16 * 1024;
 const FEEDBACK_KINDS = new Set(["bug", "request", "ui", "model"]);
 
-/** ペアリングで預ける設定 JSON の上限（DO 側の上限と揃える） */
-const MAX_PAIR_BODY_BYTES = 32 * 1024;
-const MAX_PAIR_PAYLOAD_BYTES = 24 * 1024;
-/** ペアリングコード（I / O / 0 / 1 を除いた 32 文字 × 8 桁） */
-const PAIR_CODE_PATTERN = /^[A-HJ-NP-Z2-9]{8}$/;
+/** ペアリングのリクエストボディ上限（暗号文 base64 32KB + 余裕） */
+const MAX_PAIR_BODY_BYTES = 64 * 1024;
+/** DO に預ける暗号文 JSON の上限（DO 側の上限と揃える） */
+const MAX_PAIR_PAYLOAD_BYTES = 40 * 1024;
+/** ペアリングの ID ハッシュ（SHA-256 の 16 進 64 文字）。コード自体は受け取らない */
+const PAIR_ID_HASH_PATTERN = /^[a-f0-9]{64}$/;
+/** base64（URL 安全な変種も許す）*/ 
+const BASE64_PATTERN = /^[A-Za-z0-9+/=_-]+$/;
+/** 暗号文の base64 の長さ上限（40KB の JSON に収まる範囲） */
+const MAX_PAIR_CIPHERTEXT_CHARS = 44 * 1024;
+const MAX_PAIR_IV_CHARS = 64;
 
 /**
  * 無制限（32768）で上げた max_tokens を上流が拒否したときに、順に下げて再試行する値。
@@ -89,6 +98,7 @@ interface Env {
   RELAY_ROOM: DurableObjectNamespace;
   FEEDBACK_GLOBAL: DurableObjectNamespace;
   PAIR_BOX: DurableObjectNamespace;
+  RATE_BOX: DurableObjectNamespace;
   NVIDIA_API_KEY?: string;
 }
 
@@ -138,23 +148,71 @@ function clientIp(request: Request): string {
   return request.headers.get("CF-Connecting-IP") || "unknown";
 }
 
-/** 単純な固定窓レート制限（Worker インスタンス単位のベストエフォート） */
-const buckets = new Map<string, { start: number; count: number }>();
+/**
+ * 控えめなローカル制限。Durable Object `RateBox` が一時的に使えないときだけ使う
+ * ベストエフォートの保険で、通常の判定は RateBox（全拠点で共有）が行う。
+ */
+const fallbackBuckets = new Map<string, { start: number; count: number }>();
 
-function isRateLimited(key: string, limit: number, windowMs: number): boolean {
+function isLocallyLimited(key: string, limit: number, windowMs: number): boolean {
   const now = Date.now();
-  if (buckets.size > 10_000) {
-    for (const [k, b] of buckets) {
-      if (now - b.start >= windowMs) buckets.delete(k);
+  if (fallbackBuckets.size > 5000) {
+    for (const [k, b] of fallbackBuckets) {
+      if (now - b.start >= windowMs) fallbackBuckets.delete(k);
     }
   }
-  const bucket = buckets.get(key);
+  const bucket = fallbackBuckets.get(key);
   if (!bucket || now - bucket.start >= windowMs) {
-    buckets.set(key, { start: now, count: 1 });
+    fallbackBuckets.set(key, { start: now, count: 1 });
     return false;
   }
   bucket.count += 1;
   return bucket.count > limit;
+}
+
+interface RateResult {
+  limited: boolean;
+  retryAfter: number;
+}
+
+/**
+ * IP（ハッシュ）単位のレート制限。Durable Object `RateBox` のカウンタで判定するので、
+ * Cloudflare の複数拠点・複数インスタンスをまたいでも同じ値で数えられる。
+ */
+async function checkRate(
+  env: Env,
+  ip: string,
+  scope: string,
+  rate: { limit: number; windowMs: number },
+): Promise<RateResult> {
+  const ipHash = (await sha256Hex("qwenfree-rate:" + ip)).slice(0, 32);
+  try {
+    const stub = env.RATE_BOX.get(env.RATE_BOX.idFromName("global"));
+    const res = await stub.fetch(
+      new Request("https://rate.internal/rate/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scope, ip: ipHash, limit: rate.limit, windowMs: rate.windowMs }),
+      }),
+    );
+    const data = (await res.json().catch(() => null)) as
+      | { ok?: boolean; limited?: boolean; retryAfter?: number }
+      | null;
+    if (res.ok && data && data.ok) {
+      return { limited: !!data.limited, retryAfter: Math.max(1, Number(data.retryAfter) || 60) };
+    }
+  } catch {
+    /* DO が使えないときはローカルの保険に切り替える */
+  }
+  return {
+    limited: isLocallyLimited(scope + ":" + ipHash, rate.limit, rate.windowMs),
+    retryAfter: 60,
+  };
+}
+
+/** 429 の応答（Retry-After 付き） */
+function tooMany(message: string, retryAfter: number, cors: Record<string, string>): Response {
+  return errorJson(429, message, Object.assign({ "Retry-After": String(retryAfter) }, cors));
 }
 
 class HttpError extends Error {
@@ -261,17 +319,17 @@ export default {
         if (request.method !== "GET" && request.method !== "POST") {
           return errorJson(405, "GET / POST のみ利用できます。", cors);
         }
-        return await handleSearch(request, url, cors);
+        return await handleSearch(request, env, url, cors);
       }
 
       if (url.pathname === "/weather") {
         if (request.method !== "GET") return errorJson(405, "GET のみ利用できます。", cors);
-        return await handleWeather(request, url, cors);
+        return await handleWeather(request, env, url, cors);
       }
 
       if (url.pathname === "/news") {
         if (request.method !== "GET") return errorJson(405, "GET のみ利用できます。", cors);
-        return await handleNews(request, url, cors);
+        return await handleNews(request, env, url, cors);
       }
 
       if (url.pathname === "/feedback") {
@@ -304,10 +362,8 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 async function handleModels(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
-  const ip = clientIp(request);
-  if (isRateLimited("models:" + ip, RATE_MODELS.limit, RATE_MODELS.windowMs)) {
-    return errorJson(429, "リクエストが多すぎます。しばらく待ってください。", cors);
-  }
+  const rate = await checkRate(env, clientIp(request), "models", RATE_MODELS);
+  if (rate.limited) return tooMany("リクエストが多すぎます。しばらく待ってください。", rate.retryAfter, cors);
 
   const auth = clientAuthorization(request) || (env.NVIDIA_API_KEY ? "Bearer " + env.NVIDIA_API_KEY : "");
   if (!auth) return errorJson(503, "サーバーの API キーが未設定です。", cors);
@@ -324,10 +380,8 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
 }
 
 async function handleChat(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
-  const ip = clientIp(request);
-  if (isRateLimited("chat:" + ip, RATE_CHAT.limit, RATE_CHAT.windowMs)) {
-    return errorJson(429, "リクエストが多すぎます。しばらく待ってください。", cors);
-  }
+  const rate = await checkRate(env, clientIp(request), "chat", RATE_CHAT);
+  if (rate.limited) return tooMany("リクエストが多すぎます。しばらく待ってください。", rate.retryAfter, cors);
 
   const body = await readJsonBody(request, MAX_API_BODY_BYTES);
   if (!isChatBody(body)) {
@@ -389,11 +443,14 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
  * - 上流は search.ts で固定（リクエストから URL を受け付けない）
  * - 返すのはタイトル・http(s) の URL・スニペットだけ
  */
-async function handleSearch(request: Request, url: URL, cors: Record<string, string>): Promise<Response> {
-  const ip = clientIp(request);
-  if (isRateLimited("search:" + ip, RATE_SEARCH.limit, RATE_SEARCH.windowMs)) {
-    return errorJson(429, "検索が多すぎます。少し待ってから試してください。", cors);
-  }
+async function handleSearch(
+  request: Request,
+  env: Env,
+  url: URL,
+  cors: Record<string, string>,
+): Promise<Response> {
+  const rate = await checkRate(env, clientIp(request), "search", RATE_SEARCH);
+  if (rate.limited) return tooMany("検索が多すぎます。少し待ってから試してください。", rate.retryAfter, cors);
 
   let rawQuery = "";
   if (request.method === "GET") {
@@ -442,11 +499,14 @@ async function handleSearch(request: Request, url: URL, cors: Record<string, str
  * - 上流は weather.ts で固定（Open-Meteo。リクエストから URL を受け付けない）
  * - 返すのは地点・現在の天気・12 時間分・7 日分だけ（上流の生データは返さない）
  */
-async function handleWeather(request: Request, url: URL, cors: Record<string, string>): Promise<Response> {
-  const ip = clientIp(request);
-  if (isRateLimited("weather:" + ip, RATE_WEATHER.limit, RATE_WEATHER.windowMs)) {
-    return errorJson(429, "天気の取得が多すぎます。少し待ってから試してください。", cors);
-  }
+async function handleWeather(
+  request: Request,
+  env: Env,
+  url: URL,
+  cors: Record<string, string>,
+): Promise<Response> {
+  const rate = await checkRate(env, clientIp(request), "weather", RATE_WEATHER);
+  if (rate.limited) return tooMany("天気の取得が多すぎます。少し待ってから試してください。", rate.retryAfter, cors);
 
   const query = (url.searchParams.get("q") || "")
     .replace(/[\u0000-\u001f\u007f]/g, " ")
@@ -485,11 +545,14 @@ async function handleWeather(request: Request, url: URL, cors: Record<string, st
  * - 上流は news.ts で固定（Google News RSS → NHK → Yahoo）
  * - 返すのは見出し・https の URL・配信元・日時だけ
  */
-async function handleNews(request: Request, url: URL, cors: Record<string, string>): Promise<Response> {
-  const ip = clientIp(request);
-  if (isRateLimited("news:" + ip, RATE_NEWS.limit, RATE_NEWS.windowMs)) {
-    return errorJson(429, "ニュースの取得が多すぎます。少し待ってから試してください。", cors);
-  }
+async function handleNews(
+  request: Request,
+  env: Env,
+  url: URL,
+  cors: Record<string, string>,
+): Promise<Response> {
+  const rate = await checkRate(env, clientIp(request), "news", RATE_NEWS);
+  if (rate.limited) return tooMany("ニュースの取得が多すぎます。少し待ってから試してください。", rate.retryAfter, cors);
 
   const query = (url.searchParams.get("q") || "")
     .replace(/[\u0000-\u001f\u007f]/g, " ")
@@ -522,10 +585,8 @@ async function handleNews(request: Request, url: URL, cors: Record<string, strin
  * - IP アドレスは保存しない（国だけを残す）
  */
 async function handleFeedback(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
-  const ip = clientIp(request);
-  if (isRateLimited("feedback:" + ip, RATE_FEEDBACK.limit, RATE_FEEDBACK.windowMs)) {
-    return errorJson(429, "送信が多すぎます。しばらく待ってからお試しください。", cors);
-  }
+  const rate = await checkRate(env, clientIp(request), "feedback", RATE_FEEDBACK);
+  if (rate.limited) return tooMany("送信が多すぎます。しばらく待ってからお試しください。", rate.retryAfter, cors);
 
   const raw = await readJsonBody(request, MAX_FEEDBACK_BODY_BYTES);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -575,18 +636,17 @@ async function handleFeedback(request: Request, env: Env, cors: Record<string, s
 }
 
 /**
- * POST /pair/create — この端末の設定・メモリを預かり、8 文字のコードを発行する。
+ * POST /pair/create — クライアントが作った idHash と暗号文を 5 分だけ預かる。
  *
- * - Origin 完全一致（fetch 入口）、IP 単位 10/分
- * - body 32KB・預けるペイロード 24KB まで
- * - 設定は素通しで預かるだけで、こちらでは中身を使わない（返すのはコードだけ）
- * - API キーを含むため、ログにも残さず no-store で返す
+ * - 受け取るのは { idHash, iv, ciphertext } だけ。コード文字列・暗号鍵・平文の設定は
+ *   受け取らない（クライアント側で AES-GCM に暗号化済み）。平文らしき項目が来たら 400
+ * - Origin 完全一致（fetch 入口）、IP 単位 10/分（RateBox）
+ * - body 64KB・暗号文 44K 文字（base64）まで
+ * - 返すのは期限だけ。コードはクライアントが知っているので返す必要がない
  */
 async function handlePairCreate(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
-  const ip = clientIp(request);
-  if (isRateLimited("paircreate:" + ip, RATE_PAIR_CREATE.limit, RATE_PAIR_CREATE.windowMs)) {
-    return errorJson(429, "発行が多すぎます。少し待ってからお試しください。", cors);
-  }
+  const rate = await checkRate(env, clientIp(request), "paircreate", RATE_PAIR_CREATE);
+  if (rate.limited) return tooMany("発行が多すぎます。少し待ってからお試しください。", rate.retryAfter, cors);
 
   const raw = await readJsonBody(request, MAX_PAIR_BODY_BYTES);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -594,26 +654,29 @@ async function handlePairCreate(request: Request, env: Env, cors: Record<string,
   }
   const rec = raw as Record<string, unknown>;
 
-  const settings = rec.settings;
-  if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
-    return errorJson(400, "settings（設定）が必要です。", cors);
+  // ゼロ知識を崩さないため、平文の設定・メモリ・コードは受け付けない
+  if ("settings" in rec || "memories" in rec || "code" in rec) {
+    return errorJson(400, "設定は端末側で暗号化してから送ってください。", cors);
   }
 
-  const memories: string[] = [];
-  if (Array.isArray(rec.memories)) {
-    for (const m of rec.memories.slice(0, 100)) {
-      if (typeof m === "string") {
-        const t = m.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "").trim();
-        if (t) memories.push(t.slice(0, 200));
-      }
-    }
+  const idHash = typeof rec.idHash === "string" ? rec.idHash.trim().toLowerCase() : "";
+  if (!PAIR_ID_HASH_PATTERN.test(idHash)) {
+    return errorJson(400, "idHash（コードのハッシュ）が必要です。", cors);
   }
 
-  const payload = JSON.stringify({
-    settings,
-    memories,
-    version: typeof rec.version === "string" ? rec.version.slice(0, 16) : "",
-  });
+  const iv = typeof rec.iv === "string" ? rec.iv : "";
+  const ciphertext = typeof rec.ciphertext === "string" ? rec.ciphertext : "";
+  if (!iv || !ciphertext) {
+    return errorJson(400, "iv と ciphertext が必要です。", cors);
+  }
+  if (iv.length > MAX_PAIR_IV_CHARS || ciphertext.length > MAX_PAIR_CIPHERTEXT_CHARS) {
+    return errorJson(413, "引き継ぐ設定が大きすぎます。メモリを外して試してください。", cors);
+  }
+  if (!BASE64_PATTERN.test(iv) || !BASE64_PATTERN.test(ciphertext)) {
+    return errorJson(400, "iv と ciphertext は base64 で送ってください。", cors);
+  }
+
+  const payload = JSON.stringify({ iv, ciphertext });
   if (new TextEncoder().encode(payload).byteLength > MAX_PAIR_PAYLOAD_BYTES) {
     return errorJson(413, "引き継ぐ設定が大きすぎます。メモリを外して試してください。", cors);
   }
@@ -623,24 +686,21 @@ async function handlePairCreate(request: Request, env: Env, cors: Record<string,
     new Request("https://pair.internal/pair/create", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ payload }),
+      body: JSON.stringify({ idHash, payload }),
     }),
   );
   const data = (await saved.json().catch(() => null)) as
-    | { ok?: boolean; code?: string; expiresAt?: number; expiresIn?: number }
+    | { ok?: boolean; expiresAt?: number; expiresIn?: number }
     | null;
-  if (!saved.ok || !data || !data.ok || typeof data.code !== "string") {
+  if (!saved.ok || !data || !data.ok) {
     return errorJson(502, "ペアリングコードを発行できませんでした。", cors);
   }
 
   return json(
     {
       ok: true,
-      code: data.code,
       expiresAt: Number(data.expiresAt) || 0,
       expiresIn: Number(data.expiresIn) || 300,
-      settingsCount: Object.keys(settings).length,
-      memoryCount: memories.length,
     },
     200,
     cors,
@@ -648,25 +708,23 @@ async function handlePairCreate(request: Request, env: Env, cors: Record<string,
 }
 
 /**
- * POST /pair/claim — コードを 1 回だけ引き換え、預けられた設定・メモリを返す。
+ * POST /pair/claim — idHash を 1 回だけ引き換え、預けられた暗号文を返す。
  *
- * - Origin 完全一致（fetch 入口）、IP 単位 15/分、同じ IP の 5 回失敗で 10 分ロック
- * - コードは形式を先に見てから DO へ渡す（大文字・空白・ハイフンは吸収する）
- * - 使った／期限切れのコードは DO 側で即座に消える
+ * - Origin 完全一致（fetch 入口）、IP 単位 15/分（RateBox）、同じ IP の 5 回失敗で 10 分ロック
+ * - 返すのは { iv, ciphertext } だけ。復号はクライアントがコードから導出した鍵で行う
+ * - 使った／期限切れの idHash は DO 側で即座に消える
  */
 async function handlePairClaim(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
-  const ip = clientIp(request);
-  if (isRateLimited("pairclaim:" + ip, RATE_PAIR_CLAIM.limit, RATE_PAIR_CLAIM.windowMs)) {
-    return errorJson(429, "読み込みが多すぎます。少し待ってからお試しください。", cors);
-  }
+  const rate = await checkRate(env, clientIp(request), "pairclaim", RATE_PAIR_CLAIM);
+  if (rate.limited) return tooMany("読み込みが多すぎます。少し待ってからお試しください。", rate.retryAfter, cors);
 
   const raw = await readJsonBody(request, 4 * 1024);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return errorJson(400, "JSON オブジェクトが必要です。", cors);
   }
   const rec = raw as Record<string, unknown>;
-  const code = typeof rec.code === "string" ? rec.code.replace(/[^A-Za-z0-9]/g, "").toUpperCase() : "";
-  if (!PAIR_CODE_PATTERN.test(code)) {
+  const idHash = typeof rec.idHash === "string" ? rec.idHash.trim().toLowerCase() : "";
+  if (!PAIR_ID_HASH_PATTERN.test(idHash)) {
     return errorJson(400, "コードは 8 文字です。入力をもう一度確認してください。", cors);
   }
 
@@ -676,7 +734,7 @@ async function handlePairClaim(request: Request, env: Env, cors: Record<string, 
     new Request("https://pair.internal/pair/claim", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, ip: ipHash.slice(0, 32) }),
+      body: JSON.stringify({ idHash, ip: ipHash.slice(0, 32) }),
     }),
   );
 
@@ -713,25 +771,18 @@ async function handlePairClaim(request: Request, env: Env, cors: Record<string, 
     );
   }
 
-  let parsed: { settings?: unknown; memories?: unknown; version?: unknown } = {};
+  let sealed: { iv?: unknown; ciphertext?: unknown } = {};
   try {
-    parsed = JSON.parse(String(data.payload || "{}"));
+    sealed = JSON.parse(String(data.payload || "{}"));
   } catch {
-    parsed = {};
+    sealed = {};
   }
-  const memories = Array.isArray(parsed.memories)
-    ? parsed.memories.filter((m): m is string => typeof m === "string").slice(0, 100)
-    : [];
-  return json(
-    {
-      ok: true,
-      settings: parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {},
-      memories,
-      version: typeof parsed.version === "string" ? parsed.version : "",
-    },
-    200,
-    cors,
-  );
+  const iv = typeof sealed.iv === "string" ? sealed.iv : "";
+  const ciphertext = typeof sealed.ciphertext === "string" ? sealed.ciphertext : "";
+  if (!iv || !ciphertext) {
+    return errorJson(502, "預けられた設定を読み出せませんでした。", cors);
+  }
+  return json({ ok: true, iv, ciphertext, expiresAt: 0 }, 200, cors);
 }
 
 /** IP のハッシュ（ペアリングのロックで IP そのものを残さないため） */
@@ -759,10 +810,15 @@ async function handleRoom(
   const bodyLimit = isGame ? MAX_GAME_BODY_BYTES : MAX_ROOM_BODY_BYTES;
 
   if (request.method === "POST") {
-    const ip = clientIp(request);
     const rate = isGame ? RATE_GAME_WRITE : RATE_ROOM_WRITE;
-    if (isRateLimited((isGame ? "gamewrite:" : "roomwrite:") + ip, rate.limit, rate.windowMs)) {
-      return errorJson(429, "送信が多すぎます。しばらく待ってください。", cors);
+    const verdict = await checkRate(
+      env,
+      clientIp(request),
+      isGame ? "gamewrite" : "roomwrite",
+      rate,
+    );
+    if (verdict.limited) {
+      return tooMany("送信が多すぎます。しばらく待ってください。", verdict.retryAfter, cors);
     }
     const declared = Number(request.headers.get("content-length") || "0");
     if (Number.isFinite(declared) && declared > bodyLimit) {

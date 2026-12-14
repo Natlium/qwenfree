@@ -1,27 +1,25 @@
 /**
  * 設定ペアリングの一時保管庫（グローバルに 1 つの Durable Object）。
  *
- * Web（または別端末）で「ペアリングコードを発行」すると、設定・メモリの JSON が
- * 5 分だけここに預けられ、8 文字のコードが返る。別の端末（APK など）がそのコードを
- * 「設定を読み込む」で送ると、預けた JSON を 1 回だけ返して即座に消す。
+ * v6.5: 完全ゼロ知識化。
+ * コード（8 文字）はクライアント（ブラウザ）が crypto.getRandomValues で作り、
+ * 暗号鍵もクライアントで導出する。サーバーが受け取るのは
+ *   - idHash: SHA-256("qwenfree-pair-id:" + code) の 16 進 64 文字
+ *   - payload: AES-GCM の暗号文（iv + ciphertext の JSON 文字列）
+ * だけで、コード文字列・暗号鍵・平文の設定は一切受け取らず、保存もしない。
  *
  * セキュリティ:
- * - コード自体は保存しない（SHA-256 のハッシュだけをキーにする）
- * - コードは 32 文字の紛らわしい字（I / O / 0 / 1）を除いた 8 桁 = 約 40 bit。
- *   256 は 32 で割り切れるので `byte & 31` で偏りなく選べる
+ * - コードも鍵も知らない（知りようがない）。保存するのは idHash だけ
  * - 有効期限 5 分・1 回読み取りで削除・期限切れは掃除
  * - 同じ IP（ハッシュで保持）が 5 回失敗すると 10 分ロック
- * - ペイロードは 24KB まで、全体で 500 件まで（古いものから捨てる）
+ * - ペイロードは 40KB まで、全体で 500 件まで（古いものから捨てる）
  * - IP アドレスはそのまま保存せず、ハッシュの先頭だけを持つ
  */
 
-/** コードに使う文字（I / O / 0 / 1 は読み間違えるので除く）。32 文字。 */
-const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-const CODE_LENGTH = 8;
 /** 1 回のコードの有効期限 */
 const PAIR_TTL_MS = 5 * 60 * 1000;
-/** 預けられるペイロードの上限（設定＋メモリで十分収まる大きさ） */
-const MAX_PAYLOAD_BYTES = 24 * 1024;
+/** 預けられるペイロードの上限（暗号文 + iv の JSON 文字列で十分収まる大きさ） */
+const MAX_PAYLOAD_BYTES = 40 * 1024;
 /** 同時に預かる件数の上限 */
 const MAX_PAIRS = 500;
 /** 同じ IP の失敗がこの回数に達したらロック */
@@ -31,20 +29,8 @@ const FAIL_WINDOW_MS = 10 * 60 * 1000;
 /** ロックする時間 */
 const LOCK_MS = 10 * 60 * 1000;
 
-function randomCode(): string {
-  const bytes = new Uint8Array(CODE_LENGTH);
-  crypto.getRandomValues(bytes);
-  let out = "";
-  for (let i = 0; i < CODE_LENGTH; i += 1) {
-    out += CODE_ALPHABET[bytes[i] & 31];
-  }
-  return out;
-}
-
-async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
+/** idHash は SHA-256 の 16 進（64 文字）だけを受け付ける */
+const ID_HASH_PATTERN = /^[a-f0-9]{64}$/;
 
 interface PairRow {
   payload: string;
@@ -146,6 +132,15 @@ export class PairBox implements DurableObject {
         return json({ ok: false, error: "invalid json" }, 400);
       }
 
+      const idHash = typeof data.idHash === "string" ? data.idHash.trim().toLowerCase() : "";
+      if (!ID_HASH_PATTERN.test(idHash)) {
+        return json({ ok: false, error: "idHash required" }, 400);
+      }
+      // 平文の設定・メモリ・コード文字列は受け付けない（ゼロ知識を崩さない）
+      if ("settings" in data || "memories" in data || "code" in data) {
+        return json({ ok: false, error: "plaintext not accepted" }, 400);
+      }
+
       const payload = typeof data.payload === "string" ? data.payload : "";
       if (!payload) return json({ ok: false, error: "payload required" }, 400);
       if (new TextEncoder().encode(payload).byteLength > MAX_PAYLOAD_BYTES) {
@@ -155,21 +150,17 @@ export class PairBox implements DurableObject {
       this.purge(sql, now);
 
       const expires = now + PAIR_TTL_MS;
-      for (let attempt = 0; attempt < 5; attempt += 1) {
-        const code = randomCode();
-        const hash = await sha256Hex(code);
-        const existing = [...sql.exec("SELECT 1 FROM pairs WHERE hash = ?", hash)];
-        if (existing.length) continue;
-        sql.exec(
-          "INSERT INTO pairs (hash, at, expires, payload) VALUES (?, ?, ?, ?)",
-          hash,
-          now,
-          expires,
-          payload,
-        );
-        return json({ ok: true, code, expiresAt: expires, expiresIn: Math.round(PAIR_TTL_MS / 1000) }, 200);
-      }
-      return json({ ok: false, error: "could not allocate code" }, 503);
+      // 同じ idHash（＝同じコード）が残っていれば上書きする。コードはクライアントが
+      // 衝突しないように作り直すので、ここは念のための置き換え。
+      sql.exec(
+        "INSERT INTO pairs (hash, at, expires, payload) VALUES (?, ?, ?, ?) " +
+          "ON CONFLICT(hash) DO UPDATE SET at = excluded.at, expires = excluded.expires, payload = excluded.payload",
+        idHash,
+        now,
+        expires,
+        payload,
+      );
+      return json({ ok: true, expiresAt: expires, expiresIn: Math.round(PAIR_TTL_MS / 1000) }, 200);
     }
 
     if (request.method === "POST" && url.pathname === "/pair/claim") {
@@ -183,10 +174,10 @@ export class PairBox implements DurableObject {
         return json({ ok: false, error: "invalid json", reason: "bad_request" }, 400);
       }
 
-      const code = typeof data.code === "string" ? data.code.trim().toUpperCase() : "";
+      const idHash = typeof data.idHash === "string" ? data.idHash.trim().toLowerCase() : "";
       const ip = typeof data.ip === "string" ? data.ip.slice(0, 64) : "";
-      if (!/^[A-HJ-NP-Z2-9]{8}$/.test(code) || !ip) {
-        return json({ ok: false, error: "code required", reason: "bad_request" }, 400);
+      if (!ID_HASH_PATTERN.test(idHash) || !ip) {
+        return json({ ok: false, error: "idHash required", reason: "bad_request" }, 400);
       }
 
       this.purge(sql, now);
@@ -196,8 +187,7 @@ export class PairBox implements DurableObject {
         return lockedResponse(guard.locked - now);
       }
 
-      const hash = await sha256Hex(code);
-      const rows = [...sql.exec("SELECT payload, expires FROM pairs WHERE hash = ?", hash)];
+      const rows = [...sql.exec("SELECT payload, expires FROM pairs WHERE hash = ?", idHash)];
       if (!rows.length) {
         const wait = this.recordFailure(sql, ip, now);
         return wait ? lockedResponse(wait * 1000) : json({ ok: false, reason: "not_found" }, 404);
@@ -205,7 +195,7 @@ export class PairBox implements DurableObject {
 
       const row = rows[0] as unknown as PairRow;
       // 読み取りと削除の間に await を挟まない（DO は 1 リクエストずつ処理するので 1 回限りが守られる）
-      sql.exec("DELETE FROM pairs WHERE hash = ?", hash);
+      sql.exec("DELETE FROM pairs WHERE hash = ?", idHash);
       sql.exec("DELETE FROM pair_guard WHERE ip = ?", ip);
 
       if (Number(row.expires) <= now) {

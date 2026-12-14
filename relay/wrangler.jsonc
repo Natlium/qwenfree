@@ -7,7 +7,7 @@
   "main": "src/index.ts",
   "compatibility_date": "2025-04-01",
 
-  // ルームごとの Durable Object（SQLite ストレージ版）と、フィードバックの保存先
+  // ルームごとの Durable Object（SQLite ストレージ版）と、フィードバック・ペアリング・レート制限の保存先
   "durable_objects": {
     "bindings": [
       {
@@ -21,6 +21,10 @@
       {
         "name": "PAIR_BOX",
         "class_name": "PairBox"
+      },
+      {
+        "name": "RATE_BOX",
+        "class_name": "RateBox"
       }
     ]
   },
@@ -37,6 +41,10 @@
     {
       "tag": "v3",
       "new_sqlite_classes": ["PairBox"]
+    },
+    {
+      "tag": "v4",
+      "new_sqlite_classes": ["RateBox"]
     }
   ],
 

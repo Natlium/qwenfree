@@ -1,4 +1,4 @@
-# QwenFree Web（v6.4）
+# QwenFree Web（v6.5）
 
 黒基調の AI チャットアプリ。Cloudflare Worker `room-chat` として配信する静的サイト＋
 軽量の Worker スクリプトで、中継 API は別 Worker `qwenfree-relay`（`../qwenfree-relay`）。
@@ -6,7 +6,7 @@
 - 公開URL: <https://room-chat.natlium0000.workers.dev>
 - 中継 API: <https://qwenfree-relay.natlium0000.workers.dev>（`/v1`、既定）
 - 既定モデル: `nvidia/nemotron-3-ultra-550b-a55b`
-- 表記バージョン: **v6.4**（設定画面の「このアプリ」に表示）
+- 表記バージョン: **v6.5**（設定画面の「このアプリ」に表示）
 
 ## 構成
 
@@ -22,6 +22,24 @@
 
 `node_modules` は `/workspace/cloudflare-room-chat/node_modules` へのシンボリックリンク
 （wrangler 4.173.1 を共用）。リポジトリには含めない。
+
+## v6.5 の変更（2026-12-14）— セキュリティ強化
+
+1. **ペアリングのクライアント側 E2E 暗号化（完全ゼロ知識化）**: 8 文字コードは
+   `crypto.getRandomValues` でブラウザが生成し（`A-HJ-NP-Z2-9` の 32 文字 × 8 桁、`& 31` で偏りなし）、
+   `idHash = SHA-256("qwenfree-pair-id:" + code)` と AES-GCM 256bit 鍵（`SHA-256("qwenfree-pair-key:" + code)`）を
+   端末内で導出。設定＋メモリの JSON を AES-GCM（ランダム 12byte IV）で暗号化し、中継へは
+   `{ idHash, iv, ciphertext }` だけを送ります。受け取り側は同じコードから同じ鍵を作って復号し、
+   復号した設定は従来どおり項目ごとに検証してから `S` へ入れます（復号できなければエラー）。
+2. **アーティファクト隔離の徹底**: `hello` への返事で、ルームのゲームではない通常のアーティファクトには
+   `inRoom:false, me:"", roomCode:"", state:null, members:[], hasState:false` を返し、部屋情報を渡しません。
+   部屋の `state` / `members` / `me` が届くのはルームのゲーム iframe だけです。
+3. **共有ゲームの安全化**: ルームで `share_game` を受けたとき、**共有した本人以外**の画面では
+   自動展開せず、確認バナー「〇〇さんがゲームを共有しました。[開く] [閉じる]」を出します。
+   「開く」を押してからサンドボックスを読み込みます（「閉じる」を選んでもバーから後で開けます）。
+4. **サンドボックスの CSP を強化**: `img-src` / `media-src` を `data: blob:` だけに絞り、
+   外部 URL の画像を使った情報漏えい（画像ビーコン）経路を断ちました。SVG（data:）・canvas・Blob は従来どおり動きます。
+5. `APP_VERSION = "6.5"`。
 
 ## v6.4 の変更（2026-12-14）— マルチチャット改修・時間/天気/ニュース/タイマー・生成カード・お気に入り
 

@@ -689,6 +689,15 @@ header .logo .free { color: #93a5e8; }
   border-top: 1px solid #1f1f1f; background: #060606;
 }
 .room-game[hidden], .room-game-bar[hidden] { display: none; }
+/* v6.5: 他のメンバーが共有したゲームの確認バナー（開くまで展開しない） */
+.game-share-banner {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 9px 14px; background: #0d0d14; color: #c9d8ff;
+  font-size: 12.5px; line-height: 1.5; border-bottom: 1px solid #1e2a44;
+}
+.game-share-banner[hidden] { display: none; }
+.game-share-text { flex: 1 1 170px; }
+.game-share-actions { display: flex; gap: 6px; flex: none; }
 .rg-head {
   display: flex; align-items: center; gap: 8px;
   padding: 6px 12px; background: #0d0d0d; border-bottom: 1px solid #1f1f1f;

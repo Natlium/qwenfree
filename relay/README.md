@@ -21,8 +21,27 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET | `/room/:code/game[?since=N&sv=V]` | `{ game, stateVersion, state?, events, lastSeq, members }`（`sv` が現行版と同じなら `state` は省く。`?code=1` でゲームの HTML も返す） |
 | POST | `/room/:code/game` | `{ action }`: `share_game` `{id,title,code,host}` / `set_state` `{state}` / `send_event` `{payload,from}` / `clear_game` |
 | POST | `/feedback` | フィードバックの保存。`{ kind: bug\|request\|ui\|model, body, context? }` → `{ ok, id, count }`（Durable Object `FeedbackBox`） |
-| POST | `/pair/create` | 設定ペアリングのコード発行。`{ settings, memories?, version? }` → `{ ok, code, expiresAt, expiresIn, settingsCount, memoryCount }`（Durable Object `PairBox`。ペイロード 24KB まで） |
-| POST | `/pair/claim` | コードの引き換え。`{ code }` → `{ ok, settings, memories, version }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+| POST | `/pair/create` | 設定ペアリングの預かり。`{ idHash, iv, ciphertext }` → `{ ok, expiresAt, expiresIn }`（Durable Object `PairBox`。暗号文 40KB まで）。平文の `settings` / `memories` / `code` は **400 で拒否** |
+| POST | `/pair/claim` | 暗号文の引き換え。`{ idHash }` → `{ ok, iv, ciphertext, expiresAt }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+
+## v6.5 の変更（2026-12-14）— ゼロ知識ペアリング・レート制限の DO 集約
+
+- **ペアリングを完全ゼロ知識化**: 8 文字コードも暗号鍵もクライアント（ブラウザ）が作ります。
+  `idHash = SHA-256("qwenfree-pair-id:" + code)`、暗号鍵 = `SHA-256("qwenfree-pair-key:" + code)` から導出した
+  AES-GCM 256bit 鍵。設定＋メモリの JSON を AES-GCM（ランダム 12byte IV）で暗号化し、
+  `/pair/create` には `{ idHash, iv, ciphertext }` だけが届きます。サーバーはコード文字列・暗号鍵・平文を
+  **受け取らず、保存もしません**。`PairBox` は `idHash` をキーに暗号文だけを 5 分・1 回限りで預かり、
+  `/pair/claim` は同じ暗号文を返して即削除します（復号は受け取った端末の鍵）。
+  平文らしき項目（`settings` / `memories` / `code`）を含むリクエストは 400、ボディ 64KB・暗号文 44K 文字まで。
+  同じ IP の 5 回失敗で 10 分ロック（IP はハッシュのみ）は従来どおりです。
+- **レート制限を Durable Object に集約**: メモリ上の `Map`（Worker インスタンス単位で、拠点をまたぐと
+  実効値が何倍にもなる）をやめ、新規 DO **`RateBox`**（SQLite、migration `v4`）に
+  `(scope, ip ハッシュ)` の固定窓カウンタを持たせました。Cloudflare の複数エッジ拠点・複数インスタンスを
+  またいでも同じ 1 つのカウンタで数えるので、`/v1/chat/completions` 20/分・`/v1/models` 60/分・
+  `/search` 20/分・`/weather` 20/分・`/news` 15/分・`/feedback` 6/分・`/pair/create` 10/分・
+  `/pair/claim` 15/分・ルーム書き込み 120/分・ゲーム書き込み 240/分 が拠点によらず厳格に効きます。
+  DO が一時的に使えないときだけ、控えめなローカル制限にフォールバックします。
+- `max_tokens: 32768` の方針（v6.2）はそのまま維持しています。
 
 ## v6.4 の変更（2026-12-14）— 天気・ニュース・生成中の本文共有
 
@@ -69,9 +88,11 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 - 上流 URL はコード上で固定（リクエスト入力から URL を受け付けない = SSRF 防止）。
 - 認証: クライアントの `Authorization: Bearer ...` があればそれを、無ければ Worker シークレット
   `NVIDIA_API_KEY` を上流へ送る。
-- IP（`CF-Connecting-IP`）単位のレート制限: `/v1/chat/completions` 20/分、`/v1/models` 60/分、
-  `/search` 20/分、`/weather` 20/分、`/news` 15/分、ルーム書き込み 120/分、ルームゲームの書き込み 240/分
-  （さらに DO 側でメッセージ 30/分/部屋/IP）。ゲームの GET 同期は数えない。
+- IP（`CF-Connecting-IP`）単位のレート制限は **Durable Object `RateBox`** に集約（v6.5）:
+  `/v1/chat/completions` 20/分、`/v1/models` 60/分、`/search` 20/分、`/weather` 20/分、`/news` 15/分、
+  `/feedback` 6/分、`/pair/create` 10/分、`/pair/claim` 15/分、ルーム書き込み 120/分、
+  ルームゲームの書き込み 240/分（さらに DO 側でメッセージ 30/分/部屋/IP）。ゲームの GET 同期は数えない。
+  IP は SHA-256 の先頭 32 文字で数え、アドレスそのものは保存しない。
 - `/search`: クエリは制御文字を除いて整形し 1〜200 文字（超過 400）。上流は固定で
   DuckDuckGo HTML（`https://html.duckduckgo.com/html/`）→ Wikipedia 検索 API（ja/en）→
   DuckDuckGo Instant Answer の順（DuckDuckGo と Wikipedia は並行取得し、結果のあった方を採用）。

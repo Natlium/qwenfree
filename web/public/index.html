@@ -69,6 +69,13 @@
     </div>
     <iframe id="room-game-frame" class="rg-frame" src="/artifact-sandbox.html" sandbox="allow-scripts allow-forms allow-modals" title="ルームゲーム"></iframe>
   </section>
+  <div class="game-share-banner" id="room-game-share" hidden>
+    <span class="game-share-text" id="room-game-share-text"></span>
+    <span class="game-share-actions">
+      <button type="button" class="btn small" id="room-game-share-open">開く</button>
+      <button type="button" class="btn small" id="room-game-share-close">閉じる</button>
+    </span>
+  </div>
   <div class="room-game-bar" id="room-game-bar" hidden>
     <button type="button" class="btn" id="room-game-reopen">
       <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 8h9a4.5 4.5 0 0 1 4.4 3.6l.7 4a3 3 0 0 1-5.2 2.5L14.6 16H9.4l-1.8 2.1a3 3 0 0 1-5.2-2.5l.7-4A4.5 4.5 0 0 1 7.5 8z" /><path d="M8.6 12.6h2.2M9.7 11.5v2.2" /></svg><span id="room-game-reopen-label">ゲームを開く</span>
@@ -214,7 +221,7 @@
           <button type="button" class="btn" id="pair-discard">閉じる</button>
         </div>
       </div>
-      <p class="note" id="pair-issue-note">有効期限は5分で、1回だけ使えます。コードを知っている人はこの端末の設定（APIキーを含む）を受け取れるので、人に見せないでください。</p>
+      <p class="note" id="pair-issue-note">有効期限は5分で、1回だけ使えます。設定はこの端末の中で暗号化してから預けるので、中継サーバーはコードも設定の中身も読めません。それでも、コードを知っている人はこの端末の設定（APIキーを含む）を受け取れるので、人に見せないでください。</p>
     </div>
 
     <h3 class="sec">生成</h3>

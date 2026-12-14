@@ -31,6 +31,9 @@ const APP_CSP = [
  * の中だけで読み込まれ、document.write でアーティファクト本体を描画する。
  * アプリ本体と違い、生成コードのインライン script / style を実行する必要があるため
  * インラインだけを許可し、ネットワーク（connect-src）とオブジェクト埋め込みは禁止する。
+ * v6.5: img-src / media-src は data: と blob: だけに絞った。アーティファクトから
+ * 外部 URL の画像・動画を読むと、URL に情報を載せた「画像ビーコン」で外へ漏らせて
+ * しまうため。SVG（data:）、canvas、Blob（fetch なしで生成したもの）は従来どおり動く。
  * 親ページが frame-ancestors で守られているので、このページを外部サイトに埋め込ませない
  * よう frame-ancestors も自オリジン（room-chat）に限定する。
  */
@@ -38,8 +41,8 @@ const SANDBOX_CSP = [
   "default-src 'none'",
   "script-src 'unsafe-inline'",
   "style-src 'unsafe-inline'",
-  "img-src data: https:",
-  "media-src data: https:",
+  "img-src data: blob:",
+  "media-src data: blob:",
   "font-src data:",
   "connect-src 'none'",
   "object-src 'none'",

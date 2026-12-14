@@ -8,7 +8,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const APP_VERSION = "6.4";
+  const APP_VERSION = "6.5";
   /* 「最大生成トークン」が無制限（0）のときに送る max_tokens。
      以前は 0 のとき max_tokens を一切送らず、NVIDIA NIM 側のモデル既定上限（小さい値）に当たって
      思考だけで使い切られ、GLM / MiniMax / Mistral でアーティファクトが切れていた。
@@ -3827,11 +3827,19 @@
 
   /* ---------------------------------------------------------------- 端末ペアリング */
   /* Web（または別の端末）で発行した 8 文字のコードで、設定 S とメモリを引き継ぐ。
-     実体は中継 Worker の /pair/create と /pair/claim（PAIR_BOX に 5 分だけ預ける）。
+     v6.5: 完全ゼロ知識。コードも暗号鍵もこのブラウザの中で作り、
+       - サーバー保管用の ID ハッシュ: SHA-256("qwenfree-pair-id:" + code)
+       - 暗号鍵: SHA-256("qwenfree-pair-key:" + code) から AES-GCM 256bit
+     設定＋メモリの JSON を AES-GCM（ランダム 12byte IV）で暗号化し、
+     中継 Worker には { idHash, iv, ciphertext } だけを送る。サーバーはコードも
+     鍵も平文も見ない・保存しない（5 分・1 回だけの預かり所）。
      - コードは 32 文字（I/O/0/1 を除く）× 8 桁、1 回だけ、有効期限 5 分
      - 受け取った設定は信用せず、項目ごとに型・範囲を確かめてから S に入れる */
   const PAIR_CODE_RE = /^[A-HJ-NP-Z2-9]{8}$/;
+  const PAIR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const PAIR_TTL_MS = 5 * 60 * 1000;
+  /** 暗号化する前の平文 JSON の上限（中継 Worker の暗号文上限に収まる大きさ） */
+  const PAIR_MAX_PLAIN_BYTES = 24 * 1024;
   let pairBusy = false;
   let pairTimer = null;
   let pairBannerClosed = false;
@@ -3881,6 +3889,73 @@
     return "通信できませんでした（HTTP " + status + "）。中継サーバーに接続できるか確認してください。";
   }
 
+  /* --- 暗号化まわり（Web Crypto） --- */
+
+  function pairCryptoReady() {
+    return !!(window.crypto && window.crypto.subtle && window.TextEncoder && window.btoa);
+  }
+
+  function bytesToBase64(bytes) {
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function base64ToBytes(text) {
+    const bin = atob(text);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  async function pairSha256(text) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return new Uint8Array(digest);
+  }
+
+  function bytesToHex(bytes) {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 1) out += bytes[i].toString(16).padStart(2, "0");
+    return out;
+  }
+
+  /** コードからサーバー保管用の ID ハッシュ（SHA-256 の 16 進 64 文字）を導出する */
+  async function pairDeriveIdHash(code) {
+    return bytesToHex(await pairSha256("qwenfree-pair-id:" + code));
+  }
+
+  /** コードから AES-GCM 256bit の鍵を導出する（サーバーには送らない） */
+  async function pairDeriveKey(code) {
+    const raw = await pairSha256("qwenfree-pair-key:" + code);
+    return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  }
+
+  /** 8 文字のコードを作る（32 文字 × 8 桁、crypto の各バイトを & 31 で使うので偏りなし） */
+  function newPairCode() {
+    const bytes = crypto.getRandomValues(new Uint8Array(8));
+    let out = "";
+    for (let i = 0; i < 8; i += 1) out += PAIR_ALPHABET[bytes[i] & 31];
+    return out;
+  }
+
+  /** 設定 JSON を AES-GCM で暗号化する（IV は毎回ランダム 12byte） */
+  async function pairSeal(code, data) {
+    const key = await pairDeriveKey(code);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const plaintext = new TextEncoder().encode(JSON.stringify(data));
+    const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv: iv }, key, plaintext);
+    return { iv: bytesToBase64(iv), ciphertext: bytesToBase64(new Uint8Array(sealed)) };
+  }
+
+  /** 受け取った暗号文を、入力されたコードから導出した鍵で復号する */
+  async function pairOpen(code, ivText, cipherText) {
+    const key = await pairDeriveKey(code);
+    const iv = base64ToBytes(String(ivText || ""));
+    const body = base64ToBytes(String(cipherText || ""));
+    const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: iv }, key, body);
+    return JSON.parse(new TextDecoder().decode(plain));
+  }
+
   /* 発行したコードの表示と残り時間 */
   function showPairCode(code, ttlMs) {
     const box = $("pair-code-box");
@@ -3920,34 +3995,56 @@
     $("pair-code").textContent = "";
   }
 
-  /** 発行: この端末の設定（とメモリ）を預けてコードを受け取る */
+  /** 発行: この端末でコードを作り、設定（とメモリ）を暗号化して預ける */
   async function issuePairCode() {
     if (pairBusy) return;
+    if (!pairCryptoReady()) {
+      setPairStatus(
+        "pair-issue-status",
+        "この環境では暗号化を使えません（https で開いてください）。",
+        "err",
+      );
+      return;
+    }
     const includeMemory = !!($("pair-include-memory") && $("pair-include-memory").checked);
-    const body = {
+    const data = {
       version: APP_VERSION,
       settings: Object.assign({}, S),
       memories: includeMemory ? memories.slice(0, 100) : [],
+      at: Date.now(),
     };
+    const plainBytes = new TextEncoder().encode(JSON.stringify(data)).byteLength;
+    if (plainBytes > PAIR_MAX_PLAIN_BYTES) {
+      setPairStatus(
+        "pair-issue-status",
+        "引き継ぐ設定が大きすぎます（24KB まで）。「メモリも一緒に渡す」を切って試してください。",
+        "err",
+      );
+      return;
+    }
     pairBusy = true;
     $("pair-create").disabled = true;
-    setPairStatus("pair-issue-status", "コードを発行しています…");
+    setPairStatus("pair-issue-status", "コードを作って暗号化しています…");
     try {
+      const code = newPairCode();
+      const idHash = await pairDeriveIdHash(code);
+      const sealed = await pairSeal(code, data);
       const res = await fetch(RELAY_BASE + "/pair/create", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ idHash: idHash, iv: sealed.iv, ciphertext: sealed.ciphertext }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data || !data.ok || typeof data.code !== "string") {
-        throw new Error(pairErrorMessage(data, res.status));
+      const reply = await res.json().catch(() => ({}));
+      if (!res.ok || !reply || !reply.ok) {
+        throw new Error(pairErrorMessage(reply, res.status));
       }
-      const ttl = Math.max(30, Math.min(600, Number(data.expiresIn) || 300)) * 1000 || PAIR_TTL_MS;
-      showPairCode(data.code, ttl);
-      const memCount = Number(data.memoryCount) || 0;
+      const ttl = Math.max(30, Math.min(600, Number(reply.expiresIn) || 300)) * 1000 || PAIR_TTL_MS;
+      showPairCode(code, ttl);
+      const memCount = includeMemory ? data.memories.length : 0;
       setPairStatus(
         "pair-issue-status",
-        "発行しました" + (memCount ? "（メモリ " + memCount + " 件も含む）" : "") + "。5分以内に新しい端末で入力してください。",
+        "発行しました" + (memCount ? "（メモリ " + memCount + " 件も含む）" : "") +
+          "。5分以内に新しい端末で入力してください。中身はこの端末で暗号化済みで、サーバーは読めません。",
         "ok",
       );
     } catch (e) {
@@ -4051,9 +4148,17 @@
     return added;
   }
 
-  /** 受け取り: コードを引き換えて設定を反映する */
+  /** 受け取り: コードからハッシュを作って引き換え、復号して設定を反映する */
   async function claimPairCode() {
     if (pairBusy) return;
+    if (!pairCryptoReady()) {
+      setPairStatus(
+        "pair-claim-status",
+        "この環境では復号を使えません（https で開いてください）。",
+        "err",
+      );
+      return;
+    }
     const input = $("pair-code-input");
     const code = String(input.value || "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
     if (!PAIR_CODE_RE.test(code)) {
@@ -4064,17 +4169,27 @@
     $("pair-claim").disabled = true;
     setPairStatus("pair-claim-status", "読み込んでいます…");
     try {
+      const idHash = await pairDeriveIdHash(code);
       const res = await fetch(RELAY_BASE + "/pair/claim", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ code }),
+        body: JSON.stringify({ idHash: idHash }),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data || !data.ok) {
-        throw new Error(pairErrorMessage(data, res.status));
+      const reply = await res.json().catch(() => ({}));
+      if (!res.ok || !reply || !reply.ok) {
+        throw new Error(pairErrorMessage(reply, res.status));
       }
-      const applied = applyImportedSettings(data.settings);
-      const addedMem = mergeImportedMemories(data.memories);
+      let decoded = null;
+      try {
+        decoded = await pairOpen(code, reply.iv, reply.ciphertext);
+      } catch (e) {
+        decoded = null;
+      }
+      if (!decoded || typeof decoded !== "object") {
+        throw new Error("設定を復号できませんでした。コードをもう一度確認してください。");
+      }
+      const applied = applyImportedSettings(decoded.settings);
+      const addedMem = mergeImportedMemories(decoded.memories);
       saveSettings();
       syncSettings();
       syncOps();
@@ -4404,6 +4519,8 @@
   let rgCodeFetching = false;
   let rgHelloKey = ""; // hello を返した（＝読み込みが終わった）ゲームのキー
   let pendingArtifactShare = "";
+  /** 他のメンバーが共有したゲームを、まだ本人が「開く」を押していない状態 */
+  let gamePendingConfirm = false;
 
   const RG_MAX_CODE_BYTES = 200 * 1024;
   const RG_MAX_STATE_BYTES = 64 * 1024;
@@ -4535,11 +4652,48 @@
     $("room-game-panel").hidden = true;
     $("room-game-panel").classList.remove("expanded");
     $("room-game-bar").hidden = true;
+    const shareAsk = $("room-game-share");
+    if (shareAsk) shareAsk.hidden = true;
+    gamePendingConfirm = false;
     stopGameFastPoll();
     const frame = rgFrameEl();
     if (frame) {
       frame.dataset.key = "";
       frame.src = SANDBOX_PAGE;
+    }
+  }
+
+  /** 他のメンバーが共有したゲーム: 開くかどうかを本人に聞く（自動展開しない） */
+  function showGameShareConfirm(g) {
+    gamePendingConfirm = true;
+    roomGameShown = false;
+    $("room-game-panel").hidden = true;
+    $("room-game-bar").hidden = true;
+    const banner = $("room-game-share");
+    const label = $("room-game-share-text");
+    if (label) {
+      label.textContent = (g.host || "メンバー") + " さんがゲームを共有しました。";
+    }
+    if (banner) banner.hidden = false;
+  }
+
+  /** 共有されたゲームを開く（本人の承認後） */
+  function acceptGameShare() {
+    gamePendingConfirm = false;
+    const banner = $("room-game-share");
+    if (banner) banner.hidden = true;
+    if (!roomGame) return;
+    openRoomGame();
+  }
+
+  /** 共有されたゲームを開かない（部屋のゲームとしては残る） */
+  function dismissGameShare() {
+    gamePendingConfirm = false;
+    const banner = $("room-game-share");
+    if (banner) banner.hidden = true;
+    if (roomGame) {
+      $("room-game-bar").hidden = false;
+      $("room-game-reopen-label").textContent = "ゲームを開く: " + (roomGame.title || "ルームゲーム");
     }
   }
 
@@ -4626,7 +4780,9 @@
     const members = Array.isArray(data.members) ? data.members.map(String).slice(0, 64) : roomGameMembers;
 
     if (!roomGame) {
-      // 誰かが共有したゲームが届いた: 全員の画面に自動で開く
+      // 誰かが共有したゲームが届いた。
+      // v6.5: 共有した本人の画面だけ開き、他のメンバーには確認バナーを出して
+      //       自分で「開く」を押してもらうまでサンドボックスを開かない。
       roomGame = g;
       roomGameCode = "";
       roomGameState = "state" in data ? data.state : null;
@@ -4634,13 +4790,17 @@
       roomGameLastSeq = Number(data.lastSeq) || 0;
       roomGameMembers = members;
       roomGameDelivered.clear();
-      openRoomGame();
-      if (g.host !== roomName) showRoomNotice(g.host + " がゲームを共有しました");
+      if (g.host === roomName) {
+        openRoomGame();
+      } else {
+        showGameShareConfirm(g);
+      }
       return;
     }
 
     if (rgKeyOf(g) !== rgKeyOf(roomGame)) {
-      // 別のゲームに差し替えられた
+      // 別のゲームに差し替えられた（v6.5: 他のメンバーには確認バナー）
+      const wasShown = roomGameShown;
       roomGame = g;
       roomGameCode = "";
       roomGameState = "state" in data ? data.state : null;
@@ -4648,8 +4808,15 @@
       roomGameLastSeq = Number(data.lastSeq) || 0;
       roomGameMembers = members;
       roomGameDelivered.clear();
-      openRoomGame();
-      showRoomNotice(g.host + " が新しいゲームを共有しました");
+      if (g.host === roomName) {
+        openRoomGame();
+      } else if (wasShown) {
+        // 開いていたゲームが差し替えられたときは、そのまま開き直す
+        openRoomGame();
+        showRoomNotice(g.host + " が新しいゲームを共有しました");
+      } else {
+        showGameShareConfirm(g);
+      }
       return;
     }
 
@@ -4710,13 +4877,28 @@
       return;
     }
 
-    // ルームの文脈（どのアーティファクトにも返すが、inRoom はルームのゲームだけ true）
+    // ルームの文脈。v6.5: 部屋の情報（state / members / me / roomCode）は、
+    // ルームのゲーム iframe にだけ返す。通常のアーティファクトには何も渡さない。
     if (call === "hello") {
+      if (!isGameFrame) {
+        rgPostToGame(source, {
+          type: "qwenroom:hello",
+          inRoom: false,
+          me: "",
+          roomCode: "",
+          stateVersion: 0,
+          hasState: false,
+          state: null,
+          members: [],
+          lastSeq: 0,
+        });
+        return;
+      }
       rgPostToGame(source, {
         type: "qwenroom:hello",
-        inRoom: isGameFrame,
+        inRoom: true,
         me: roomName,
-        roomCode: isGameFrame ? roomCode : "",
+        roomCode: roomCode,
         stateVersion: roomGameStateVersion,
         hasState: roomGameState !== null,
         state: roomGameState,
@@ -4845,6 +5027,9 @@
       $("rg-expand").textContent = panel.classList.contains("expanded") ? "戻す" : "全画面";
     });
     $("room-game-reopen").addEventListener("click", () => openRoomGame());
+    // v6.5: 他のメンバーが共有したゲームは、「開く」を押してから開く
+    $("room-game-share-open").addEventListener("click", acceptGameShare);
+    $("room-game-share-close").addEventListener("click", dismissGameShare);
   }
 
   /* ---------------------------------------------------------------- UI 部品 */
