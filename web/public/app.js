@@ -9,6 +9,9 @@
   const $ = (id) => document.getElementById(id);
 
   const APP_VERSION = "6.1";
+  /* アーティファクト（とゲーム）を動かすサンドボックス文書。
+     配信版は /artifact-sandbox.html、単一HTML版は blob URL を window.QF_SANDBOX_URL で渡す。 */
+  const SANDBOX_PAGE = (typeof window !== "undefined" && window.QF_SANDBOX_URL) || "/artifact-sandbox.html";
   const RELAY_BASE = "https://qwenfree-relay.natlium0000.workers.dev";
   const DEFAULT_API_URL = RELAY_BASE + "/v1";
   const DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b";
@@ -18,8 +21,18 @@
   const AUTO_VISION = "nvidia/nemotron-3.5-super-vl-120b-a12b";
   /* 速い予備（既定モデルが開始できないときの最後の候補） */
   const AUTO_FAST = "minimaxai/minimax-m3.1-flash";
-  /* 上流で 404 になるモデル（一覧には出るが使えない）。自動選択では絶対に選ばない */
-  const AUTO_BLOCKED = ["moonshotai/kimi-k3.1-pro"];
+  /* 一覧には出るのに、この NVIDIA アカウントでは呼べないモデル（404 / 停止中）。
+     2026-12-14 に実際に /v1/chat/completions を叩いて確認した。自動選択では絶対に選ばない
+     （手で選んだ場合も humanApiError で「別のモデルを選んでください」と案内する）。 */
+  const AUTO_BLOCKED = [
+    "moonshotai/kimi-k3.1-pro",
+    "google/gemma-3-12b-it",
+    "google/gemma-3-4b-it",
+    "nvidia/cosmos-reason2-8b",
+    "nvidia/nemotron-3.5-bolt-e4b",
+    "bigcode/starcoder2-15b",
+    "perplexity-ai/pplx-decider-v1.3",
+  ];
   const AUTO_FALLBACKS = [DEFAULT_MODEL, AUTO_FAST];
   const LS_SETTINGS = "qwenfree-v6-settings-v1";
   const LS_THREADS = "qwenfree-v6-threads-v1";
@@ -819,19 +832,33 @@
       "</span>";
   }
 
-  function renderArtifact(kind, title, code) {
+  /* SVG を <img src="data:image/svg+xml,…"> で描くには名前空間の宣言が要る。
+     これが無い SVG はブラウザが何も描かない（モデルはよく xmlns を省く）。 */
+  function svgWithXmlns(src) {
+    const code = String(src == null ? "" : src);
+    if (!/<svg[\s>]/i.test(code)) return code;
+    if (/xmlns\s*=\s*["']https?:\/\/www\.w3\.org\/2000\/svg["']/i.test(code)) return code;
+    return code.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+
+  /* opts.truncated: モデルの出力が閉じフェンスの前で切れた（見た目が崩れる原因を画面に出す） */
+  function renderArtifact(kind, title, code, opts) {
+    const o = opts || {};
     const id = "artifact-" + (++artifactSeq);
-    artifactCodes.set(id, code);
+    const isSvg = kind === "svg";
+    const src = isSvg ? svgWithXmlns(code) : String(code == null ? "" : code);
+    artifactCodes.set(id, src);
     const name = esc(title || "アーティファクト");
-    if (kind === "svg") {
-      const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(code);
-      return '<div class="artifact" data-art-key="' + id + '">' +
-        '<div class="artifact-head"><span class="artifact-title">' + name + "</span>" + artifactButtons(false) + "</div>" +
-        '<div class="artifact-body"><img class="svg-art" alt="" src="' + uri + '"/></div></div>';
+    const note = o.truncated ? '<span class="artifact-note">（出力が途中で切れています）</span>' : "";
+    if (isSvg) {
+      const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(src);
+      return '<div class="artifact" data-art-key="' + id + '" data-art-kind="svg" data-art-title="' + name + '">' +
+        '<div class="artifact-head"><span class="artifact-title">' + name + note + "</span>" + artifactButtons(false) + "</div>" +
+        '<div class="artifact-body"><img class="svg-art" alt="' + name + '" src="' + uri + '"/></div></div>';
     }
-    return '<div class="artifact" data-art-key="' + id + '">' +
-      '<div class="artifact-head"><span class="artifact-title">' + name + "</span>" + artifactButtons(true) + "</div>" +
-      '<iframe class="artifact-frame" data-art-key="' + id + '" title="' + name + '" src="/artifact-sandbox.html" sandbox="allow-scripts allow-forms allow-modals"></iframe>' +
+    return '<div class="artifact" data-art-key="' + id + '" data-art-kind="html" data-art-title="' + name + '">' +
+      '<div class="artifact-head"><span class="artifact-title">' + name + note + "</span>" + artifactButtons(true) + "</div>" +
+      '<iframe class="artifact-frame" data-art-key="' + id + '" title="' + name + '" src="' + SANDBOX_PAGE + '" sandbox="allow-scripts allow-forms allow-modals"></iframe>' +
       "</div>";
   }
 
@@ -868,7 +895,7 @@
     const code = artifactCodes.get(id) || "";
     const act = btn.dataset.art;
     if (act === "play") {
-      const title = (box.querySelector(".artifact-title") || {}).textContent || "ルームゲーム";
+      const title = box.dataset.artTitle || (box.querySelector(".artifact-title") || {}).textContent || "ルームゲーム";
       shareGameToRoom(id, title.trim(), code);
       return;
     }
@@ -898,30 +925,153 @@
     }
   }
 
-  function renderMarkdown(src, streaming) {
+  /* ---------------------------------------------------------------- フェンス走査 */
+  /*
+   * モデルの出力は「```artifact:html タイトル」から ```html・4連バッククォート・~~~・
+   * 大文字・タイトルの行送りまでばらつく。1本の正規表現で切り出すと、HTML の中に
+   * 現れた ``` でブロックが途中終了し、残りが本文として流れ出す。
+   * そのため行単位で走査し、開始と同じ文字・同じ長さ以上の「閉じ行」だけを終わりとする。
+   * アーティファクトだけは、本文が </html> / </svg> で終わる閉じ行を優先する
+   * （HTML の中の Markdown で早く閉じないため）。
+   */
+  const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/;
+  const FENCE_CLOSE = /^ {0,3}([`~]{3,})\s*$/;
+
+  function scanFences(src) {
+    const lines = String(src == null ? "" : src).replace(/\r\n?/g, "\n").split("\n");
+    const out = [];
+    let text = [];
+    const flush = () => { if (text.length) { out.push({ type: "text", text: text.join("\n") }); text = []; } };
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = lines[i].match(FENCE_OPEN);
+      /* 情報文字列にバッククォートが入る行は、フェンスではなく行内コードの可能性が高い */
+      if (!m || (m[1][0] === "`" && m[2].includes("`"))) { text.push(lines[i]); continue; }
+      const fence = m[1];
+      const info = m[2].trim();
+      const isArtifact = /^artifact([:\-_\s"]|$)/i.test(info);
+      let end = -1;
+      let firstClose = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const close = lines[j].match(FENCE_CLOSE);
+        if (!close || close[1][0] !== fence[0] || close[1].length < fence.length) continue;
+        if (firstClose < 0) firstClose = j;
+        if (isArtifact && /<\/(html|svg)>\s*$/i.test(lines.slice(i + 1, j).join("\n"))) { end = j; break; }
+      }
+      if (end < 0) end = firstClose;
+      flush();
+      out.push({
+        type: "fence",
+        info,
+        body: lines.slice(i + 1, end < 0 ? lines.length : end).join("\n"),
+        closed: end >= 0,
+      });
+      i = end < 0 ? lines.length : end;
+    }
+    flush();
+    return out;
+  }
+
+  /* フェンスの情報文字列（``` の後ろ）を分類する */
+  function classifyFence(info) {
+    const raw = String(info || "").trim();
+    const head = (raw.match(/^\S+/) || [""])[0];
+    let title = raw.slice(head.length).trim();
+    const word = head.toLowerCase().replace(/^["'`]+|["'`]+$/g, "");
+    const art = word.match(/^artifact(?:[:\-_]+([a-z0-9]*))?$/);
+    if (art) {
+      let kind = art[1] || "";
+      if (!kind) {
+        /* 「artifact: html タイトル」のように種類を空白で離した形 */
+        const bySpace = title.match(/^([A-Za-z0-9]+)\s*([\s\S]*)$/);
+        if (bySpace && /^(html?|xhtml|svg)$/i.test(bySpace[1])) { kind = bySpace[1].toLowerCase(); title = bySpace[2].trim(); }
+      }
+      return { type: "artifact", artifactKind: /^svg$/i.test(kind) ? "svg" : "html", title };
+    }
+    if (word === "chart") return { type: "chart", title };
+    if (word === "precision") return { type: "precision", title };
+    return { type: "code", lang: head, title };
+  }
+
+  /* 完全な HTML 文書か（`<div>` だけの断片はコードのまま見せたい） */
+  function looksLikeHtmlDoc(code) {
+    const s = String(code || "");
+    return /<!doctype\s+html/i.test(s) || /<html[\s>]/i.test(s) ||
+      (/<body[\s>]/i.test(s) && /<\/body>/i.test(s));
+  }
+  function looksLikeSvg(code) {
+    const s = String(code || "").trim();
+    return /^(<\?xml[^>]*>\s*)?<svg[\s>]/i.test(s) && /<\/svg>\s*$/i.test(s);
+  }
+  function titleFromHtml(code) {
+    const m = String(code || "").match(/<title[^>]*>([^<]{1,60})<\/title>/i);
+    return m ? m[1].trim() : "";
+  }
+  /* タイトルがコードブロックの1行目に書かれている形（```artifact:html の改行の次） */
+  function takeTitleLine(code) {
+    const lines = String(code || "").split("\n");
+    const first = (lines[0] || "").trim();
+    if (!first || first.startsWith("<") || first.length > 40 || lines.length < 2) return null;
+    const rest = lines.slice(1).join("\n");
+    if (!/^\s*</.test(rest)) return null;
+    return { title: first, rest };
+  }
+
+  /* 思考を本文に流すモデル（think タグを本文に書くタイプ）の下書きは画面に出さない */
+  function stripThinkTags(s) {
+    let t = String(s == null ? "" : s);
+    const re = /<(think|thinking|thought|reasoning)\s*>/i;
+    if (!re.test(t)) return t;
+    return t
+      .replace(/<(think|thinking|thought|reasoning)\s*>[\s\S]*?<\/\1\s*>/gi, "")
+      .replace(/<(think|thinking|thought|reasoning)\s*>[\s\S]*$/i, "")
+      .replace(/<\/?(think|thinking|thought|reasoning)\s*>/gi, "");
+  }
+
+  function renderMarkdown(src, streaming, opts) {
+    /* opts.asCode: 思考の過程のような「下書き」を描くとき、アーティファクトは作らずコードとして見せる */
+    const asCode = !!(opts && opts.asCode);
     const blocks = [];
     const hold = (html) => { blocks.push(html); return "\n\u0003" + (blocks.length - 1) + "\u0004\n"; };
-    let text = String(src || "");
-    text = text.replace(/```([^\n`]*)\n([\s\S]*?)(```|$)/g, (m, info, code, fence) => {
-      const lang = info.trim();
-      const closed = fence === "```";
-      if (streaming && !closed && (lang === "chart" || lang.startsWith("artifact"))) {
-        return hold('<div class="generating-placeholder">生成中…</div>');
+    let text = "";
+    for (const part of scanFences(stripThinkTags(src))) {
+      if (part.type === "text") { text += part.text; continue; }
+      const cls = classifyFence(part.info);
+      const code = part.body.replace(/\n$/, "");
+      if (!asCode && (cls.type === "artifact" || cls.type === "chart" || cls.type === "precision")) {
+        /* 生成中はブロックが育っている途中なので、途中の iframe は作らない
+           （毎チャンク作り直すと、完成したアーティファクトが何度も再読み込みされる） */
+        if (streaming) {
+          text += hold('<div class="generating-placeholder">' +
+            (cls.type === "precision" ? "選択肢を作成中…" : "生成中…") + "</div>");
+          continue;
+        }
+        if (cls.type === "chart") { text += hold(renderChart(code.trim())); continue; }
+        if (cls.type === "precision") { text += hold(renderPrecision(code.trim())); continue; }
+        let title = cls.title;
+        let body = code;
+        if (!title) {
+          const t = takeTitleLine(body);
+          if (t) { title = t.title; body = t.rest; }
+        }
+        if (!title && cls.artifactKind === "html") title = titleFromHtml(body);
+        text += hold(renderArtifact(cls.artifactKind, title, body, { truncated: !part.closed }));
+        continue;
       }
-      if (lang === "chart") return hold(renderChart(code.trim()));
-      if (lang === "precision") {
-        if (streaming && !closed) return hold('<div class="generating-placeholder">選択肢を作成中…</div>');
-        return hold(renderPrecision(code.trim()));
+      /* 通常のコードブロック。ただしモデルが ```html / ```svg で完全なファイルを出したときは、
+         アプリの指示（```artifact:html）を守らなかった場合の保険としてアーティファクトにする。 */
+      const lang = cls.lang || "";
+      if (!asCode && !streaming && /^(html?|xhtml)$/i.test(lang) && looksLikeHtmlDoc(code)) {
+        text += hold(renderArtifact("html", titleFromHtml(code), code, { truncated: !part.closed }));
+        continue;
       }
-      if (lang.startsWith("artifact")) {
-        const parts = lang.split(/\s+/);
-        const kind = (parts[0].split(":")[1] || "html").toLowerCase();
-        return hold(renderArtifact(kind === "svg" ? "svg" : "html", parts.slice(1).join(" "), code.replace(/\n$/, "")));
+      if (!asCode && !streaming && /^svg$/i.test(lang) && looksLikeSvg(code)) {
+        text += hold(renderArtifact("svg", titleFromHtml(code), code, { truncated: !part.closed }));
+        continue;
       }
       const head = '<div class="code-head"><span class="code-lang">' + esc(lang || "code") +
         '</span><button type="button" class="code-copy">コピー</button></div>';
-      return hold('<div class="code-wrap">' + head + '<pre class="code-block"><code>' + esc(code.replace(/\n$/, "")) + "</code></pre></div>");
-    });
+      text += hold('<div class="code-wrap">' + head + '<pre class="code-block"><code>' + esc(code) + "</code></pre></div>");
+    }
 
     const lines = text.split("\n");
     let out = "";
@@ -1114,7 +1264,7 @@
         if (finished) return;
         raw += chunk;
         chev.hidden = false;
-        textEl.innerHTML = renderMarkdown(raw, true);
+        textEl.innerHTML = renderMarkdown(raw, true, { asCode: true });
         if (thinkFollow) body.scrollTop = body.scrollHeight;
       },
       finish(seconds, stopped) {
@@ -1122,7 +1272,7 @@
         stopDots();
         wrap.classList.remove("live");
         wrap.classList.add("done");
-        if (raw) textEl.innerHTML = renderMarkdown(raw);
+        if (raw) textEl.innerHTML = renderMarkdown(raw, false, { asCode: true });
         label.textContent = stopped
           ? "停止しました"
           : raw
@@ -1158,6 +1308,35 @@
     return "HTTP " + res.status + (msg ? " " + msg : "");
   }
 
+  /** 上流の機械的なエラー文を、次にどうすればよいかが分かる日本語にする */
+  function humanApiError(e) {
+    const raw = String((e && e.message) || e || "");
+    const status = e && e.status;
+    if (/Not found for account/i.test(raw)) {
+      return "このモデルは今の接続では使えません（設定の「モデル」で別のモデルを選んでください）";
+    }
+    if (/404 page not found/i.test(raw) || (status === 404 && !/Function/i.test(raw))) {
+      return "接続先の URL が違う可能性があります（設定の「接続先」を確認してください）";
+    }
+    if (status === 404) {
+      return "このモデルは今の接続では使えません（設定の「モデル」で別のモデルを選んでください）";
+    }
+    if (/DEGRADED|cannot be invoked/i.test(raw)) {
+      return "このモデルは今は提供が止まっています（設定の「モデル」で別のモデルを選んでください）";
+    }
+    if (/router policy|length limit|context/i.test(raw) && status === 502) {
+      return "このモデルではこの内容を処理できませんでした（別のモデルか、短い依頼で試してください）";
+    }
+    if (status === 429) return "リクエストが多すぎます。少し待ってからもう一度試してください";
+    /* アカウントIDなどの内部情報を画面に出さない */
+    return raw
+      .replace(/\s*Function '[^']*'/g, "")
+      .replace(/\s*for account '[^']*'/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 240) || "接続に失敗しました";
+  }
+
   async function fetchModels() {
     if (apiFormat() === "openai") {
       const res = await fetch(openaiBase() + "/models", { headers: requestHeaders(false) });
@@ -1171,7 +1350,39 @@
     return (data.models || []).map((m) => m.name).filter(Boolean);
   }
 
+  /* 上流がデータを送らないまま返らないことがある（モデルの詰まり）。
+     新しいチャンクが一定時間届かなければ打ち切り、止まったことを伝える。 */
+  const STREAM_STALL_MS = 120000;
+
   async function streamChat(opts) {
+    const ctrl = new AbortController();
+    const userSignal = opts.signal;
+    let stalled = false;
+    let timer = null;
+    const bump = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { stalled = true; try { ctrl.abort(); } catch (e) {} }, STREAM_STALL_MS);
+    };
+    const onUserAbort = () => { try { ctrl.abort(); } catch (e) {} };
+    if (userSignal) {
+      if (userSignal.aborted) onUserAbort();
+      else userSignal.addEventListener("abort", onUserAbort);
+    }
+    bump();
+    try {
+      await streamChatRaw(Object.assign({}, opts, { signal: ctrl.signal, onProgress: bump }));
+    } catch (e) {
+      if (stalled && !(userSignal && userSignal.aborted)) {
+        throw new ApiError("応答が途中で止まりました（" + Math.round(STREAM_STALL_MS / 1000) + "秒新しいデータが届きませんでした）", 504);
+      }
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (userSignal) userSignal.removeEventListener("abort", onUserAbort);
+    }
+  }
+
+  async function streamChatRaw(opts) {
     const { model, messages, think, onThink, onContent, signal, disableThinking } = opts;
     const temperature = opts.temperature != null ? opts.temperature : S.temp;
     const maxTokens = opts.maxTokens != null ? opts.maxTokens : (S.predict > 0 ? S.predict : 0);
@@ -1242,6 +1453,7 @@
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (opts.onProgress) opts.onProgress();
       buf += decoder.decode(value, { stream: true });
       let idx;
       while ((idx = buf.indexOf("\n")) >= 0) {
@@ -1659,6 +1871,8 @@
       "あなたは「QwenFree」というAIアシスタントです。落ち着いた知的な日本語で、要点から答えてください。\n" +
       "Markdown（見出し・箇条書き・表・コードブロック）はアプリが描画します。コードは ```言語名 のコードブロックで書いてください。\n" +
       "動くWebページは ```artifact:html タイトル、SVGの図は ```artifact:svg タイトル のコードブロックに書くと、アプリ内でサンドボックス表示されます。\n" +
+      "アーティファクトは1つのコードブロックに1つだけ書き、閉じる ``` を必ず付けてください。本文の中に Markdown のコードブロック（```）を入れないでください。\n" +
+      "アーティファクトは1枚で完結させてください。外部のファイルは読み込めません（CDN・Tailwind・外部フォント・外部画像・fetch・import は使えません）。CSS と JavaScript はすべてその中に書いてください。\n" +
       "グラフは ```chart に {\"type\":\"bar|line|pie\",\"title\":\"題\",\"labels\":[...],\"data\":[...]} のJSONを書いてください。\n" +
       "画像は ![説明](https://…)、動画は [説明](https://…mp4) と書くと、アプリ内でタップ読み込みできます。\n" +
       "覚えてほしいと頼まれたときだけ、回答の最後に [[memory: 内容]] と書いてください（表示からは消えます）。\n" +
@@ -1868,7 +2082,9 @@
       tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)), false);
       if (roomMode) postPresence(false, { generating: false, status: "", thinking: "" });
       if (!contentText) {
-        addNoticeBubble("（回答が空でした）");
+        addNoticeBubble(thinkText
+          ? "（回答の本文が空でした。思考でトークンの上限に達した可能性があります。設定の「最大生成トークン」を増やすか、別のモデルを試してください）"
+          : "（回答が空でした）");
       } else {
         thread.messages.push({ role: "assistant", content: contentText, at: Date.now() });
         if (thread.messages.length > MAX_THREAD_MESSAGES) {
@@ -1910,7 +2126,14 @@
         }
         setStatus("停止しました", "");
       } else {
-        addNoticeBubble("エラー: " + (e && e.message ? e.message : String(e)));
+        /* 途中で切れた出力でも、そこまでに出たアーティファクトは描いておく（何も残さないと原因が分からない） */
+        if (contentText && bubble) {
+          bubble.innerHTML = renderMarkdown(contentText);
+          wireArtifacts(bubble);
+          const row = bubble.parentElement;
+          if (row) addRowCopy(row, () => contentText);
+        }
+        addNoticeBubble("エラー: " + humanApiError(e));
         setStatus("接続失敗", "err");
       }
     } finally {
@@ -2592,7 +2815,7 @@
       const id = pendingArtifactShare;
       pendingArtifactShare = "";
       const box = document.querySelector('.artifact[data-art-key="' + id + '"]');
-      const title = box ? ((box.querySelector(".artifact-title") || {}).textContent || "").trim() : "";
+      const title = box ? (box.dataset.artTitle || ((box.querySelector(".artifact-title") || {}).textContent || "")).trim() : "";
       const code = artifactCodes.get(id) || "";
       if (code) await shareGameToRoom(id, title, code);
     }
@@ -2717,7 +2940,7 @@
   function syncGameFrame() {
     const frame = rgFrameEl();
     if (!frame || !roomGame) return;
-    const want = "/artifact-sandbox.html?g=" + encodeURIComponent(roomGame.id);
+    const want = SANDBOX_PAGE + (SANDBOX_PAGE.indexOf("?") >= 0 ? "&" : "?") + "g=" + encodeURIComponent(roomGame.id);
     if (frame.dataset.key !== rgKeyOf(roomGame)) {
       // 新しい文書を読み直す。HTML は、新しい文書からの hello を受けてから渡す
       // （読み込みが終わる前に送ると届かない）。
@@ -2770,7 +2993,7 @@
     const frame = rgFrameEl();
     if (frame) {
       frame.dataset.key = "";
-      frame.src = "/artifact-sandbox.html";
+      frame.src = SANDBOX_PAGE;
     }
   }
 

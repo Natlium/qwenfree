@@ -108,6 +108,7 @@ header .logo .free { color: #93a5e8; }
 .bubble .artifact-actions button.art-play:hover { background: #1a2133; }
 .bubble .artifact-frame { width: 100%; height: 380px; border: none; background: #ffffff; display: block; }
 .bubble .artifact-body { padding: 10px; }
+.bubble .artifact-note { font-weight: 400; font-size: 11.5px; color: #e0a35c; margin-left: 6px; }
 .bubble .artifact-body svg { max-width: 100%; height: auto; }
 .bubble .artifact-body img.svg-art { max-width: 100%; height: auto; display: block; }
 .bubble .ext-media { font-family: inherit; margin: 4px 0; padding: 6px 12px; border-radius: 8px; border: 1px dashed #3a3a3a; background: #141414; color: #cfcfcf; font-size: 12.5px; cursor: pointer; text-align: left; white-space: normal; }
@@ -1005,7 +1006,7 @@ header .logo .free { color: #93a5e8; }
 /* 単一HTML版: アーティファクト用サンドボックス文書を blob URL で用意する */
 (function () {
   try {
-    window.QF_SANDBOX_URL = URL.createObjectURL(new Blob(["<!doctype html>\n<html lang=\"ja\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<meta name=\"color-scheme\" content=\"dark light\" />\n<title>Artifact<\/title>\n<style>\nhtml,body{margin:0;height:100%;color:#7a7a7a;font:12px/1.6 system-ui,sans-serif}\n.boot{margin:0;padding:14px 16px;letter-spacing:.04em}\n<\/style>\n<script>\n/* アーティファクトの実行サンドボックス。\n   親ページ（QwenFree）から postMessage で受け取った HTML を\n   document.write でこの文書に描き込む。iframe は sandbox=\"allow-scripts\" で\n   読み込まれるため不透明オリジンになり、親の DOM・Cookie・ストレージには触れない。\n   このページ自体は外部ネットワークを使わない（connect-src 'none'）。 */\n(function () {\n  \"use strict\";\n\n  /* ------------------------------------------------------------ QwenRoom\n     ルームで遊ぶゲーム用のブリッジ。アーティファクトの HTML が動き出す前に\n     window.QwenRoom を用意しておく（document.open() は document を差し替えるが、\n     Window オブジェクトとそのグローバルは残るので、書き込み後も参照できる）。\n     すべての要求は親ウィンドウに postMessage で投げ、親だけが中継 API\n     (/room/:code/game) に届ける。ここから外部へは直接つながらない。 */\n  /* 描き込む前の状態を画面に出す（真っ白なだけだと、待っているのか壊れているのか分からない） */\n  function note(text) {\n    window.__qstage = text;\n    var el = document.getElementById(\"boot\");\n    if (el) el.textContent = text;\n  }\n  window.__qnote = note;\n\n  var PROTO = \"qwenroom\";\n  var reqSeq = 0;\n  var pending = Object.create(null);\n  var readyDone = false;\n  var readyResolve = null;\n  var ready = new Promise(function (res) { readyResolve = res; });\n  var ctx = { inRoom: false, me: \"\", roomCode: \"\" };\n  var latest = { state: undefined, stateVersion: 0, hasState: false, members: [], lastSeq: 0 };\n  var updateCbs = [];\n  var msgCbs = [];\n  var memberCbs = [];\n\n  function readyNow() {\n    if (!readyDone) { readyDone = true; readyResolve(true); }\n  }\n\n  function fire(list, args) {\n    for (var i = 0; i < list.length; i++) {\n      try { list[i].apply(null, args); } catch (e) { /* ゲーム側の例外はゲームの責任 */ }\n    }\n  }\n\n  function request(call, args, timeoutMs) {\n    return new Promise(function (resolve, reject) {\n      var id = \"q\" + (++reqSeq);\n      var timer = setTimeout(function () {\n        delete pending[id];\n        reject(new Error(\"QwenRoom: 応答がありません（\" + call + \"）\"));\n      }, timeoutMs || 8000);\n      pending[id] = { resolve: resolve, reject: reject, timer: timer };\n      try {\n        window.parent.postMessage({ type: PROTO, id: id, call: call, args: args || [] }, \"*\");\n      } catch (e) {\n        clearTimeout(timer);\n        delete pending[id];\n        reject(e);\n      }\n    });\n  }\n\n  function meta() {\n    return { version: latest.stateVersion, roomCode: ctx.roomCode, me: ctx.me };\n  }\n\n  function handle(msg) {\n    if (!msg || typeof msg !== \"object\") return;\n    var i;\n\n    if (msg.type === \"qwenroom:reply\" && typeof msg.id === \"string\") {\n      var p = pending[msg.id];\n      if (!p) return;\n      delete pending[msg.id];\n      clearTimeout(p.timer);\n      if (msg.ok) p.resolve(msg.result);\n      else p.reject(new Error(typeof msg.error === \"string\" ? msg.error : \"QwenRoom: 失敗しました\"));\n      return;\n    }\n\n    if (msg.type === \"qwenroom:hello\") {\n      ctx.inRoom = msg.inRoom === true;\n      ctx.me = typeof msg.me === \"string\" ? msg.me : \"\";\n      ctx.roomCode = typeof msg.roomCode === \"string\" ? msg.roomCode : \"\";\n      latest.stateVersion = Number(msg.stateVersion) || 0;\n      latest.hasState = msg.hasState === true;\n      latest.state = msg.state;\n      latest.lastSeq = Number(msg.lastSeq) || 0;\n      latest.members = Array.isArray(msg.members) ? msg.members.slice(0, 64) : [];\n      readyNow();\n      note(ctx.inRoom ? \"ルームに接続しました\" : \"準備しています\");\n      if (latest.hasState) {\n        for (i = 0; i < updateCbs.length; i++) fire([updateCbs[i]], [latest.state, meta()]);\n      }\n      fire(memberCbs, [latest.members.slice()]);\n      return;\n    }\n\n    if (msg.type === \"qwenroom:update\") {\n      latest.state = msg.state;\n      latest.hasState = true;\n      latest.stateVersion = Number(msg.stateVersion) || 0;\n      fire(updateCbs, [latest.state, meta()]);\n      return;\n    }\n\n    if (msg.type === \"qwenroom:message\") {\n      fire(msgCbs, [msg.payload, typeof msg.from === \"string\" ? msg.from : \"\", Number(msg.seq) || 0]);\n      return;\n    }\n\n    if (msg.type === \"qwenroom:members\") {\n      latest.members = Array.isArray(msg.members) ? msg.members.slice(0, 64) : [];\n      fire(memberCbs, [latest.members.slice()]);\n    }\n  }\n\n  var api = {\n    members: function () {\n      return ready.then(function () {\n        return request(\"members\", []).then(function (r) {\n          return Array.isArray(r) ? r.map(String) : [];\n        });\n      });\n    },\n    getState: function () {\n      return ready.then(function () { return request(\"getState\", []); });\n    },\n    setState: function (state) {\n      return ready.then(function () { return request(\"setState\", [state], 12000); });\n    },\n    send: function (payload) {\n      return ready.then(function () {\n        return request(\"send\", [payload], 12000).then(function () { return undefined; });\n      });\n    },\n    onUpdate: function (cb) {\n      if (typeof cb === \"function\") {\n        updateCbs.push(cb);\n        if (latest.hasState) fire([cb], [latest.state, meta()]);\n      }\n      return api;\n    },\n    onMessage: function (cb) {\n      if (typeof cb === \"function\") msgCbs.push(cb);\n      return api;\n    },\n    onMembers: function (cb) {\n      if (typeof cb === \"function\") {\n        memberCbs.push(cb);\n        fire([cb], [latest.members.slice()]);\n      }\n      return api;\n    }\n  };\n  try {\n    Object.defineProperty(api, \"inRoom\", { get: function () { return ctx.inRoom; }, enumerable: true });\n    Object.defineProperty(api, \"me\", { get: function () { return ctx.me; }, enumerable: true });\n    Object.defineProperty(api, \"roomCode\", { get: function () { return ctx.roomCode; }, enumerable: true });\n  } catch (e) { /* 定義できなくても致命的ではない */ }\n  window.QwenRoom = api;\n\n  /* document.open() は window のイベントリスナーも外してしまうブラウザがあるため、\n     アーティファクトを書き込んだあとに bind() で付け直す（bound で二重登録を防ぐ）。 */\n  var bound = false;\n  function onRoomMessage(event) {\n    if (event.source !== window.parent) return;\n    handle(event.data);\n  }\n  function bind() {\n    if (bound) return;\n    bound = true;\n    window.addEventListener(\"message\", onRoomMessage);\n  }\n  bind();\n\n  /* 親に「準備できた」を知らせ、ルームの文脈を受け取る。\n     親がいない（保存したHTMLを直接開いた等）ときは 3 秒で諦めて inRoom=false にする。 */\n  request(\"hello\", [], 3000).then(null, function () {\n    readyNow();\n  });\n  setTimeout(function () { readyNow(); }, 3200);\n\n  /* ------------------------------------------------- アーティファクト描画 */\n  var rendered = false;\n  window.addEventListener(\"message\", function (event) {\n    var data = event.data;\n    if (!data || data.type !== \"qwenfree-artifact\" || typeof data.code !== \"string\") return;\n    if (rendered) return;\n    rendered = true;\n    note(\"描き込んでいます\");\n    document.open();\n    document.write(data.code);\n    document.close();\n    // document.open() の後も QwenRoom とメッセージ受信を確実に生き返らせる\n    if (!window.QwenRoom) window.QwenRoom = api;\n    bound = false;\n    bind();\n  });\n\n  // 親が取りこぼした場合に備えて、準備できたことも知らせる\n  try {\n    if (window.parent && window.parent !== window) {\n      window.parent.postMessage({ type: \"qwenfree-artifact-ready\" }, \"*\");\n    }\n  } catch (e) { /* 親に届かなくても描画には影響しない */ }\n})();\n<\/script>\n<\/head>\n<body>\n<p id=\"boot\" class=\"boot\">準備しています<\/p>\n<script>\n(function () {\n  var el = document.getElementById(\"boot\");\n  if (el && window.__qstage) el.textContent = window.__qstage;\n  else if (el && !window.QwenRoom) el.textContent = \"この画面はアプリから開いてください\";\n})();\n<\/script>\n<\/body>\n<\/html>\n"], { type: 'text/html' }));
+    window.QF_SANDBOX_URL = URL.createObjectURL(new Blob(["<!doctype html>\n<html lang=\"ja\">\n<head>\n<meta charset=\"utf-8\" />\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n<meta name=\"color-scheme\" content=\"dark light\" />\n<title>Artifact<\/title>\n<style>\nhtml,body{margin:0;height:100%;color:#7a7a7a;font:12px/1.6 system-ui,sans-serif}\n.boot{margin:0;padding:14px 16px;letter-spacing:.04em}\n<\/style>\n<script>\n/* アーティファクトの実行サンドボックス。\n   親ページ（QwenFree）から postMessage で受け取った HTML を\n   document.write でこの文書に描き込む。iframe は sandbox=\"allow-scripts\" で\n   読み込まれるため不透明オリジンになり、親の DOM・Cookie・ストレージには触れない。\n   このページ自体は外部ネットワークを使わない（connect-src 'none'）。 */\n(function () {\n  \"use strict\";\n\n  /* ------------------------------------------------------------ QwenRoom\n     ルームで遊ぶゲーム用のブリッジ。アーティファクトの HTML が動き出す前に\n     window.QwenRoom を用意しておく（document.open() は document を差し替えるが、\n     Window オブジェクトとそのグローバルは残るので、書き込み後も参照できる）。\n     すべての要求は親ウィンドウに postMessage で投げ、親だけが中継 API\n     (/room/:code/game) に届ける。ここから外部へは直接つながらない。 */\n  /* 描き込む前の状態を画面に出す（真っ白なだけだと、待っているのか壊れているのか分からない） */\n  function note(text) {\n    window.__qstage = text;\n    var el = document.getElementById(\"boot\");\n    if (el) el.textContent = text;\n  }\n  window.__qnote = note;\n\n  var PROTO = \"qwenroom\";\n  var reqSeq = 0;\n  var pending = Object.create(null);\n  var readyDone = false;\n  var readyResolve = null;\n  var ready = new Promise(function (res) { readyResolve = res; });\n  var ctx = { inRoom: false, me: \"\", roomCode: \"\" };\n  var latest = { state: undefined, stateVersion: 0, hasState: false, members: [], lastSeq: 0 };\n  var updateCbs = [];\n  var msgCbs = [];\n  var memberCbs = [];\n\n  function readyNow() {\n    if (!readyDone) { readyDone = true; readyResolve(true); }\n  }\n\n  function fire(list, args) {\n    for (var i = 0; i < list.length; i++) {\n      try { list[i].apply(null, args); } catch (e) { /* ゲーム側の例外はゲームの責任 */ }\n    }\n  }\n\n  function request(call, args, timeoutMs) {\n    return new Promise(function (resolve, reject) {\n      var id = \"q\" + (++reqSeq);\n      var timer = setTimeout(function () {\n        delete pending[id];\n        reject(new Error(\"QwenRoom: 応答がありません（\" + call + \"）\"));\n      }, timeoutMs || 8000);\n      pending[id] = { resolve: resolve, reject: reject, timer: timer };\n      try {\n        window.parent.postMessage({ type: PROTO, id: id, call: call, args: args || [] }, \"*\");\n      } catch (e) {\n        clearTimeout(timer);\n        delete pending[id];\n        reject(e);\n      }\n    });\n  }\n\n  function meta() {\n    return { version: latest.stateVersion, roomCode: ctx.roomCode, me: ctx.me };\n  }\n\n  function handle(msg) {\n    if (!msg || typeof msg !== \"object\") return;\n    var i;\n\n    if (msg.type === \"qwenroom:reply\" && typeof msg.id === \"string\") {\n      var p = pending[msg.id];\n      if (!p) return;\n      delete pending[msg.id];\n      clearTimeout(p.timer);\n      if (msg.ok) p.resolve(msg.result);\n      else p.reject(new Error(typeof msg.error === \"string\" ? msg.error : \"QwenRoom: 失敗しました\"));\n      return;\n    }\n\n    if (msg.type === \"qwenroom:hello\") {\n      ctx.inRoom = msg.inRoom === true;\n      ctx.me = typeof msg.me === \"string\" ? msg.me : \"\";\n      ctx.roomCode = typeof msg.roomCode === \"string\" ? msg.roomCode : \"\";\n      latest.stateVersion = Number(msg.stateVersion) || 0;\n      latest.hasState = msg.hasState === true;\n      latest.state = msg.state;\n      latest.lastSeq = Number(msg.lastSeq) || 0;\n      latest.members = Array.isArray(msg.members) ? msg.members.slice(0, 64) : [];\n      readyNow();\n      note(ctx.inRoom ? \"ルームに接続しました\" : \"準備しています\");\n      if (latest.hasState) {\n        for (i = 0; i < updateCbs.length; i++) fire([updateCbs[i]], [latest.state, meta()]);\n      }\n      fire(memberCbs, [latest.members.slice()]);\n      return;\n    }\n\n    if (msg.type === \"qwenroom:update\") {\n      latest.state = msg.state;\n      latest.hasState = true;\n      latest.stateVersion = Number(msg.stateVersion) || 0;\n      fire(updateCbs, [latest.state, meta()]);\n      return;\n    }\n\n    if (msg.type === \"qwenroom:message\") {\n      fire(msgCbs, [msg.payload, typeof msg.from === \"string\" ? msg.from : \"\", Number(msg.seq) || 0]);\n      return;\n    }\n\n    if (msg.type === \"qwenroom:members\") {\n      latest.members = Array.isArray(msg.members) ? msg.members.slice(0, 64) : [];\n      fire(memberCbs, [latest.members.slice()]);\n    }\n  }\n\n  var api = {\n    members: function () {\n      return ready.then(function () {\n        return request(\"members\", []).then(function (r) {\n          return Array.isArray(r) ? r.map(String) : [];\n        });\n      });\n    },\n    getState: function () {\n      return ready.then(function () { return request(\"getState\", []); });\n    },\n    setState: function (state) {\n      return ready.then(function () { return request(\"setState\", [state], 12000); });\n    },\n    send: function (payload) {\n      return ready.then(function () {\n        return request(\"send\", [payload], 12000).then(function () { return undefined; });\n      });\n    },\n    onUpdate: function (cb) {\n      if (typeof cb === \"function\") {\n        updateCbs.push(cb);\n        if (latest.hasState) fire([cb], [latest.state, meta()]);\n      }\n      return api;\n    },\n    onMessage: function (cb) {\n      if (typeof cb === \"function\") msgCbs.push(cb);\n      return api;\n    },\n    onMembers: function (cb) {\n      if (typeof cb === \"function\") {\n        memberCbs.push(cb);\n        fire([cb], [latest.members.slice()]);\n      }\n      return api;\n    }\n  };\n  try {\n    Object.defineProperty(api, \"inRoom\", { get: function () { return ctx.inRoom; }, enumerable: true });\n    Object.defineProperty(api, \"me\", { get: function () { return ctx.me; }, enumerable: true });\n    Object.defineProperty(api, \"roomCode\", { get: function () { return ctx.roomCode; }, enumerable: true });\n  } catch (e) { /* 定義できなくても致命的ではない */ }\n  window.QwenRoom = api;\n\n  /* document.open() は window のイベントリスナーも外してしまうブラウザがあるため、\n     アーティファクトを書き込んだあとに bind() で付け直す（bound で二重登録を防ぐ）。 */\n  var bound = false;\n  function onRoomMessage(event) {\n    if (event.source !== window.parent) return;\n    handle(event.data);\n  }\n  function bind() {\n    if (bound) return;\n    bound = true;\n    window.addEventListener(\"message\", onRoomMessage);\n  }\n  bind();\n\n  /* 親に「準備できた」を知らせ、ルームの文脈を受け取る。\n     親がいない（保存したHTMLを直接開いた等）ときは 3 秒で諦めて inRoom=false にする。 */\n  request(\"hello\", [], 3000).then(null, function () {\n    readyNow();\n  });\n  setTimeout(function () { readyNow(); }, 3200);\n\n  /* ------------------------------------------------- 実行環境の補助\n     不透明オリジン（sandbox=\"allow-scripts\" で allow-same-origin なし）では\n     localStorage / sessionStorage に触れただけで SecurityError になる。\n     生成されたゲームはセーブのために当たり前に使うので、メモリ上の代替を差し込む\n     （この iframe が生きている間だけ保存される）。 */\n  function memoryStorage() {\n    var data = Object.create(null);\n    return {\n      get length() { return Object.keys(data).length; },\n      key: function (i) { var k = Object.keys(data)[i | 0]; return k === undefined ? null : k; },\n      getItem: function (k) { k = String(k); return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null; },\n      setItem: function (k, v) { data[String(k)] = String(v); },\n      removeItem: function (k) { delete data[String(k)]; },\n      clear: function () { data = Object.create(null); }\n    };\n  }\n\n  function installStorage(name) {\n    try {\n      var s = window[name];\n      if (s) { s.setItem(\"__q_probe\", \"1\"); s.removeItem(\"__q_probe\"); return; }\n    } catch (e) { /* ここに来るのが不透明オリジン */ }\n    var api = memoryStorage();\n    try { Object.defineProperty(window, name, { value: api, configurable: true, writable: true }); }\n    catch (e2) {\n      try { window[name] = api; } catch (e3) {\n        try { Object.defineProperty(Object.getPrototypeOf(window), name, { value: api, configurable: true, writable: true }); } catch (e4) {}\n      }\n    }\n  }\n\n  /* ------------------------------------------------- 実行時エラーの表示\n     生成コードのスクリプトが途中で落ちると、画面は真白か途中のままになる。\n     何が起きたか分からないと直しようがないので、最初の1件だけ画面下に出す。 */\n  var barEl = null;\n  function showBar(text, tone) {\n    try {\n      if (!document.body) return;\n      if (barEl) { try { barEl.remove(); } catch (e) {} }\n      var bar = document.createElement(\"div\");\n      bar.setAttribute(\"role\", \"alert\");\n      bar.textContent = text;\n      bar.style.cssText = \"position:fixed;left:0;right:0;bottom:0;z-index:2147483647;\" +\n        \"margin:0;padding:9px 36px 9px 12px;font:12px/1.55 system-ui,-apple-system,sans-serif;\" +\n        \"white-space:pre-wrap;word-break:break-word;\" +\n        (tone === \"warn\"\n          ? \"background:#1b2430;color:#cfe1ff;border-top:1px solid #3b557c;\"\n          : \"background:#2a1215;color:#ffd7d7;border-top:1px solid #7a2a2a;\");\n      var close = document.createElement(\"button\");\n      close.type = \"button\";\n      close.textContent = \"\\u00d7\";\n      close.setAttribute(\"aria-label\", \"閉じる\");\n      close.style.cssText = \"position:absolute;top:4px;right:6px;background:none;border:0;\" +\n        \"color:inherit;font-size:17px;line-height:1;padding:2px 6px;cursor:pointer;\";\n      close.addEventListener(\"click\", function () { try { bar.remove(); } catch (e) {} });\n      bar.appendChild(close);\n      document.body.appendChild(bar);\n      barEl = bar;\n      if (tone === \"warn\") setTimeout(function () { try { bar.remove(); } catch (e) {} }, 9000);\n    } catch (e) { /* 表示できなくても実行には影響しない */ }\n  }\n\n  var guardBound = false;\n  function bindGuards() {\n    if (guardBound) return;\n    guardBound = true;\n    window.addEventListener(\"error\", function (ev) {\n      var msg = (ev && (ev.message || (ev.error && ev.error.message))) || \"\";\n      if (!msg) return;\n      showBar(\"スクリプトのエラー: \" + msg + (ev && ev.lineno ? \"（\" + ev.lineno + \"行目）\" : \"\") + \"\\n（アプリの外では起きない制限が原因のことがあります）\", \"error\");\n    });\n    window.addEventListener(\"unhandledrejection\", function (ev) {\n      var r = ev && ev.reason;\n      showBar(\"スクリプトのエラー: \" + ((r && (r.message || r)) || \"Promise の失敗\"), \"error\");\n    });\n  }\n\n  /* 外部のファイル（CDN・フォント・画像）はこのサンドボックスでは読み込めない。\n     スクリプトが読めなかった場合は見た目が崩れるだけでなく動作もしないので、理由を出す。 */\n  function reportBlockedScripts() {\n    try {\n      var list = document.querySelectorAll(\"script[src]\");\n      if (!list.length) return;\n      var first = String(list[0].getAttribute(\"src\") || \"\");\n      showBar(\"外部スクリプトは読み込めません（オフライン実行）: \" + first, \"warn\");\n    } catch (e) {}\n  }\n\n  installStorage(\"localStorage\");\n  installStorage(\"sessionStorage\");\n  bindGuards();\n\n  /* ------------------------------------------------- アーティファクト描画 */\n  var rendered = false;\n  window.addEventListener(\"message\", function (event) {\n    var data = event.data;\n    if (!data || data.type !== \"qwenfree-artifact\" || typeof data.code !== \"string\") return;\n    if (rendered) return;\n    rendered = true;\n    note(\"描き込んでいます\");\n    document.open();\n    document.write(data.code);\n    document.close();\n    // document.open() の後も QwenRoom とメッセージ受信を確実に生き返らせる\n    if (!window.QwenRoom) window.QwenRoom = api;\n    bound = false;\n    bind();\n    // 生成コードが実行される前に、ストレージとエラー表示を用意し直す\n    installStorage(\"localStorage\");\n    installStorage(\"sessionStorage\");\n    guardBound = false;\n    bindGuards();\n    setTimeout(reportBlockedScripts, 60);\n  });\n\n  // 親が取りこぼした場合に備えて、準備できたことも知らせる\n  try {\n    if (window.parent && window.parent !== window) {\n      window.parent.postMessage({ type: \"qwenfree-artifact-ready\" }, \"*\");\n    }\n  } catch (e) { /* 親に届かなくても描画には影響しない */ }\n})();\n<\/script>\n<\/head>\n<body>\n<p id=\"boot\" class=\"boot\">準備しています<\/p>\n<script>\n(function () {\n  var el = document.getElementById(\"boot\");\n  if (el && window.__qstage) el.textContent = window.__qstage;\n  else if (el && !window.QwenRoom) el.textContent = \"この画面はアプリから開いてください\";\n})();\n<\/script>\n<\/body>\n<\/html>\n"], { type: 'text/html' }));
   } catch (e) { /* blob が使えない環境ではサンドボックス表示だけ諦める */ }
 })();
 </script>
@@ -1033,8 +1034,18 @@ header .logo .free { color: #93a5e8; }
   const AUTO_VISION = "nvidia/nemotron-3.5-super-vl-120b-a12b";
   /* 速い予備（既定モデルが開始できないときの最後の候補） */
   const AUTO_FAST = "minimaxai/minimax-m3.1-flash";
-  /* 上流で 404 になるモデル（一覧には出るが使えない）。自動選択では絶対に選ばない */
-  const AUTO_BLOCKED = ["moonshotai/kimi-k3.1-pro"];
+  /* 一覧には出るのに、この NVIDIA アカウントでは呼べないモデル（404 / 停止中）。
+     2026-12-14 に実際に /v1/chat/completions を叩いて確認した。自動選択では絶対に選ばない
+     （手で選んだ場合も humanApiError で「別のモデルを選んでください」と案内する）。 */
+  const AUTO_BLOCKED = [
+    "moonshotai/kimi-k3.1-pro",
+    "google/gemma-3-12b-it",
+    "google/gemma-3-4b-it",
+    "nvidia/cosmos-reason2-8b",
+    "nvidia/nemotron-3.5-bolt-e4b",
+    "bigcode/starcoder2-15b",
+    "perplexity-ai/pplx-decider-v1.3",
+  ];
   const AUTO_FALLBACKS = [DEFAULT_MODEL, AUTO_FAST];
   const LS_SETTINGS = "qwenfree-v6-settings-v1";
   const LS_THREADS = "qwenfree-v6-threads-v1";
@@ -1834,18 +1845,32 @@ header .logo .free { color: #93a5e8; }
       "</span>";
   }
 
-  function renderArtifact(kind, title, code) {
+  /* SVG を <img src="data:image/svg+xml,…"> で描くには名前空間の宣言が要る。
+     これが無い SVG はブラウザが何も描かない（モデルはよく xmlns を省く）。 */
+  function svgWithXmlns(src) {
+    const code = String(src == null ? "" : src);
+    if (!/<svg[\s>]/i.test(code)) return code;
+    if (/xmlns\s*=\s*["']https?:\/\/www\.w3\.org\/2000\/svg["']/i.test(code)) return code;
+    return code.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+  }
+
+  /* opts.truncated: モデルの出力が閉じフェンスの前で切れた（見た目が崩れる原因を画面に出す） */
+  function renderArtifact(kind, title, code, opts) {
+    const o = opts || {};
     const id = "artifact-" + (++artifactSeq);
-    artifactCodes.set(id, code);
+    const isSvg = kind === "svg";
+    const src = isSvg ? svgWithXmlns(code) : String(code == null ? "" : code);
+    artifactCodes.set(id, src);
     const name = esc(title || "アーティファクト");
-    if (kind === "svg") {
-      const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(code);
-      return '<div class="artifact" data-art-key="' + id + '">' +
-        '<div class="artifact-head"><span class="artifact-title">' + name + "</span>" + artifactButtons(false) + "</div>" +
-        '<div class="artifact-body"><img class="svg-art" alt="" src="' + uri + '"/></div></div>';
+    const note = o.truncated ? '<span class="artifact-note">（出力が途中で切れています）</span>' : "";
+    if (isSvg) {
+      const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(src);
+      return '<div class="artifact" data-art-key="' + id + '" data-art-kind="svg" data-art-title="' + name + '">' +
+        '<div class="artifact-head"><span class="artifact-title">' + name + note + "</span>" + artifactButtons(false) + "</div>" +
+        '<div class="artifact-body"><img class="svg-art" alt="' + name + '" src="' + uri + '"/></div></div>';
     }
-    return '<div class="artifact" data-art-key="' + id + '">' +
-      '<div class="artifact-head"><span class="artifact-title">' + name + "</span>" + artifactButtons(true) + "</div>" +
+    return '<div class="artifact" data-art-key="' + id + '" data-art-kind="html" data-art-title="' + name + '">' +
+      '<div class="artifact-head"><span class="artifact-title">' + name + note + "</span>" + artifactButtons(true) + "</div>" +
       '<iframe class="artifact-frame" data-art-key="' + id + '" title="' + name + '" src="' + SANDBOX_PAGE + '" sandbox="allow-scripts allow-forms allow-modals"></iframe>' +
       "</div>";
   }
@@ -1883,7 +1908,7 @@ header .logo .free { color: #93a5e8; }
     const code = artifactCodes.get(id) || "";
     const act = btn.dataset.art;
     if (act === "play") {
-      const title = (box.querySelector(".artifact-title") || {}).textContent || "ルームゲーム";
+      const title = box.dataset.artTitle || (box.querySelector(".artifact-title") || {}).textContent || "ルームゲーム";
       shareGameToRoom(id, title.trim(), code);
       return;
     }
@@ -1913,30 +1938,153 @@ header .logo .free { color: #93a5e8; }
     }
   }
 
-  function renderMarkdown(src, streaming) {
+  /* ---------------------------------------------------------------- フェンス走査 */
+  /*
+   * モデルの出力は「```artifact:html タイトル」から ```html・4連バッククォート・~~~・
+   * 大文字・タイトルの行送りまでばらつく。1本の正規表現で切り出すと、HTML の中に
+   * 現れた ``` でブロックが途中終了し、残りが本文として流れ出す。
+   * そのため行単位で走査し、開始と同じ文字・同じ長さ以上の「閉じ行」だけを終わりとする。
+   * アーティファクトだけは、本文が </html> / </svg> で終わる閉じ行を優先する
+   * （HTML の中の Markdown で早く閉じないため）。
+   */
+  const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})([^\n]*)$/;
+  const FENCE_CLOSE = /^ {0,3}([`~]{3,})\s*$/;
+
+  function scanFences(src) {
+    const lines = String(src == null ? "" : src).replace(/\r\n?/g, "\n").split("\n");
+    const out = [];
+    let text = [];
+    const flush = () => { if (text.length) { out.push({ type: "text", text: text.join("\n") }); text = []; } };
+    for (let i = 0; i < lines.length; i += 1) {
+      const m = lines[i].match(FENCE_OPEN);
+      /* 情報文字列にバッククォートが入る行は、フェンスではなく行内コードの可能性が高い */
+      if (!m || (m[1][0] === "`" && m[2].includes("`"))) { text.push(lines[i]); continue; }
+      const fence = m[1];
+      const info = m[2].trim();
+      const isArtifact = /^artifact([:\-_\s"]|$)/i.test(info);
+      let end = -1;
+      let firstClose = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const close = lines[j].match(FENCE_CLOSE);
+        if (!close || close[1][0] !== fence[0] || close[1].length < fence.length) continue;
+        if (firstClose < 0) firstClose = j;
+        if (isArtifact && /<\/(html|svg)>\s*$/i.test(lines.slice(i + 1, j).join("\n"))) { end = j; break; }
+      }
+      if (end < 0) end = firstClose;
+      flush();
+      out.push({
+        type: "fence",
+        info,
+        body: lines.slice(i + 1, end < 0 ? lines.length : end).join("\n"),
+        closed: end >= 0,
+      });
+      i = end < 0 ? lines.length : end;
+    }
+    flush();
+    return out;
+  }
+
+  /* フェンスの情報文字列（``` の後ろ）を分類する */
+  function classifyFence(info) {
+    const raw = String(info || "").trim();
+    const head = (raw.match(/^\S+/) || [""])[0];
+    let title = raw.slice(head.length).trim();
+    const word = head.toLowerCase().replace(/^["'`]+|["'`]+$/g, "");
+    const art = word.match(/^artifact(?:[:\-_]+([a-z0-9]*))?$/);
+    if (art) {
+      let kind = art[1] || "";
+      if (!kind) {
+        /* 「artifact: html タイトル」のように種類を空白で離した形 */
+        const bySpace = title.match(/^([A-Za-z0-9]+)\s*([\s\S]*)$/);
+        if (bySpace && /^(html?|xhtml|svg)$/i.test(bySpace[1])) { kind = bySpace[1].toLowerCase(); title = bySpace[2].trim(); }
+      }
+      return { type: "artifact", artifactKind: /^svg$/i.test(kind) ? "svg" : "html", title };
+    }
+    if (word === "chart") return { type: "chart", title };
+    if (word === "precision") return { type: "precision", title };
+    return { type: "code", lang: head, title };
+  }
+
+  /* 完全な HTML 文書か（`<div>` だけの断片はコードのまま見せたい） */
+  function looksLikeHtmlDoc(code) {
+    const s = String(code || "");
+    return /<!doctype\s+html/i.test(s) || /<html[\s>]/i.test(s) ||
+      (/<body[\s>]/i.test(s) && /<\/body>/i.test(s));
+  }
+  function looksLikeSvg(code) {
+    const s = String(code || "").trim();
+    return /^(<\?xml[^>]*>\s*)?<svg[\s>]/i.test(s) && /<\/svg>\s*$/i.test(s);
+  }
+  function titleFromHtml(code) {
+    const m = String(code || "").match(/<title[^>]*>([^<]{1,60})<\/title>/i);
+    return m ? m[1].trim() : "";
+  }
+  /* タイトルがコードブロックの1行目に書かれている形（```artifact:html の改行の次） */
+  function takeTitleLine(code) {
+    const lines = String(code || "").split("\n");
+    const first = (lines[0] || "").trim();
+    if (!first || first.startsWith("<") || first.length > 40 || lines.length < 2) return null;
+    const rest = lines.slice(1).join("\n");
+    if (!/^\s*</.test(rest)) return null;
+    return { title: first, rest };
+  }
+
+  /* 思考を本文に流すモデル（think タグを本文に書くタイプ）の下書きは画面に出さない */
+  function stripThinkTags(s) {
+    let t = String(s == null ? "" : s);
+    const re = /<(think|thinking|thought|reasoning)\s*>/i;
+    if (!re.test(t)) return t;
+    return t
+      .replace(/<(think|thinking|thought|reasoning)\s*>[\s\S]*?<\/\1\s*>/gi, "")
+      .replace(/<(think|thinking|thought|reasoning)\s*>[\s\S]*$/i, "")
+      .replace(/<\/?(think|thinking|thought|reasoning)\s*>/gi, "");
+  }
+
+  function renderMarkdown(src, streaming, opts) {
+    /* opts.asCode: 思考の過程のような「下書き」を描くとき、アーティファクトは作らずコードとして見せる */
+    const asCode = !!(opts && opts.asCode);
     const blocks = [];
     const hold = (html) => { blocks.push(html); return "\n\u0003" + (blocks.length - 1) + "\u0004\n"; };
-    let text = String(src || "");
-    text = text.replace(/```([^\n`]*)\n([\s\S]*?)(```|$)/g, (m, info, code, fence) => {
-      const lang = info.trim();
-      const closed = fence === "```";
-      if (streaming && !closed && (lang === "chart" || lang.startsWith("artifact"))) {
-        return hold('<div class="generating-placeholder">生成中…</div>');
+    let text = "";
+    for (const part of scanFences(stripThinkTags(src))) {
+      if (part.type === "text") { text += part.text; continue; }
+      const cls = classifyFence(part.info);
+      const code = part.body.replace(/\n$/, "");
+      if (!asCode && (cls.type === "artifact" || cls.type === "chart" || cls.type === "precision")) {
+        /* 生成中はブロックが育っている途中なので、途中の iframe は作らない
+           （毎チャンク作り直すと、完成したアーティファクトが何度も再読み込みされる） */
+        if (streaming) {
+          text += hold('<div class="generating-placeholder">' +
+            (cls.type === "precision" ? "選択肢を作成中…" : "生成中…") + "</div>");
+          continue;
+        }
+        if (cls.type === "chart") { text += hold(renderChart(code.trim())); continue; }
+        if (cls.type === "precision") { text += hold(renderPrecision(code.trim())); continue; }
+        let title = cls.title;
+        let body = code;
+        if (!title) {
+          const t = takeTitleLine(body);
+          if (t) { title = t.title; body = t.rest; }
+        }
+        if (!title && cls.artifactKind === "html") title = titleFromHtml(body);
+        text += hold(renderArtifact(cls.artifactKind, title, body, { truncated: !part.closed }));
+        continue;
       }
-      if (lang === "chart") return hold(renderChart(code.trim()));
-      if (lang === "precision") {
-        if (streaming && !closed) return hold('<div class="generating-placeholder">選択肢を作成中…</div>');
-        return hold(renderPrecision(code.trim()));
+      /* 通常のコードブロック。ただしモデルが ```html / ```svg で完全なファイルを出したときは、
+         アプリの指示（```artifact:html）を守らなかった場合の保険としてアーティファクトにする。 */
+      const lang = cls.lang || "";
+      if (!asCode && !streaming && /^(html?|xhtml)$/i.test(lang) && looksLikeHtmlDoc(code)) {
+        text += hold(renderArtifact("html", titleFromHtml(code), code, { truncated: !part.closed }));
+        continue;
       }
-      if (lang.startsWith("artifact")) {
-        const parts = lang.split(/\s+/);
-        const kind = (parts[0].split(":")[1] || "html").toLowerCase();
-        return hold(renderArtifact(kind === "svg" ? "svg" : "html", parts.slice(1).join(" "), code.replace(/\n$/, "")));
+      if (!asCode && !streaming && /^svg$/i.test(lang) && looksLikeSvg(code)) {
+        text += hold(renderArtifact("svg", titleFromHtml(code), code, { truncated: !part.closed }));
+        continue;
       }
       const head = '<div class="code-head"><span class="code-lang">' + esc(lang || "code") +
         '</span><button type="button" class="code-copy">コピー</button></div>';
-      return hold('<div class="code-wrap">' + head + '<pre class="code-block"><code>' + esc(code.replace(/\n$/, "")) + "</code></pre></div>");
-    });
+      text += hold('<div class="code-wrap">' + head + '<pre class="code-block"><code>' + esc(code) + "</code></pre></div>");
+    }
 
     const lines = text.split("\n");
     let out = "";
@@ -2129,7 +2277,7 @@ header .logo .free { color: #93a5e8; }
         if (finished) return;
         raw += chunk;
         chev.hidden = false;
-        textEl.innerHTML = renderMarkdown(raw, true);
+        textEl.innerHTML = renderMarkdown(raw, true, { asCode: true });
         if (thinkFollow) body.scrollTop = body.scrollHeight;
       },
       finish(seconds, stopped) {
@@ -2137,7 +2285,7 @@ header .logo .free { color: #93a5e8; }
         stopDots();
         wrap.classList.remove("live");
         wrap.classList.add("done");
-        if (raw) textEl.innerHTML = renderMarkdown(raw);
+        if (raw) textEl.innerHTML = renderMarkdown(raw, false, { asCode: true });
         label.textContent = stopped
           ? "停止しました"
           : raw
@@ -2173,6 +2321,35 @@ header .logo .free { color: #93a5e8; }
     return "HTTP " + res.status + (msg ? " " + msg : "");
   }
 
+  /** 上流の機械的なエラー文を、次にどうすればよいかが分かる日本語にする */
+  function humanApiError(e) {
+    const raw = String((e && e.message) || e || "");
+    const status = e && e.status;
+    if (/Not found for account/i.test(raw)) {
+      return "このモデルは今の接続では使えません（設定の「モデル」で別のモデルを選んでください）";
+    }
+    if (/404 page not found/i.test(raw) || (status === 404 && !/Function/i.test(raw))) {
+      return "接続先の URL が違う可能性があります（設定の「接続先」を確認してください）";
+    }
+    if (status === 404) {
+      return "このモデルは今の接続では使えません（設定の「モデル」で別のモデルを選んでください）";
+    }
+    if (/DEGRADED|cannot be invoked/i.test(raw)) {
+      return "このモデルは今は提供が止まっています（設定の「モデル」で別のモデルを選んでください）";
+    }
+    if (/router policy|length limit|context/i.test(raw) && status === 502) {
+      return "このモデルではこの内容を処理できませんでした（別のモデルか、短い依頼で試してください）";
+    }
+    if (status === 429) return "リクエストが多すぎます。少し待ってからもう一度試してください";
+    /* アカウントIDなどの内部情報を画面に出さない */
+    return raw
+      .replace(/\s*Function '[^']*'/g, "")
+      .replace(/\s*for account '[^']*'/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 240) || "接続に失敗しました";
+  }
+
   async function fetchModels() {
     if (apiFormat() === "openai") {
       const res = await fetch(openaiBase() + "/models", { headers: requestHeaders(false) });
@@ -2186,7 +2363,39 @@ header .logo .free { color: #93a5e8; }
     return (data.models || []).map((m) => m.name).filter(Boolean);
   }
 
+  /* 上流がデータを送らないまま返らないことがある（モデルの詰まり）。
+     新しいチャンクが一定時間届かなければ打ち切り、止まったことを伝える。 */
+  const STREAM_STALL_MS = 120000;
+
   async function streamChat(opts) {
+    const ctrl = new AbortController();
+    const userSignal = opts.signal;
+    let stalled = false;
+    let timer = null;
+    const bump = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { stalled = true; try { ctrl.abort(); } catch (e) {} }, STREAM_STALL_MS);
+    };
+    const onUserAbort = () => { try { ctrl.abort(); } catch (e) {} };
+    if (userSignal) {
+      if (userSignal.aborted) onUserAbort();
+      else userSignal.addEventListener("abort", onUserAbort);
+    }
+    bump();
+    try {
+      await streamChatRaw(Object.assign({}, opts, { signal: ctrl.signal, onProgress: bump }));
+    } catch (e) {
+      if (stalled && !(userSignal && userSignal.aborted)) {
+        throw new ApiError("応答が途中で止まりました（" + Math.round(STREAM_STALL_MS / 1000) + "秒新しいデータが届きませんでした）", 504);
+      }
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (userSignal) userSignal.removeEventListener("abort", onUserAbort);
+    }
+  }
+
+  async function streamChatRaw(opts) {
     const { model, messages, think, onThink, onContent, signal, disableThinking } = opts;
     const temperature = opts.temperature != null ? opts.temperature : S.temp;
     const maxTokens = opts.maxTokens != null ? opts.maxTokens : (S.predict > 0 ? S.predict : 0);
@@ -2257,6 +2466,7 @@ header .logo .free { color: #93a5e8; }
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (opts.onProgress) opts.onProgress();
       buf += decoder.decode(value, { stream: true });
       let idx;
       while ((idx = buf.indexOf("\n")) >= 0) {
@@ -2674,6 +2884,8 @@ header .logo .free { color: #93a5e8; }
       "あなたは「QwenFree」というAIアシスタントです。落ち着いた知的な日本語で、要点から答えてください。\n" +
       "Markdown（見出し・箇条書き・表・コードブロック）はアプリが描画します。コードは ```言語名 のコードブロックで書いてください。\n" +
       "動くWebページは ```artifact:html タイトル、SVGの図は ```artifact:svg タイトル のコードブロックに書くと、アプリ内でサンドボックス表示されます。\n" +
+      "アーティファクトは1つのコードブロックに1つだけ書き、閉じる ``` を必ず付けてください。本文の中に Markdown のコードブロック（```）を入れないでください。\n" +
+      "アーティファクトは1枚で完結させてください。外部のファイルは読み込めません（CDN・Tailwind・外部フォント・外部画像・fetch・import は使えません）。CSS と JavaScript はすべてその中に書いてください。\n" +
       "グラフは ```chart に {\"type\":\"bar|line|pie\",\"title\":\"題\",\"labels\":[...],\"data\":[...]} のJSONを書いてください。\n" +
       "画像は ![説明](https://…)、動画は [説明](https://…mp4) と書くと、アプリ内でタップ読み込みできます。\n" +
       "覚えてほしいと頼まれたときだけ、回答の最後に [[memory: 内容]] と書いてください（表示からは消えます）。\n" +
@@ -2883,7 +3095,9 @@ header .logo .free { color: #93a5e8; }
       tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)), false);
       if (roomMode) postPresence(false, { generating: false, status: "", thinking: "" });
       if (!contentText) {
-        addNoticeBubble("（回答が空でした）");
+        addNoticeBubble(thinkText
+          ? "（回答の本文が空でした。思考でトークンの上限に達した可能性があります。設定の「最大生成トークン」を増やすか、別のモデルを試してください）"
+          : "（回答が空でした）");
       } else {
         thread.messages.push({ role: "assistant", content: contentText, at: Date.now() });
         if (thread.messages.length > MAX_THREAD_MESSAGES) {
@@ -2925,7 +3139,14 @@ header .logo .free { color: #93a5e8; }
         }
         setStatus("停止しました", "");
       } else {
-        addNoticeBubble("エラー: " + (e && e.message ? e.message : String(e)));
+        /* 途中で切れた出力でも、そこまでに出たアーティファクトは描いておく（何も残さないと原因が分からない） */
+        if (contentText && bubble) {
+          bubble.innerHTML = renderMarkdown(contentText);
+          wireArtifacts(bubble);
+          const row = bubble.parentElement;
+          if (row) addRowCopy(row, () => contentText);
+        }
+        addNoticeBubble("エラー: " + humanApiError(e));
         setStatus("接続失敗", "err");
       }
     } finally {
@@ -3607,7 +3828,7 @@ header .logo .free { color: #93a5e8; }
       const id = pendingArtifactShare;
       pendingArtifactShare = "";
       const box = document.querySelector('.artifact[data-art-key="' + id + '"]');
-      const title = box ? ((box.querySelector(".artifact-title") || {}).textContent || "").trim() : "";
+      const title = box ? (box.dataset.artTitle || ((box.querySelector(".artifact-title") || {}).textContent || "")).trim() : "";
       const code = artifactCodes.get(id) || "";
       if (code) await shareGameToRoom(id, title, code);
     }

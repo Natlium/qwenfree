@@ -99,6 +99,7 @@ header .logo .free { color: #93a5e8; }
 .bubble .artifact-actions button.art-play:hover { background: #1a2133; }
 .bubble .artifact-frame { width: 100%; height: 380px; border: none; background: #ffffff; display: block; }
 .bubble .artifact-body { padding: 10px; }
+.bubble .artifact-note { font-weight: 400; font-size: 11.5px; color: #e0a35c; margin-left: 6px; }
 .bubble .artifact-body svg { max-width: 100%; height: auto; }
 .bubble .artifact-body img.svg-art { max-width: 100%; height: auto; display: block; }
 .bubble .ext-media { font-family: inherit; margin: 4px 0; padding: 6px 12px; border-radius: 8px; border: 1px dashed #3a3a3a; background: #141414; color: #cfcfcf; font-size: 12.5px; cursor: pointer; text-align: left; white-space: normal; }

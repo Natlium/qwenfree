@@ -193,6 +193,98 @@ html,body{margin:0;height:100%;color:#7a7a7a;font:12px/1.6 system-ui,sans-serif}
   });
   setTimeout(function () { readyNow(); }, 3200);
 
+  /* ------------------------------------------------- 実行環境の補助
+     不透明オリジン（sandbox="allow-scripts" で allow-same-origin なし）では
+     localStorage / sessionStorage に触れただけで SecurityError になる。
+     生成されたゲームはセーブのために当たり前に使うので、メモリ上の代替を差し込む
+     （この iframe が生きている間だけ保存される）。 */
+  function memoryStorage() {
+    var data = Object.create(null);
+    return {
+      get length() { return Object.keys(data).length; },
+      key: function (i) { var k = Object.keys(data)[i | 0]; return k === undefined ? null : k; },
+      getItem: function (k) { k = String(k); return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null; },
+      setItem: function (k, v) { data[String(k)] = String(v); },
+      removeItem: function (k) { delete data[String(k)]; },
+      clear: function () { data = Object.create(null); }
+    };
+  }
+
+  function installStorage(name) {
+    try {
+      var s = window[name];
+      if (s) { s.setItem("__q_probe", "1"); s.removeItem("__q_probe"); return; }
+    } catch (e) { /* ここに来るのが不透明オリジン */ }
+    var api = memoryStorage();
+    try { Object.defineProperty(window, name, { value: api, configurable: true, writable: true }); }
+    catch (e2) {
+      try { window[name] = api; } catch (e3) {
+        try { Object.defineProperty(Object.getPrototypeOf(window), name, { value: api, configurable: true, writable: true }); } catch (e4) {}
+      }
+    }
+  }
+
+  /* ------------------------------------------------- 実行時エラーの表示
+     生成コードのスクリプトが途中で落ちると、画面は真白か途中のままになる。
+     何が起きたか分からないと直しようがないので、最初の1件だけ画面下に出す。 */
+  var barEl = null;
+  function showBar(text, tone) {
+    try {
+      if (!document.body) return;
+      if (barEl) { try { barEl.remove(); } catch (e) {} }
+      var bar = document.createElement("div");
+      bar.setAttribute("role", "alert");
+      bar.textContent = text;
+      bar.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:2147483647;" +
+        "margin:0;padding:9px 36px 9px 12px;font:12px/1.55 system-ui,-apple-system,sans-serif;" +
+        "white-space:pre-wrap;word-break:break-word;" +
+        (tone === "warn"
+          ? "background:#1b2430;color:#cfe1ff;border-top:1px solid #3b557c;"
+          : "background:#2a1215;color:#ffd7d7;border-top:1px solid #7a2a2a;");
+      var close = document.createElement("button");
+      close.type = "button";
+      close.textContent = "\u00d7";
+      close.setAttribute("aria-label", "閉じる");
+      close.style.cssText = "position:absolute;top:4px;right:6px;background:none;border:0;" +
+        "color:inherit;font-size:17px;line-height:1;padding:2px 6px;cursor:pointer;";
+      close.addEventListener("click", function () { try { bar.remove(); } catch (e) {} });
+      bar.appendChild(close);
+      document.body.appendChild(bar);
+      barEl = bar;
+      if (tone === "warn") setTimeout(function () { try { bar.remove(); } catch (e) {} }, 9000);
+    } catch (e) { /* 表示できなくても実行には影響しない */ }
+  }
+
+  var guardBound = false;
+  function bindGuards() {
+    if (guardBound) return;
+    guardBound = true;
+    window.addEventListener("error", function (ev) {
+      var msg = (ev && (ev.message || (ev.error && ev.error.message))) || "";
+      if (!msg) return;
+      showBar("スクリプトのエラー: " + msg + (ev && ev.lineno ? "（" + ev.lineno + "行目）" : "") + "\n（アプリの外では起きない制限が原因のことがあります）", "error");
+    });
+    window.addEventListener("unhandledrejection", function (ev) {
+      var r = ev && ev.reason;
+      showBar("スクリプトのエラー: " + ((r && (r.message || r)) || "Promise の失敗"), "error");
+    });
+  }
+
+  /* 外部のファイル（CDN・フォント・画像）はこのサンドボックスでは読み込めない。
+     スクリプトが読めなかった場合は見た目が崩れるだけでなく動作もしないので、理由を出す。 */
+  function reportBlockedScripts() {
+    try {
+      var list = document.querySelectorAll("script[src]");
+      if (!list.length) return;
+      var first = String(list[0].getAttribute("src") || "");
+      showBar("外部スクリプトは読み込めません（オフライン実行）: " + first, "warn");
+    } catch (e) {}
+  }
+
+  installStorage("localStorage");
+  installStorage("sessionStorage");
+  bindGuards();
+
   /* ------------------------------------------------- アーティファクト描画 */
   var rendered = false;
   window.addEventListener("message", function (event) {
@@ -208,6 +300,12 @@ html,body{margin:0;height:100%;color:#7a7a7a;font:12px/1.6 system-ui,sans-serif}
     if (!window.QwenRoom) window.QwenRoom = api;
     bound = false;
     bind();
+    // 生成コードが実行される前に、ストレージとエラー表示を用意し直す
+    installStorage("localStorage");
+    installStorage("sessionStorage");
+    guardBound = false;
+    bindGuards();
+    setTimeout(reportBlockedScripts, 60);
   });
 
   // 親が取りこぼした場合に備えて、準備できたことも知らせる
