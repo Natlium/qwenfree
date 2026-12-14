@@ -1,4 +1,4 @@
-# QwenFree（v6.5）
+# QwenFree（v6.6）
 
 ローカルLLM / OpenAI互換APIで動く、黒基調のチャットアプリ。
 **v6.0 から、Web 版は Cloudflare Workers（静的アセット＋セキュリティヘッダー）＋中継 Worker の
@@ -6,28 +6,28 @@
 Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.dev/`）を WebView で開く構成**
 になりました（同じ画面・同じ機能）。
 
-- Web 版（v6.5）: <https://room-chat.natlium0000.workers.dev>
+- Web 版（v6.6）: <https://room-chat.natlium0000.workers.dev>
 - 中継 Worker: <https://qwenfree-relay.natlium0000.workers.dev>
 
 ## ディレクトリ構成
 
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
-| `web/` | **最新 v6.5 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
+| `web/` | **最新 v6.6 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
 | `relay/` | **最新の中継 Worker**（NVIDIA NIM へのプロキシ＋`/search`＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
-| `android/` | Android WebView アプリ（v6.5 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
-| `index.html` | v6.5 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
+| `android/` | Android WebView アプリ（v6.6 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
+| `index.html` | v6.6 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
 
 各ディレクトリの詳細は [`web/README.md`](web/README.md) と [`relay/README.md`](relay/README.md)。
 
 ### `index.html` の扱い（重要）
 
-- **Android 版 v6.5 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
-  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.5 の画面（端末ペアリング・招待URL・フィードバックなど）が
+- **Android 版 v6.6 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
+  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.6 の画面（最適なパフォーマンス・端末ペアリング・招待URL・フィードバックなど）が
   そのまま入り、更新は Worker のデプロイだけで反映されます。
 - `android/build.sh` はリポジトリ直下の `index.html` があれば `assets/index.html` に同梱しますが、
   **任意**です（無くてもビルドは通り、`assets/` が空でもエラーになりません）。
-  直下の `index.html` は **v6.5 の単一HTML**（`web/public` の HTML/CSS/JS と
+  直下の `index.html` は **v6.6 の単一HTML**（`web/public` の HTML/CSS/JS と
   `artifact-sandbox.html` を 1 枚にまとめたもの）で、オフライン時の予備として同梱されます。
 - WebView 側は `file://` を使わないので、`setAllowFileAccess(false)` /
   `setAllowUniversalAccessFromFileURLs(false)` にしてあります。v6.5 では **`isInAppUrl()` は https のみ**
@@ -37,6 +37,26 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `startVoiceInput`）経由で行います（`web/public/app.js` 側で連携）。
 - 旧 `relay-worker.js`（v5.5 の単一ファイル中継。`Access-Control-Allow-Origin: *`）は v6.5 で削除しました。
   中継は `relay/` だけです。
+
+## v6.6 のポイント（2026-12-14）— 最適なパフォーマンス（モデル3分類の自動最適化）
+
+モデルごとに専用プロンプトを書く代わりに、モデル ID から **推論 / 大型 / 小型** の3種類に自動分類し、
+種類ごとの専用システムプロンプト（英語・短め）と生成パラメータを当てます。
+
+1. **設定 →「生成」→「最適なパフォーマンス」**（`#s-opt-perf`、`S.optPerf`、初期値 ON）。
+   OFF にすると従来どおり手動パラメータ＋標準プロンプトだけで動きます。
+2. **分類**（`classifyModel`）: `deepseek.*r1|glm.*4.*plus|glm.*zero|minimax|step|kimi.*think|gpt-oss|qwq|o1|o3|reason`
+   → 推論、`8b|7b|3b|2b|1b|1.5b|4b|mini|instant|small`（区切り付き）→ 小型、それ以外 → 大型。
+   サイズ判定を区切り付きにしているのは、MoE の `-a3b` / `-a12b`（専門家数）を小型と誤判定しないため。
+3. **プロンプト**: 基本ルール（日時・Markdown・アーティファクト・タイマー等）はそのままに、末尾へ
+   `【最適化指示】` として付与。フォールバックで別の種類のモデルに切り替わったら、プロンプトも差し替えます。
+4. **パラメータ**（送信時だけ調整し、スライダーの値は変えません）
+   - 推論: `temperature` は設定値、`max_tokens` は下げない、`reasoning_effort` を思考レベルから送信
+     （なし・低 → `low`、中 → `medium`、高 → `high`。NIM が受け付けることは実測確認済み）
+   - 大型: `temperature` を 0.3 以下に
+   - 小型: `temperature` を 0.2 以下、`max_tokens` を 800 以下に
+5. **ペアリング**: 設定のエクスポート／インポートに `optPerf` を追加（v6.5 以前の端末は ON 扱い）。
+6. **表記**: `v6.6`（`APP_VERSION = "6.6"`）、Android は `versionCode 55` / `versionName 6.6`。
 
 ## v6.5 のポイント（2026-12-14）— セキュリティ強化（Gemini・Claude 両監査の指摘をすべて解消）
 
@@ -176,14 +196,14 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 
 ### Android
 
-Android 版 v6.5（`versionCode 50` / `versionName 6.5`）は、Web 版 v6.5 を WebView で開く
+Android 版 v6.6（`versionCode 55` / `versionName 6.6`）は、Web 版 v6.6 を WebView で開く
 アプリです。APK は **ローカルビルド**（下の「ビルド（Android）」）で作り、
-[Releases](https://github.com/Natlium/qwenfree/releases) の `v6.5` に置いています。
+[Releases](https://github.com/Natlium/qwenfree/releases) の `v6.6` に置いています。
 
 - `.github/workflows/android-apk.yml`（`main` への push と手動実行で APK を作るワークフロー）は
   リポジトリに**同梱**していますが、**まだ push できていません**。GitHub 連携アプリに
   **Workflows 権限**が無いため、`.github/workflows/` 配下は push が拒否されます。
-  権限を追加すれば、そのまま Actions の **Android APK** → **Artifacts**（`QwenFree-v6.5.apk`）から
+  権限を追加すれば、そのまま Actions の **Android APK** → **Artifacts**（`QwenFree-v6.6.apk`）から
   取得できるようになります（署名はシークレット `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASS` があれば
   それを使い、無ければ CI 用の使い捨て鍵になります）。
 - 現在の配布 APK は、これまでと同じ鍵（`CN=QwenFree Local`）で署名しているので、v6.4 の上に
