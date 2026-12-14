@@ -20,9 +20,21 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET/POST | `/room/:code/presence` | `{ members: {...} }` / `{ ok: true }` |
 | GET | `/room/:code/game[?since=N&sv=V]` | `{ game, stateVersion, state?, events, lastSeq, members }`（`sv` が現行版と同じなら `state` は省く。`?code=1` でゲームの HTML も返す） |
 | POST | `/room/:code/game` | `{ action }`: `share_game` `{id,title,code,host}` / `set_state` `{state}` / `send_event` `{payload,from}` / `clear_game` |
-| POST | `/feedback` | フィードバックの保存。`{ kind: bug\|request\|ui\|model, body, context? }` → `{ ok, id, count }`（Durable Object `FeedbackBox`） |
+| POST | `/feedback` | フィードバックの保存。`{ kind: bug\|request\|ui\|model, body, context? }` → `{ ok, id, count }`（Durable Object `FeedbackBox`。保存は最大 1000 件） |
+| GET | `/feedback/list?limit=N` | **管理者専用**。`Authorization: Bearer <FEEDBACK_ADMIN_TOKEN>` の一致だけで許可（Origin 不要・CORS なし）。新しい順に `{ ok, count, limit, items: [{ id, at, kind, body, country, context }] }`。未設定・不一致は 401 |
 | POST | `/pair/create` | 設定ペアリングの預かり。`{ idHash, iv, ciphertext }` → `{ ok, expiresAt, expiresIn }`（Durable Object `PairBox`。暗号文 40KB まで）。平文の `settings` / `memories` / `code` は **400 で拒否** |
 | POST | `/pair/claim` | 暗号文の引き換え。`{ idHash }` → `{ ok, iv, ciphertext, expiresAt }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+
+## v6.7 の変更（2026-12-15）— フィードバック上限と閲覧API・GETレート制限
+
+- **`FeedbackBox` に件数上限**（`MAX_FEEDBACK = 1000`）。超過分は古い行から削除し、スパムでストレージが肥大化しません。
+- **管理者用 `GET /feedback/list` を追加**。`wrangler secret put FEEDBACK_ADMIN_TOKEN` で設定した値と
+  `Authorization: Bearer ...` を、両方を SHA-256 にしてから XOR で比べる定数時間比較で検証します
+  （先頭一致位置の時間差が出ない）。未設定・不一致はどちらも同じ 401。
+  管理スクリプト（curl 等）から叩けるよう、この経路だけ Origin 完全一致を要求しません。CORS ヘッダーは付けません。
+  `?limit=` は既定 200・上限 1000、IP 30/分。
+- **`GET /room/:code/{messages,memory,presence,game}` にレート制限**（`RateBox`、1IP 240回/分）。
+  アプリは 2 秒ごとに 3 本読むので 1 クライアント 90 回/分。背面タブはブラウザがタイマーを絞るため通常利用では当たりません。
 
 ## v6.5 の変更（2026-12-14）— ゼロ知識ペアリング・レート制限の DO 集約
 

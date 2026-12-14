@@ -48,6 +48,12 @@ const MAX_GAME_BODY_BYTES = 240 * 1024;
 const RATE_MODELS = { limit: 60, windowMs: 60_000 };
 const RATE_CHAT = { limit: 20, windowMs: 60_000 };
 const RATE_ROOM_WRITE = { limit: 120, windowMs: 60_000 };
+/**
+ * v6.7: ルームの読み取り（GET /room/:code/{messages,memory,presence,game}）の枠。
+ * アプリは 2 秒ごとに messages / presence / game の 3 本を読むので 1 クライアント 90 回/分。
+ * 同じ回線で 2〜3 台使っても詰まらないよう 240 回/分にする（以前は制限なし）。
+ */
+const RATE_ROOM_READ = { limit: 240, windowMs: 60_000 };
 /** ゲームの状態書き込みは対戦中に増えるので専用の枠（GET は数えない） */
 const RATE_GAME_WRITE = { limit: 240, windowMs: 60_000 };
 const RATE_SEARCH = { limit: 20, windowMs: 60_000 };
@@ -56,6 +62,8 @@ const RATE_NEWS = { limit: 15, windowMs: 60_000 };
 const RATE_FEEDBACK = { limit: 6, windowMs: 60_000 };
 const RATE_PAIR_CREATE = { limit: 10, windowMs: 60_000 };
 const RATE_PAIR_CLAIM = { limit: 15, windowMs: 60_000 };
+/** 管理者用フィードバック閲覧（トークンを持っている前提なので控えめ） */
+const RATE_FEEDBACK_LIST = { limit: 30, windowMs: 60_000 };
 
 /** フィードバック本文の上限（文字数）とボディ上限 */
 const MAX_FEEDBACK_CHARS = 4000;
@@ -100,6 +108,8 @@ interface Env {
   PAIR_BOX: DurableObjectNamespace;
   RATE_BOX: DurableObjectNamespace;
   NVIDIA_API_KEY?: string;
+  /** v6.7: GET /feedback/list を開ける管理者トークン（wrangler secret） */
+  FEEDBACK_ADMIN_TOKEN?: string;
 }
 
 /** すべてのレスポンスに共通で付けるセキュリティヘッダー */
@@ -292,6 +302,14 @@ export default {
     const url = new URL(request.url);
     const origin = request.headers.get("Origin") || "";
     const originOk = ALLOWED_ORIGINS.has(origin);
+
+    /* v6.7: 管理者用のフィードバック閲覧（GET /feedback/list）。
+       管理スクリプト（curl 等）から叩くため Origin ヘッダーは要求せず、
+       FEEDBACK_ADMIN_TOKEN との Bearer 一致だけで許可する。
+       ブラウザの画面から叩かれる想定はないので CORS ヘッダーは付けない。 */
+    if (url.pathname === "/feedback/list") {
+      return await handleFeedbackList(request, env, url);
+    }
 
     // プリフライト
     if (request.method === "OPTIONS") {
@@ -636,6 +654,68 @@ async function handleFeedback(request: Request, env: Env, cors: Record<string, s
 }
 
 /**
+ * GET /feedback/list — 保存済みのフィードバックを新しい順に返す（管理者専用）。
+ *
+ * - 管理者トークン（環境変数 FEEDBACK_ADMIN_TOKEN）との Bearer 一致だけで許可する。
+ *   トークンは固定長で比べるため、先に両方を SHA-256 にしてから XOR で比較する
+ * - 不一致・未設定は 401（どちらも同じ応答で、設定の有無を外から探れない）
+ * - `?limit=` で件数を指定できる（既定 200、上限は FeedbackBox と同じ 1000）
+ */
+async function handleFeedbackList(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.method !== "GET") return errorJson(405, "GET のみ利用できます。");
+
+  const expected = env.FEEDBACK_ADMIN_TOKEN || "";
+  const authHeader = request.headers.get("Authorization") || "";
+  const given = (/^Bearer\s+(\S+)/i.exec(authHeader.trim()) || [])[1] || "";
+  if (!expected || !given || !(await constantTimeEqual(given, expected))) {
+    return errorJson(401, "認証が必要です。");
+  }
+
+  const rate = await checkRate(env, clientIp(request), "feedbacklist", RATE_FEEDBACK_LIST);
+  if (rate.limited) return tooMany("読み出しが多すぎます。しばらく待ってください。", rate.retryAfter, {});
+
+  const requested = Number(url.searchParams.get("limit") || "0");
+  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.floor(requested), 1000) : 200;
+
+  const stub = env.FEEDBACK_GLOBAL.get(env.FEEDBACK_GLOBAL.idFromName("global"));
+  const res = await stub.fetch(
+    new Request("https://feedback.internal/feedback/list?limit=" + encodeURIComponent(String(limit))),
+  );
+  const data = (await res.json().catch(() => null)) as
+    | { ok?: boolean; count?: number; items?: unknown[] }
+    | null;
+  if (!res.ok || !data || !data.ok) {
+    return errorJson(502, "フィードバックを読み出せませんでした。");
+  }
+  return json(
+    {
+      ok: true,
+      count: typeof data.count === "number" ? data.count : 0,
+      limit,
+      items: Array.isArray(data.items) ? data.items : [],
+    },
+    200,
+  );
+}
+
+/**
+ * 長さに左右されない文字列比較。両方を SHA-256（32 バイト固定）にしてから
+ * すべてのバイトを XOR で見るので、一致しない先頭位置による時間差が出ない。
+ */
+async function constantTimeEqual(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [ha, hb] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const x = new Uint8Array(ha);
+  const y = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < x.length; i += 1) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+/**
  * POST /pair/create — クライアントが作った idHash と暗号文を 5 分だけ預かる。
  *
  * - 受け取るのは { idHash, iv, ciphertext } だけ。コード文字列・暗号鍵・平文の設定は
@@ -823,6 +903,13 @@ async function handleRoom(
     const declared = Number(request.headers.get("content-length") || "0");
     if (Number.isFinite(declared) && declared > bodyLimit) {
       return errorJson(413, "リクエストが大きすぎます。", cors);
+    }
+  } else {
+    /* v6.7: 読み取り（ポーリング）にも枠を置く。以前は GET が無制限で、
+       同じ回線から回し続ければ DO の読み出しをいくらでも増やせた。 */
+    const readVerdict = await checkRate(env, clientIp(request), "roomread", RATE_ROOM_READ);
+    if (readVerdict.limited) {
+      return tooMany("読み出しが多すぎます。しばらく待ってください。", readVerdict.retryAfter, cors);
     }
   }
 

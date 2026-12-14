@@ -1,4 +1,4 @@
-# QwenFree（v6.6）
+# QwenFree（v6.7）
 
 ローカルLLM / OpenAI互換APIで動く、黒基調のチャットアプリ。
 **v6.0 から、Web 版は Cloudflare Workers（静的アセット＋セキュリティヘッダー）＋中継 Worker の
@@ -6,28 +6,28 @@
 Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.dev/`）を WebView で開く構成**
 になりました（同じ画面・同じ機能）。
 
-- Web 版（v6.6）: <https://room-chat.natlium0000.workers.dev>
+- Web 版（v6.7）: <https://room-chat.natlium0000.workers.dev>
 - 中継 Worker: <https://qwenfree-relay.natlium0000.workers.dev>
 
 ## ディレクトリ構成
 
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
-| `web/` | **最新 v6.6 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
+| `web/` | **最新 v6.7 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
 | `relay/` | **最新の中継 Worker**（NVIDIA NIM へのプロキシ＋`/search`＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
-| `android/` | Android WebView アプリ（v6.6 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
-| `index.html` | v6.6 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
+| `android/` | Android WebView アプリ（v6.7 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
+| `index.html` | v6.7 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
 
 各ディレクトリの詳細は [`web/README.md`](web/README.md) と [`relay/README.md`](relay/README.md)。
 
 ### `index.html` の扱い（重要）
 
-- **Android 版 v6.6 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
-  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.6 の画面（最適なパフォーマンス・端末ペアリング・招待URL・フィードバックなど）が
+- **Android 版 v6.7 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
+  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.7 の画面（最適なパフォーマンス・端末ペアリング・招待URL・フィードバックなど）が
   そのまま入り、更新は Worker のデプロイだけで反映されます。
 - `android/build.sh` はリポジトリ直下の `index.html` があれば `assets/index.html` に同梱しますが、
   **任意**です（無くてもビルドは通り、`assets/` が空でもエラーになりません）。
-  直下の `index.html` は **v6.6 の単一HTML**（`web/public` の HTML/CSS/JS と
+  直下の `index.html` は **v6.7 の単一HTML**（`web/public` の HTML/CSS/JS と
   `artifact-sandbox.html` を 1 枚にまとめたもの）で、オフライン時の予備として同梱されます。
 - WebView 側は `file://` を使わないので、`setAllowFileAccess(false)` /
   `setAllowUniversalAccessFromFileURLs(false)` にしてあります。v6.5 では **`isInAppUrl()` は https のみ**
@@ -37,6 +37,30 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `startVoiceInput`）経由で行います（`web/public/app.js` 側で連携）。
 - 旧 `relay-worker.js`（v5.5 の単一ファイル中継。`Access-Control-Allow-Origin: *`）は v6.5 で削除しました。
   中継は `relay/` だけです。
+
+## v6.7 のポイント（2026-12-15）— セキュリティ残件の解消（招待URLのフラグメント化・フィードバック閲覧API・GETレート制限・サンドボックスCSP）
+
+1. **招待URLをフラグメント（`#room=CODE`）に変更**（`web/public/app.js` の `inviteUrl()`）。
+   フラグメントはブラウザからサーバーへ送られないため、アクセスログや `Referer` にルームコードが残りません。
+   読み込み側（`handleInviteFromUrl()`）は `#room=` を優先し、旧 `?room=` も後方互換で読みます。
+   入室後は `history.replaceState` で URL からコードを消します（`clearInviteQuery()`）。
+2. **`FeedbackBox` の件数上限と管理者用の閲覧API**:
+   - `MAX_FEEDBACK = 1000` を超えたら古い行から削除（スパムでストレージが肥大化しない）。
+   - `GET /feedback/list?limit=`（既定200・上限1000）を追加。`FEEDBACK_ADMIN_TOKEN` と
+     `Authorization: Bearer ...` を **SHA-256 に落としてから定数時間比較**し、一致時だけ新しい順の JSON を返します。
+     管理スクリプトから叩けるよう、この経路だけ Origin 完全一致を要求しません（CORS ヘッダーは付けません）。未設定・不一致は 401。
+3. **`GET /room/:code/{messages,memory,presence,game}` にレート制限**（`relay/src/index.ts`、`RateBox`、1IP 240回/分）。
+   アプリは 2 秒ごとに 3 本（messages / presence / game）を読むので 1 クライアント 90 回/分。
+   背面タブはブラウザがタイマーを絞るため、実測でも通常利用では当たりません（ローカルで 240 回目から 429・`Retry-After` 付きを確認）。
+4. **単一HTML版のアーティファクトサンドボックスに CSP メタタグを追加**（`web/public/artifact-sandbox.html`）。
+   `default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none';`
+   Blob URL で開く単一HTML版でも、配信版（HTTP ヘッダーの `SANDBOX_CSP`）と同じ制限が効きます。
+5. **`allow-modals` を削除**（アーティファクト／ルームゲームの iframe は `sandbox="allow-scripts"` のみ）。
+   無限 `alert()` によるフリーズや、偽の入力画面を出すフィッシングを防ぎます。
+6. **ペアリング適用時の API キー保護**（`applyImportedSettings()`）。
+   接続先 URL が変わるインポートで `apikey` が含まれていない場合、既存の `S.apikey` を引き継がず空にします。
+   接続先だけ差し替えて既存キーを外部 URL へ送らせる経路を塞ぎました（同じ接続先のインポートでは従来どおりキーは残ります）。
+7. **表記**: `v6.7`（`APP_VERSION = "6.7"`）、Android は `versionCode 56` / `versionName 6.7`。
 
 ## v6.6 のポイント（2026-12-14）— 最適なパフォーマンス（モデル3分類の自動最適化）
 
@@ -197,14 +221,14 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 
 ### Android
 
-Android 版 v6.6（`versionCode 55` / `versionName 6.6`）は、Web 版 v6.6 を WebView で開く
+Android 版 v6.7（`versionCode 56` / `versionName 6.7`）は、Web 版 v6.7 を WebView で開く
 アプリです。APK は **ローカルビルド**（下の「ビルド（Android）」）で作り、
-[Releases](https://github.com/Natlium/qwenfree/releases) の `v6.6` に置いています。
+[Releases](https://github.com/Natlium/qwenfree/releases) の `v6.7` に置いています。
 
 - `.github/workflows/android-apk.yml`（`main` への push と手動実行で APK を作るワークフロー）は
   リポジトリに**同梱**していますが、**まだ push できていません**。GitHub 連携アプリに
   **Workflows 権限**が無いため、`.github/workflows/` 配下は push が拒否されます。
-  権限を追加すれば、そのまま Actions の **Android APK** → **Artifacts**（`QwenFree-v6.6.apk`）から
+  権限を追加すれば、そのまま Actions の **Android APK** → **Artifacts**（`QwenFree-v6.7.apk`）から
   取得できるようになります（署名はシークレット `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASS` があれば
   それを使い、無ければ CI 用の使い捨て鍵になります）。
 - 現在の配布 APK は、これまでと同じ鍵（`CN=QwenFree Local`）で署名しているので、v6.4 の上に

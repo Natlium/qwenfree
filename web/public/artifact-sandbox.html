@@ -4,6 +4,10 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <meta name="color-scheme" content="dark light" />
+<!-- v6.7: 単一HTML版は blob URL でこの文書を開くため HTTP ヘッダーの CSP が付かない。
+     配信版の SANDBOX_CSP と同じ意図（インラインだけ許可・ネットワーク禁止・
+     外部URLの画像やメディアも禁止）を、文書自身のメタタグでも担保する。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none';" />
 <title>Artifact</title>
 <style>
 html,body{margin:0;height:100%;color:#7a7a7a;font:12px/1.6 system-ui,sans-serif}

@@ -4,7 +4,13 @@
  * アプリの「フィードバック」画面から届いた報告を、SQLite ストレージに 1 行ずつ残す。
  * 入力の検証（種類・文字数・サイズ）は呼び出し元の Worker（/feedback）で済ませてあり、
  * ここでも念のため型と長さを見る。IP アドレスは保存しない（国だけ）。
+ * v6.7: 保存件数に上限（MAX_FEEDBACK）を設け、超えたら古い行から消す（ストレージ肥大化防止）。
+ * 管理者用の読み出し（GET /feedback/list）は Worker がトークンを確かめてから呼ぶ。
  */
+const MAX_FEEDBACK = 1000;
+/** 一覧の既定件数（?limit= を省略したとき） */
+const DEFAULT_LIST_LIMIT = 200;
+
 export class FeedbackBox implements DurableObject {
   private state: DurableObjectState;
 
@@ -60,13 +66,56 @@ export class FeedbackBox implements DurableObject {
       );
       const rows = [...sql.exec("SELECT COUNT(*) AS n FROM feedback")];
       const count = rows.length ? Number((rows[0] as { n: number }).n) : 0;
-      return json({ ok: true, id, count }, 200);
+      /* v6.7: 上限を超えた分は古い行から消す（同時に来ても上限を超えない） */
+      if (count > MAX_FEEDBACK) {
+        sql.exec(
+          "DELETE FROM feedback WHERE id IN (SELECT id FROM feedback ORDER BY at ASC, rowid ASC LIMIT ?)",
+          count - MAX_FEEDBACK,
+        );
+      }
+      return json({ ok: true, id, count: Math.min(count, MAX_FEEDBACK) }, 200);
     }
 
     if (request.method === "GET" && url.pathname === "/feedback/count") {
       const rows = [...sql.exec("SELECT COUNT(*) AS n FROM feedback")];
       const count = rows.length ? Number((rows[0] as { n: number }).n) : 0;
       return json({ ok: true, count }, 200);
+    }
+
+    /* 管理者用の一覧（新しい順）。呼び出し元の Worker が Bearer トークンを
+       確かめてからここへ来るので、ここでは件数の整形だけを行う。 */
+    if (request.method === "GET" && url.pathname === "/feedback/list") {
+      const requested = Number(url.searchParams.get("limit") || "0");
+      const limit =
+        Number.isFinite(requested) && requested > 0
+          ? Math.min(Math.floor(requested), MAX_FEEDBACK)
+          : DEFAULT_LIST_LIMIT;
+      const rows = [
+        ...sql.exec(
+          "SELECT id, at, kind, body, context, country FROM feedback ORDER BY at DESC, rowid DESC LIMIT ?",
+          limit,
+        ),
+      ];
+      const items = rows.map((r) => {
+        const row = r as { id: string; at: number; kind: string; body: string; context: string; country: string };
+        let context: unknown = {};
+        try {
+          context = JSON.parse(String(row.context || "{}"));
+        } catch {
+          context = { raw: String(row.context || "").slice(0, 2000) };
+        }
+        return {
+          id: String(row.id),
+          at: Number(row.at) || 0,
+          kind: String(row.kind),
+          body: String(row.body),
+          country: String(row.country || ""),
+          context,
+        };
+      });
+      const totalRows = [...sql.exec("SELECT COUNT(*) AS n FROM feedback")];
+      const total = totalRows.length ? Number((totalRows[0] as { n: number }).n) : 0;
+      return json({ ok: true, count: total, limit, items }, 200);
     }
 
     return json({ error: { message: "not found" } }, 404);

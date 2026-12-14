@@ -8,7 +8,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const APP_VERSION = "6.6";
+  const APP_VERSION = "6.7";
   /* 「最大生成トークン」が無制限（0）のときに送る max_tokens。
      以前は 0 のとき max_tokens を一切送らず、NVIDIA NIM 側のモデル既定上限（小さい値）に当たって
      思考だけで使い切られ、GLM / MiniMax / Mistral でアーティファクトが切れていた。
@@ -933,7 +933,7 @@
     }
     return '<div class="artifact" data-art-key="' + id + '" data-art-kind="html" data-art-title="' + name + '">' +
       '<div class="artifact-head"><span class="artifact-title">' + name + note + "</span>" + artifactButtons(true) + "</div>" +
-      '<iframe class="artifact-frame" data-art-key="' + id + '" title="' + name + '" src="' + SANDBOX_PAGE + '" sandbox="allow-scripts allow-forms allow-modals"></iframe>' +
+      '<iframe class="artifact-frame" data-art-key="' + id + '" title="' + name + '" src="' + SANDBOX_PAGE + '" sandbox="allow-scripts"></iframe>' +
       "</div>";
   }
 
@@ -4177,17 +4177,25 @@
     const bool = (v) => (typeof v === "boolean" ? v : null);
     let n = 0;
 
+    const prevUrl = String(S.url || "").trim();
     const url = "url" in raw ? text(raw.url, 300) : null;
+    let urlApplied = false;
     if (url && /^https?:\/\/\S+$/i.test(url)) {
       S.url = url.trim();
       S.urlPreset = isDefaultUrl() ? "default" : "custom";
       if (S.urlPreset === "custom") S.customUrl = S.url;
+      urlApplied = true;
       n += 1;
     }
     const fmt = "apiFormat" in raw ? text(raw.apiFormat, 10) : null;
     if (fmt === "openai" || fmt === "ollama") { S.apiFormat = fmt; n += 1; }
     const key = "apikey" in raw ? text(raw.apikey, 300) : null;
-    if (key && key.trim()) { S.apikey = key.trim(); n += 1; }
+    const hasKey = !!(key && key.trim());
+    if (hasKey) { S.apikey = String(key).trim(); n += 1; }
+    /* v6.7: 接続先だけを差し替えるインポート（apikey なし）では、いまの API キーを
+       知らない外部 URL に送ってしまわぬよう、キーを引き継がず空にする。
+       （url が今回変わったときだけ。同じ接続先なら従来どおりキーは残る） */
+    if (urlApplied && !hasKey && String(S.url || "").trim() !== prevUrl) S.apikey = "";
     const model = "model" in raw ? text(raw.model, 120) : null;
     if (model && (model === AUTO_MODEL || /^[A-Za-z0-9._:/@+-]{2,120}$/.test(model))) {
       S.model = model;
@@ -4532,18 +4540,19 @@
     return Array.from(buf, (b) => A[b % 32]).join("");
   }
 
-  /* 招待URL（このルームに直接入れるURL） */
+  /* 招待URL（このルームに直接入れるURL）。
+     v6.7: ルームコードはフラグメント（#room=CODE）に載せる。フラグメントは
+     ブラウザからサーバーへ送られないので、アクセスログや Referer にコードが残らない。 */
   function inviteUrl(code) {
     const c = String(code || "").trim().toUpperCase();
     if (!c) return "";
     try {
       const u = new URL(location.href);
-      u.hash = "";
       u.search = "";
-      u.searchParams.set("room", c);
+      u.hash = "room=" + encodeURIComponent(c);
       return u.toString();
     } catch (e) {
-      return location.origin + "/?room=" + encodeURIComponent(c);
+      return location.origin + "/#room=" + encodeURIComponent(c);
     }
   }
 
@@ -5182,12 +5191,15 @@
     $("room-backdrop").hidden = true;
   }
 
-  /* 招待URL（?room=CODE）で開かれたとき:
+  /* 招待URL（#room=CODE、旧形式の ?room=CODE も可）で開かれたとき:
      コードを入れて、名前が保存済みならそのまま入室し、未入力なら名前入力を促す。 */
   function handleInviteFromUrl() {
     let code = "";
     try {
-      code = String(new URL(location.href).searchParams.get("room") || "").trim().toUpperCase();
+      const u = new URL(location.href);
+      /* v6.7: フラグメント（#room=CODE）を優先し、旧 ?room=CODE も読めるようにする */
+      const fromFragment = new URLSearchParams(String(u.hash || "").replace(/^#/, "")).get("room") || "";
+      code = String(fromFragment || u.searchParams.get("room") || "").trim().toUpperCase();
     } catch (e) { return false; }
     if (!/^[A-HJ-NP-Z2-9]{8,12}$/.test(code)) return false;
     let saved = "";
@@ -5206,12 +5218,16 @@
     return true;
   }
 
-  /* 入室後、URL の ?room= を消す（再読み込みで二重に入らないように） */
+  /* 入室後、URL からルームコード（#room= / ?room=）を消す
+     （再読み込みで二重に入らないように・履歴に残らないように） */
   function clearInviteQuery() {
     try {
       const u = new URL(location.href);
-      if (!u.searchParams.has("room")) return;
-      u.searchParams.delete("room");
+      const hadQuery = u.searchParams.has("room");
+      const hadHash = /(^#|&)room=/.test(u.hash || "");
+      if (!hadQuery && !hadHash) return;
+      if (hadQuery) u.searchParams.delete("room");
+      if (hadHash) u.hash = "";
       const q = u.searchParams.toString();
       history.replaceState(null, "", u.pathname + (q ? "?" + q : "") + (u.hash || ""));
     } catch (e) {}
