@@ -10,6 +10,8 @@
   // 標準 API の上流（OpenAI互換）。2026-12-15 に NVIDIA NIM から TokenHarbor へ切り替えた。
   // 差し替えはこの値を変えるだけでよい（コードは env.UPSTREAM_BASE を優先する）。
   // API キーは secret: wrangler secret put DEFAULT_API_KEY
+  // Groq は別の定数（GROQ_UPSTREAM_BASE = https://api.groq.com/openai/v1）に固定し、
+  // API キーは secret: wrangler secret put GROQ_API_KEY
   "vars": {
     "UPSTREAM_BASE": "https://tokenharbor.ai/v1"
   },

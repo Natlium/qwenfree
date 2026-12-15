@@ -12,6 +12,7 @@ export { RelayRoom, FeedbackBox, PairBox, RateBox };
  * QwenFree 用の中継 Worker。
  *
  * - 上流（OpenAI互換。2026-12-15 から TokenHarbor）へのプロキシ: GET /v1/models, POST /v1/chat/completions
+ * - Groq（2026-12-15 に標準へ統合）: モデル ID の "groq/" 接頭辞で振り分け、Groq の OpenAI 互換 API へ転送
  * - Web 検索: GET /search?q=... （上流は固定。タイトル・URL・スニペットの JSON を返す）
  * - 天気: GET /weather?q=... （Open-Meteo の地名検索＋予報。API キー不要・上流固定）
  * - ニュース: GET /news?q=... （Google News RSS → NHK / Yahoo の順。上流固定）
@@ -47,6 +48,75 @@ const DEFAULT_UPSTREAM_BASE = "https://tokenharbor.ai/v1";
 function upstreamBase(env: Env): string {
   const raw = (env.UPSTREAM_BASE || "").trim().replace(/\/+$/, "");
   return /^https:\/\/[^\s]+$/i.test(raw) ? raw : DEFAULT_UPSTREAM_BASE;
+}
+
+/*
+ * Groq（OpenAI 互換）の上流。2026-12-15 に標準（Default API）へ統合した。
+ * URL はクライアントから受け付けず、この定数だけ（SSRF 防止）。
+ * API キーは secret: wrangler secret put GROQ_API_KEY
+ */
+const GROQ_UPSTREAM_BASE = "https://api.groq.com/openai/v1";
+/** Groq 由来のモデル ID に付ける接頭辞（中継が Groq へ振り分ける目印。ID 衝突も避ける） */
+const GROQ_MODEL_PREFIX = "groq/";
+/** 接頭辞を除いた Groq のモデル ID の形（上流への JSON に載せるだけなので URL には使わない） */
+const GROQ_MODEL_ID_PATTERN = /^[A-Za-z0-9._:\/-]{1,120}$/;
+/**
+ * Groq の一覧のうち、チャット以外専用（音声認識・TTS・プロンプトガード）を外すための目印。
+ * 2026-12-15 の実レスポンスでは whisper-large-v3(-turbo) / canopylabs/orpheus-* /
+ * meta-llama/llama-prompt-guard-2-* / openai/gpt-oss-safeguard-20b が該当した。
+ */
+const GROQ_NON_CHAT_PATTERN =
+  /(whisper|transcri|speech|(^|[^a-z])tts([^a-z]|$)|orpheus|playai|guard|safeguard|moderation|embed|rerank)/i;
+
+/** Groq の API キー（サーバー側。wrangler secret put GROQ_API_KEY） */
+function groqApiKey(env: Env): string {
+  return (env.GROQ_API_KEY || "").trim();
+}
+
+/**
+ * Groq へ送る Authorization ヘッダー。
+ * サーバーの GROQ_API_KEY を優先し、未設定のときだけクライアントの Bearer を使う。
+ * 利用者が設定したキー（TokenHarbor 用）を別会社の Groq へ渡さないための順序。
+ */
+function groqAuthorization(request: Request, env: Env): string {
+  const server = groqApiKey(env);
+  if (server) return "Bearer " + server;
+  return clientAuthorization(request) || "";
+}
+
+/** Groq の一覧から、チャットで使えるモデルだけを残す */
+function isGroqChatModel(entry: Record<string, unknown>): boolean {
+  const id = typeof entry.id === "string" ? entry.id : "";
+  if (!id) return false;
+  if (entry.active === false) return false;
+  const outputs = entry.output_modalities;
+  if (Array.isArray(outputs) && outputs.length) {
+    const kinds = outputs.map((m) => String(m).toLowerCase());
+    if (!kinds.includes("text")) return false;
+  }
+  return !GROQ_NON_CHAT_PATTERN.test(id);
+}
+
+/** 上流のモデル一覧を取り出す（失敗は UpstreamModelsError にして、呼び出し側で扱う） */
+class UpstreamModelsError extends Error {
+  status: number;
+  detail: string;
+  constructor(status: number, detail: string) {
+    super(detail || "models error");
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+async function fetchUpstreamModels(base: string, auth: string): Promise<unknown[]> {
+  const res = await fetch(base + "/models", {
+    method: "GET",
+    headers: { Authorization: auth, Accept: "application/json" },
+  });
+  if (!res.ok) throw new UpstreamModelsError(res.status, await upstreamDetail(res));
+  const data = (await res.json().catch(() => null)) as { data?: unknown } | null;
+  if (!data || !Array.isArray(data.data)) throw new UpstreamModelsError(502, "モデル一覧の形式が想定と違います。");
+  return data.data;
 }
 
 /** サーバー側の API キー（新しい DEFAULT_API_KEY を優先し、旧 NVIDIA_API_KEY はフォールバック） */
@@ -102,8 +172,12 @@ const MAX_PAIR_IV_CHARS = 64;
  * 無制限（32768）で上げた max_tokens を上流が拒否したときに、順に下げて再試行する値。
  * 2026-12-14 の確認では GLM / MiniMax / Mistral はいずれも 32768 を受け付けたが、
  * モデル側の上限が変わってもアーティファクトが切れないように保険を置く。
+ * 2026-12-15 の Groq 追加で 16384（qwen/qwen3.8-27b）・4096（allam-2-7b）の上限が判明したため、
+ * 4096 / 2048 も候補に加える（上流がエラー文に上限値を書く場合はそちらを優先する）。
  */
-const MAX_TOKEN_FALLBACKS = [16384, 8192];
+const MAX_TOKEN_FALLBACKS = [16384, 8192, 4096, 2048];
+/** 上流エラーの本文から読み取った上限に合わせて再試行する回数の上限 */
+const MAX_PARAM_RETRIES = 5;
 
 /** 検索クエリの長さ制限 */
 const MIN_QUERY_CHARS = 1;
@@ -129,6 +203,8 @@ interface Env {
   NVIDIA_API_KEY?: string;
   /** 上流 URL の差し替え用（未設定なら DEFAULT_UPSTREAM_BASE） */
   UPSTREAM_BASE?: string;
+  /** Groq の API キー（wrangler secret put GROQ_API_KEY）。標準の groq/ モデルだけに使う */
+  GROQ_API_KEY?: string;
   /** v6.7: GET /feedback/list を開ける管理者トークン（wrangler secret） */
   FEEDBACK_ADMIN_TOKEN?: string;
 }
@@ -311,13 +387,6 @@ async function upstreamDetail(upstream: Response): Promise<string> {
   return String(detail).replace(/\s+/g, " ").slice(0, 240);
 }
 
-/** 上流のエラー応答を、内部情報を含まない形に整える */
-async function upstreamErrorResponse(upstream: Response, extra: Record<string, string>): Promise<Response> {
-  const detail = await upstreamDetail(upstream);
-  const status = upstream.status >= 500 ? 502 : upstream.status;
-  return errorJson(status, "上流 API がエラーを返しました。" + (detail ? " " + detail : ""), extra);
-}
-
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -404,18 +473,51 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
   const rate = await checkRate(env, clientIp(request), "models", RATE_MODELS);
   if (rate.limited) return tooMany("リクエストが多すぎます。しばらく待ってください。", rate.retryAfter, cors);
 
-  const auth = clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
-  if (!auth) return errorJson(503, "サーバーの API キーが未設定です。", cors);
+  const tokenAuth = clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
+  const groqAuth = groqAuthorization(request, env);
+  if (!tokenAuth && !groqAuth) return errorJson(503, "サーバーの API キーが未設定です。", cors);
 
-  const upstream = await fetch(upstreamBase(env) + "/models", {
-    method: "GET",
-    headers: { Authorization: auth, Accept: "application/json" },
-  });
-  if (!upstream.ok) return upstreamErrorResponse(upstream, cors);
+  /* 2026-12-15: 標準（Default API）の一覧は TokenHarbor（:free）と Groq の統合。
+     Promise.allSettled で並列に取り、片方が一時エラーでももう片方は返す。 */
+  const [token, groq] = await Promise.allSettled([
+    tokenAuth ? fetchUpstreamModels(upstreamBase(env), tokenAuth) : Promise.reject(new UpstreamModelsError(503, "")),
+    groqAuth ? fetchUpstreamModels(GROQ_UPSTREAM_BASE, groqAuth) : Promise.reject(new UpstreamModelsError(503, "")),
+  ]);
 
-  const text = await upstream.text();
-  const headers = withHeaders({ "Content-Type": "application/json; charset=utf-8" }, cors);
-  return new Response(text, { status: 200, headers });
+  const models: unknown[] = [];
+  if (token.status === "fulfilled") models.push(...token.value);
+  if (groq.status === "fulfilled") {
+    for (const entry of groq.value) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const model = entry as Record<string, unknown>;
+      if (!isGroqChatModel(model)) continue;
+      /* ID は groq/ 接頭辞付きで返す（TokenHarbor 側の ID と衝突させず、チャット時の振り分けに使う）。
+         owned_by・context_window などの元の項目はそのまま残す。 */
+      models.push({
+        ...model,
+        id: GROQ_MODEL_PREFIX + String(model.id),
+        upstream_id: String(model.id),
+        provider: "groq",
+      });
+    }
+  }
+
+  if (!models.length) {
+    /* どちらからも取れなかったときだけエラー。TokenHarbor（主）のエラーを優先して返す。 */
+    const failure = [token, groq].find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+    const reason = failure ? failure.reason : null;
+    if (reason instanceof UpstreamModelsError && reason.status !== 503) {
+      const status = reason.status >= 500 ? 502 : reason.status;
+      return errorJson(
+        status,
+        "上流 API がエラーを返しました。" + (reason.detail ? " " + reason.detail : ""),
+        cors,
+      );
+    }
+    return errorJson(502, "モデル一覧を取得できませんでした。", cors);
+  }
+
+  return json({ object: "list", data: models }, 200, cors);
 }
 
 async function handleChat(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
@@ -427,13 +529,25 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     return errorJson(400, "model と messages が必要です。", cors);
   }
 
-  const auth = clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
-  if (!auth) return errorJson(503, "サーバーの API キーが未設定です。", cors);
+  /* "groq/" で始まるモデルは Groq へ、それ以外は TokenHarbor（UPSTREAM_BASE）へ転送する。 */
+  const isGroq = body.model.startsWith(GROQ_MODEL_PREFIX);
+  const targetModel = isGroq ? body.model.slice(GROQ_MODEL_PREFIX.length) : body.model;
+  if (!targetModel || (isGroq && !GROQ_MODEL_ID_PATTERN.test(targetModel))) {
+    return errorJson(400, "モデル名が正しくありません。", cors);
+  }
+
+  const auth = isGroq
+    ? groqAuthorization(request, env)
+    : clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
+  if (!auth) {
+    return errorJson(503, isGroq ? "サーバーの Groq キーが未設定です。" : "サーバーの API キーが未設定です。", cors);
+  }
 
   // 上流 URL は固定（入力から URL を受け付けない）
   const accept = request.headers.get("Accept") || "text/event-stream";
+  const upstreamBaseUrl = isGroq ? GROQ_UPSTREAM_BASE : upstreamBase(env);
   const callUpstream = (payload: unknown) =>
-    fetch(upstreamBase(env) + "/chat/completions", {
+    fetch(upstreamBaseUrl + "/chat/completions", {
       method: "POST",
       headers: {
         Authorization: auth,
@@ -443,29 +557,76 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
       body: JSON.stringify(payload),
     });
 
-  let payload = body as Record<string, unknown>;
-  let upstream = await callUpstream(payload);
+  let payload: Record<string, unknown> = { ...(body as Record<string, unknown>), model: targetModel };
+  if (isGroq) {
+    /* chat_template_kwargs は TokenHarbor / NIM 向けの項目で、Groq は 400（property unsupported）を返す。 */
+    delete payload.chat_template_kwargs;
+  }
 
-  /* max_tokens が大きすぎて上流が 400 / 422 を返したときは、小さい値で自動再試行する
-     （アプリは無制限時に 32768 を送るため、モデル側の上限が下がっても本文が切れない）。 */
-  for (let retry = 0; !upstream.ok && retry < MAX_TOKEN_FALLBACKS.length; retry += 1) {
+  let upstream = await callUpstream(payload);
+  /* エラー本文は 1 度読むと消えるので、再試行のたびに覚えておき、最後の応答に添える */
+  let failureDetail = "";
+
+  /* パラメータが上流に合わないときの自動再試行（2026-12-15 に Groq で実測した 2 種類）。
+     1) max_tokens がモデルの上限を超える: エラー文の上限値（または MAX_TOKEN_FALLBACKS）まで下げる。
+        例: qwen/qwen3.8-27b は 16384、allam-2-7b は 4096 が上限。
+     2) 未対応のパラメータ（reasoning_effort など）: その項目を外して 1 度だけやり直す。
+     アプリは無制限時に 32768 を送るため、これが無いとモデル側の上限が低いモデルで本文が返らない。 */
+  for (let retry = 0; !upstream.ok && retry < MAX_PARAM_RETRIES; retry += 1) {
     if (upstream.status !== 400 && upstream.status !== 422) break;
     const detail = await upstreamDetail(upstream);
-    const requested = typeof payload.max_tokens === "number" ? (payload.max_tokens as number) : 0;
-    const next = MAX_TOKEN_FALLBACKS.find((v) => v < requested);
-    if (!next || !/max_tokens|max tokens|token/i.test(detail)) {
-      return errorJson(upstream.status, "上流 API がエラーを返しました。" + (detail ? " " + detail : ""), cors);
+    failureDetail = detail;
+
+    const unsupported =
+      /(?:property|parameter)\s+['"`]([A-Za-z0-9_]+)['"`]\s+is\s+(?:unsupported|not supported)/i.exec(detail) ||
+      /(?:unsupported|unknown|unrecognized|unexpected)\s+(?:property|parameter)\s*[: ]\s*['"`]?([A-Za-z0-9_]+)/i.exec(detail);
+    if (unsupported) {
+      const key = unsupported[1];
+      if (key !== "model" && key !== "messages" && key in payload) {
+        delete payload[key];
+        upstream = await callUpstream(payload);
+        failureDetail = "";
+        continue;
+      }
     }
-    payload = { ...payload, max_tokens: next };
-    upstream = await callUpstream(payload);
+
+    const requested = Number(payload.max_tokens) || 0;
+    if (requested > 0 && /max_tokens|max tokens|token/i.test(detail)) {
+      const stated = /max_tokens`?[^0-9]{0,48}?(\d{2,7})/i.exec(detail);
+      const statedLimit = stated ? Number(stated[1]) : 0;
+      const next = statedLimit > 0 && statedLimit < requested
+        ? statedLimit
+        : MAX_TOKEN_FALLBACKS.find((v) => v < requested) || 0;
+      if (next > 0) {
+        payload = { ...payload, max_tokens: next };
+        upstream = await callUpstream(payload);
+        failureDetail = "";
+        continue;
+      }
+    }
+
+    break;
   }
 
   if (!upstream.ok) {
+    const detail = failureDetail || (await upstreamDetail(upstream));
+    /* Groq: 無料枠はモデルごとの TPM / 回数の上限が低く、しばらく待つと回復する。
+       英語の生メッセージだけだと分かりにくいので日本語で案内する。 */
+    if (isGroq && upstream.status === 429) {
+      const wait = Number(upstream.headers.get("retry-after") || "0");
+      const hint = Number.isFinite(wait) && wait > 0
+        ? Math.ceil(wait) + " 秒ほど待つと回復します。"
+        : "少し待ってからもう一度お試しください。";
+      return errorJson(
+        429,
+        "Groq の利用上限（1 分あたりのリクエスト数・トークン量）に達しました。" + hint + (detail ? " " + detail : ""),
+        Object.assign({ "Retry-After": String(Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 20) }, cors),
+      );
+    }
     /* TokenHarbor: プラン／残高のないキーで有料モデルを呼ぶと 402 balance_zero が返る。
        英語の生メッセージだけだと何を直せばいいか分からないので、
        無料ルート（:free）があるモデルならその ID も添えて日本語で案内する。 */
     if (upstream.status === 402) {
-      const detail = await upstreamDetail(upstream);
       const free = /use model ["']?([A-Za-z0-9._:-]+:free)/i.exec(detail);
       const hint = free
         ? "無料版の「" + free[1] + "」なら使えます。"
@@ -476,7 +637,8 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
         cors,
       );
     }
-    return upstreamErrorResponse(upstream, cors);
+    const status = upstream.status >= 500 ? 502 : upstream.status;
+    return errorJson(status, "上流 API がエラーを返しました。" + (detail ? " " + detail : ""), cors);
   }
 
   const headers = withHeaders(

@@ -1,6 +1,6 @@
 # qwenfree-relay
 
-QwenFree 用の中継 Worker。OpenAI 互換の上流（2026-12-15 から TokenHarbor）へのプロキシと、
+QwenFree 用の中継 Worker。OpenAI 互換の上流（2026-12-15 から TokenHarbor＋Groq）へのプロキシと、
 QwenFree のマルチユーザー部屋 API（Durable Object）を提供する。
 
 - 公開URL: <https://qwenfree-relay.natlium0000.workers.dev>
@@ -10,8 +10,8 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 
 | メソッド | パス | 内容 |
 | --- | --- | --- |
-| GET | `/v1/models` | 上流 `<UPSTREAM_BASE>/models`（既定 `https://tokenharbor.ai/v1/models`）へ中継 |
-| POST | `/v1/chat/completions` | 上流 `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
+| GET | `/v1/models` | TokenHarbor `<UPSTREAM_BASE>/models`（既定 `https://tokenharbor.ai/v1/models`）と Groq `https://api.groq.com/openai/v1/models` の一覧を統合して返す（`Promise.allSettled`。Groq はチャット可能なモデルだけを `groq/<ID>` で付加） |
+| POST | `/v1/chat/completions` | `model` が `groq/` で始まる場合は Groq へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
 | GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
 | GET | `/weather?q=地名` | 天気（Open-Meteo 固定上流）。`{ query, place, current, hourly, daily }`。見つからないときは 404 |
 | GET | `/news?q=検索語` | ニュース見出し。`{ query, source, count, matched, items: [{ title, url, source, published }] }` |
@@ -24,6 +24,22 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET | `/feedback/list?limit=N` | **管理者専用**。`Authorization: Bearer <FEEDBACK_ADMIN_TOKEN>` の一致だけで許可（Origin 不要・CORS なし）。新しい順に `{ ok, count, limit, items: [{ id, at, kind, body, country, context }] }`。未設定・不一致は 401 |
 | POST | `/pair/create` | 設定ペアリングの預かり。`{ idHash, iv, ciphertext }` → `{ ok, expiresAt, expiresIn }`（Durable Object `PairBox`。暗号文 40KB まで）。平文の `settings` / `memories` / `code` は **400 で拒否** |
 | POST | `/pair/claim` | 暗号文の引き換え。`{ idHash }` → `{ ok, iv, ciphertext, expiresAt }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+
+## v6.7 の変更（2026-12-15）— 標準 API に Groq を統合（TokenHarbor と併用）
+
+- 上流に Groq（`https://api.groq.com/openai/v1`）を追加。URL は定数 `GROQ_UPSTREAM_BASE` に固定（SSRF 防止）。
+  API キーは Worker シークレット **`GROQ_API_KEY`**（`wrangler secret put GROQ_API_KEY`）。
+  サーバーのキーを優先し、未設定のときだけクライアントの Bearer を使う。
+- `GET /v1/models` は TokenHarbor と Groq を `Promise.allSettled` で並列取得して統合（片方が落ちてももう片方を返す。
+  両方とも取れないときだけエラーで、TokenHarbor 側のメッセージを優先）。
+- Groq のモデルは `id: "groq/" + <ID>` で返し、`upstream_id` と `provider: "groq"` を添える（`owned_by` などの元の項目は維持）。
+  `output_modalities` が text 以外のもの、および `whisper` / `orpheus` / `prompt-guard` / `safeguard` などの非チャット系は除外。
+  2026-12-15 時点で 4 件（`openai/gpt-oss-120b` / `openai/gpt-oss-20b` / `qwen/qwen3.8-27b` / `allam-2-7b`）。
+- チャット時は `groq/` 接頭辞を外した ID で Groq へ転送。`chat_template_kwargs` は Groq が 400 を返すので送らない。
+- **パラメータ自動リトライ**: `max_tokens` 上限超過（400/422）はエラー文の上限値で 1 回やり直し、
+  読めないときは `MAX_TOKEN_FALLBACKS`（32768 → 16384 → 8192 → 4096 → 2048）で下げる。
+  未対応パラメータ（`reasoning_effort` など）は項目名を取り出して外してやり直す（最大 5 回）。
+  Groq の 429 は待ち時間の目安を添えた日本語の案内（`Retry-After` 付き）。
 
 ## v6.7 の変更（2026-12-15）— フィードバック上限と閲覧API・GETレート制限
 
@@ -98,9 +114,11 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
   `https://qwenfree-spin.natlium0000.workers.dev` の 2 つ。いずれかと完全一致した場合のみ
   その Origin を `Access-Control-Allow-Origin` に返し、Origin 不一致・Origin 無しは 403。
 - 上流 URL はコード上で固定（リクエスト入力から URL を受け付けない = SSRF 防止）。
-  差し替えは `wrangler.jsonc` の `vars.UPSTREAM_BASE`（または定数 `DEFAULT_UPSTREAM_BASE`）だけ。
+  差し替えは `wrangler.jsonc` の `vars.UPSTREAM_BASE`（または定数 `DEFAULT_UPSTREAM_BASE`）だけで、
+  Groq は定数 `GROQ_UPSTREAM_BASE` のみ（環境変数でも差し替えない）。
 - 認証: クライアントの `Authorization: Bearer ...` があればそれを、無ければ Worker シークレット
   `DEFAULT_API_KEY`（旧 `NVIDIA_API_KEY` もフォールバック）を上流へ送る。
+  `groq/` のモデルは `GROQ_API_KEY` を優先し、未設定のときだけクライアントの Bearer を使う。
 - 上流が `402 balance_zero`（プラン・残高なし）を返したときは、英語の生メッセージではなく
   「無料モデル（:free）に変えるか残高を追加してください」と日本語で返す。
 - IP（`CF-Connecting-IP`）単位のレート制限は **Durable Object `RateBox`** に集約（v6.5）:
@@ -130,6 +148,7 @@ export PATH="/workspace/.devtools/node-v26.15.0-linux-x64/bin:$PATH"
 cd /workspace/qwenfree-relay
 CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler deploy
 printf '%s' "$DEFAULT_API_KEY" | CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler secret put DEFAULT_API_KEY
+printf '%s' "$GROQ_API_KEY" | CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler secret put GROQ_API_KEY
 ```
 
 `node_modules` は `/workspace/cloudflare-room-chat/node_modules` へのシンボリックリンク（wrangler 共用）。

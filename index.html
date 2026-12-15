@@ -1576,9 +1576,9 @@ header .logo .free { color: #93a5e8; }
      カスタム URL の端末は別の上流の ID かもしれないのでそのままにする。 */
   const LEGACY_MODEL = /^(nvidia\/|minimaxai\/|moonshotai\/|google\/|bigcode\/|mistralai\/|perplexity-ai\/)/i;
   if (isDefaultUrl() && S.model !== AUTO_MODEL && LEGACY_MODEL.test(S.model)) S.model = DEFAULT_MODEL;
-  /* 標準（Default API）の一覧は :free のモデルだけ。保存値が :free 以外なら既定の :free へ戻す
-     （カスタム URL では上流のモデル名をそのまま使えるので何もしない） */
-  if (isDefaultUrl() && S.model !== AUTO_MODEL && !/:free$/.test(S.model)) S.model = DEFAULT_MODEL;
+  /* 標準（Default API）の一覧は :free（TokenHarbor の無料ルート）と groq/（Groq）だけ。
+     保存値がそれ以外なら既定の :free へ戻す（カスタム URL では上流のモデル名をそのまま使えるので何もしない） */
+  if (isDefaultUrl() && S.model !== AUTO_MODEL && !isDefaultAllowedModel(S.model)) S.model = DEFAULT_MODEL;
   S.searchOn = S.searchOn === true;
   S.precisionOn = S.precisionOn === true;
   /* v6.6: 未保存（v6.5 以前から更新した端末）は ON として扱う */
@@ -2858,20 +2858,37 @@ header .logo .free { color: #93a5e8; }
   }
 
   /* ---------------------------------------------------------------- モデル一覧の絞り込み */
-  /* 標準（Default API）のときは、無料ルート（:free）のモデルだけを一覧に出す。
+  /* 標準（Default API）のときは、TokenHarbor の無料ルート（:free）と Groq（groq/）のモデルだけを一覧に出す。
      上流（TokenHarbor）は有料ルートのモデルも返すが、この接続では残高不足（402）で使えないため、
      選べないモデルで一覧を埋めない。カスタム URL のときは上流が返した全モデルをそのまま出す。 */
   function isFreeModel(name) {
     return /:free$/.test(String(name == null ? "" : name));
   }
-  /** 画面に出すモデル一覧（標準 = :free のみ / カスタム = 全件） */
+  /* v6.7: Groq のモデルは中継 Worker が "groq/" を付けて返す（接頭辞で Groq へ振り分けられる） */
+  function isGroqModel(name) {
+    return /^groq\//.test(String(name == null ? "" : name));
+  }
+  /** 標準（Default API）で選んでよいモデルか（TokenHarbor の :free か Groq の groq/…） */
+  function isDefaultAllowedModel(name) {
+    return isFreeModel(name) || isGroqModel(name);
+  }
+  /** 一覧・ドロップダウンに出す表示名（:free は無料、groq/ は Groq と添える）
+      Groq は一覧の列幅（op-choice の max-width）に収めるため接頭辞 groq/ を省いて表示する。
+      選ぶ値・お気に入り・送信する model は接頭辞付きのまま（title には完全な ID）。 */
+  function modelDisplayName(name) {
+    const n = String(name == null ? "" : name);
+    if (isFreeModel(n)) return n + "（無料）";
+    if (isGroqModel(n)) return n.slice("groq/".length) + "（Groq）";
+    return n;
+  }
+  /** 画面に出すモデル一覧（標準 = :free と groq/ / カスタム = 全件） */
   function visibleModels(names) {
     const list = (names || []).filter((n) => typeof n === "string" && n);
-    return isDefaultUrl() ? list.filter(isFreeModel) : list;
+    return isDefaultUrl() ? list.filter(isDefaultAllowedModel) : list;
   }
-  /** 標準なのに :free 以外が選ばれていたら、既定の :free へ戻す（保存も更新） */
-  function enforceFreeModel() {
-    if (!isDefaultUrl() || S.model === AUTO_MODEL || isFreeModel(S.model)) return false;
+  /** 標準なのに :free / groq/ 以外が選ばれていたら、既定の :free へ戻す（保存も更新） */
+  function enforceDefaultModel() {
+    if (!isDefaultUrl() || S.model === AUTO_MODEL || isDefaultAllowedModel(S.model)) return false;
     S.model = DEFAULT_MODEL;
     saveSettings();
     return true;
@@ -2952,7 +2969,8 @@ header .logo .free { color: #93a5e8; }
       // 「思考: 高」を選んでいるとき以外はモデル側の思考を切る（2026-12-14 に実測）。
       const modelId = String(model || "");
       const heavyReasoner = /^minimaxai\/minimax/i.test(modelId);
-      if (disableThinking || (heavyReasoner && S.thinkLevel !== "high")) {
+      /* chat_template_kwargs は TokenHarbor / NIM 向けの項目。Groq は受け付けず 400 になるので送らない。 */
+      if (!isGroqModel(modelId) && (disableThinking || (heavyReasoner && S.thinkLevel !== "high"))) {
         body.chat_template_kwargs = { enable_thinking: false };
       }
       // Mistral の大型モデルは推論が非常に長く、出力が終わるまで数分かかる。
@@ -3044,17 +3062,19 @@ header .logo .free { color: #93a5e8; }
     auto.value = AUTO_MODEL;
     auto.textContent = "自動選択（auto）";
     sel.appendChild(auto);
-    /* 無料ルート（:free）のモデルを先に並べ、「（無料）」を付ける。
+    /* 無料ルート（:free）→ Groq（groq/）→ それ以外の順に並べる。
        このアカウントは無料ルート以外は残高不足（402）で返るため、選ぶ前に分かるようにする。
-       標準（Default API）のときは visibleModels() で :free だけになっている。 */
-    const ordered = names.filter(isFreeModel).concat(names.filter((n) => !isFreeModel(n)));
+       標準（Default API）のときは visibleModels() で :free と groq/ だけになっている。 */
+    const ordered = names.filter(isFreeModel)
+      .concat(names.filter((n) => isGroqModel(n)))
+      .concat(names.filter((n) => !isFreeModel(n) && !isGroqModel(n)));
     for (const n of ordered) {
       const o = document.createElement("option");
       o.value = n;
-      o.textContent = isFreeModel(n) ? n + "（無料）" : n;
+      o.textContent = modelDisplayName(n);
       sel.appendChild(o);
     }
-    enforceFreeModel();
+    enforceDefaultModel();
     if (names.includes(S.model) || S.model === AUTO_MODEL) sel.value = S.model;
     else if (sel.options.length) sel.value = sel.options[0].value;
     if ($("s-model-text") && !isAutoModel()) $("s-model-text").value = S.model;
@@ -3073,7 +3093,7 @@ header .logo .free { color: #93a5e8; }
     }
     try {
       const fetched = await fetchModels();
-      /* 標準は :free のみ（カスタムは全件） */
+      /* 標準は :free と groq/（カスタムは全件） */
       const names = visibleModels(fetched);
       availableModels = names.slice();
       fillModelSelect(names);
@@ -3081,7 +3101,7 @@ header .logo .free { color: #93a5e8; }
       setStatus("接続OK・" + modelLabel() + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
       if (showResult && tr) {
         tr.textContent = "接続OK（モデル " + names.length + " 件" +
-          (isDefaultUrl() && fetched.length !== names.length ? "・標準は無料（:free）のみ表示" : "") + "）";
+          (isDefaultUrl() && fetched.length !== names.length ? "・標準は無料（:free）と Groq のみ表示" : "") + "）";
         tr.className = "result ok";
       }
       return true;
@@ -4307,13 +4327,13 @@ header .logo .free { color: #93a5e8; }
     const box = $("fav-chips");
     if (!box) return;
     box.replaceChildren();
-    /* 標準では :free のモデルだけを出す（保存したお気に入りは消さない。カスタムに戻ると再び出る） */
+    /* 標準では :free と groq/ のモデルだけを出す（保存したお気に入りは消さない。カスタムに戻ると再び出る） */
     const list = visibleModels(favorites());
     if (!list.length) {
       const p = document.createElement("span");
       p.className = "fav-empty";
       p.textContent = favorites().length && isDefaultUrl()
-        ? "標準では無料のモデル（:free）だけを表示します"
+        ? "標準では無料（:free）と Groq のモデルだけを表示します"
         : "まだありません（モデル一覧の ★ で登録できます）";
       box.appendChild(p);
       return;
@@ -5921,8 +5941,8 @@ header .logo .free { color: #93a5e8; }
         throw new Error("設定を復号できませんでした。コードをもう一度確認してください。");
       }
       const applied = applyImportedSettings(decoded.settings);
-      /* 標準（Default API）に戻る引き継ぎで :free 以外のモデルが入っていたら既定へ戻す */
-      enforceFreeModel();
+      /* 標準（Default API）に戻る引き継ぎで :free / groq/ 以外のモデルが入っていたら既定へ戻す */
+      enforceDefaultModel();
       const addedMem = mergeImportedMemories(decoded.memories);
       saveSettings();
       syncSettings();
@@ -6918,7 +6938,7 @@ header .logo .free { color: #93a5e8; }
     panel.appendChild(note);
     try {
       const fetched = await fetchModels();
-      /* 標準は :free のみ（カスタムは全件） */
+      /* 標準は :free と groq/（カスタムは全件） */
       const names = visibleModels(fetched);
       fillModelSelect(names);
       syncOps();
@@ -6944,11 +6964,11 @@ header .logo .free { color: #93a5e8; }
     title.textContent = "モデル";
     head.appendChild(title);
     if (isDefaultUrl()) {
-      /* 標準では :free のモデルしか出さない（上流は有料ルートも返すため、理由を添える） */
+      /* 標準では :free と groq/ のモデルしか出さない（上流は有料ルートも返すため、理由を添える） */
       const scope = document.createElement("span");
       scope.className = "op-scope";
-      scope.textContent = "無料のみ";
-      scope.title = "標準（Default API）では無料のモデル（:free）だけを表示します";
+      scope.textContent = "無料＋Groq";
+      scope.title = "標準（Default API）では TokenHarbor の無料モデル（:free）と Groq のモデル（groq/…）だけを表示します";
       head.appendChild(scope);
     }
     panel.appendChild(head);
@@ -6998,7 +7018,7 @@ header .logo .free { color: #93a5e8; }
       const b = document.createElement("button");
       b.type = "button";
       b.className = "op-choice" + (n === S.model ? " on" : "");
-      b.textContent = n;
+      b.textContent = modelDisplayName(n);
       b.title = n;
       b.addEventListener("click", () => pick(n));
       row.appendChild(star);
@@ -7310,8 +7330,8 @@ header .logo .free { color: #93a5e8; }
       S.apiFormat = "openai";
       $("s-url").value = "";
       $("field-url").hidden = true;
-      /* 標準の一覧は :free だけ。カスタムで選んでいた有料モデルが残っていたら既定へ戻す */
-      enforceFreeModel();
+      /* 標準の一覧は :free と groq/ だけ。カスタムで選んでいた有料モデルが残っていたら既定へ戻す */
+      enforceDefaultModel();
       const trDefault = $("test-result");
       if (trDefault) { trDefault.textContent = ""; trDefault.className = "result"; }
       saveSettings();
@@ -7345,8 +7365,8 @@ header .logo .free { color: #93a5e8; }
     saveSettings();
     $("s-url-preset").value = isDefaultUrl() ? "default" : "custom";
     $("field-url").hidden = isDefaultUrl();
-    /* 手入力で中継 URL（= 標準）に戻したときも :free 以外は戻す */
-    enforceFreeModel();
+    /* 手入力で中継 URL（= 標準）に戻したときも :free / groq/ 以外は戻す */
+    enforceDefaultModel();
     // 空欄の案内だけは入力に合わせて消す（接続テストの結果表示はそのまま）
     const trInput = $("test-result");
     if (trInput && trInput.textContent === "接続先URLを入力してください" && S.url) {
@@ -7376,12 +7396,12 @@ header .logo .free { color: #93a5e8; }
     saveSettings();
     syncOps();
   });
-  /* 入力欄から離れたとき、標準で :free 以外が入っていたら既定へ戻す（入力途中では消さない） */
+  /* 入力欄から離れたとき、標準で :free / groq/ 以外が入っていたら既定へ戻す（入力途中では消さない） */
   $("s-model-text").addEventListener("change", () => {
-    if (enforceFreeModel()) {
+    if (enforceDefaultModel()) {
       $("s-model-text").value = S.model;
       $("s-model").value = S.model;
-      setStatus("標準では無料モデル（:free）のみ使えます。既定の " + DEFAULT_MODEL + " に戻しました", "");
+      setStatus("標準では無料モデル（:free）か Groq（groq/…）のみ使えます。既定の " + DEFAULT_MODEL + " に戻しました", "");
       syncOps();
     }
   });

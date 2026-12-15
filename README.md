@@ -14,7 +14,7 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
 | `web/` | **最新 v6.7 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
-| `relay/` | **最新の中継 Worker**（OpenAI 互換の上流（TokenHarbor）へのプロキシ＋`/search`＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
+| `relay/` | **最新の中継 Worker**（OpenAI 互換の上流（TokenHarbor＋Groq）へのプロキシ＋`/search`＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
 | `android/` | Android WebView アプリ（v6.7 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
 | `index.html` | v6.7 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
 
@@ -108,6 +108,50 @@ OFF のときは従来どおり何も付きません。
    「かんたんなメモアプリを作って」→ ` ```artifact:html ` のメモ帳を出力（エラー・CSP 違反 0）。
    送信内容の実測で、system は `[CORE SYSTEM - STATIC]` で始まり `[END CORE]` の直後に従来の
    「QwenFree」人格・日時が続き、最新の user 発話だけが `[REQUEST - DYNAMIC]` で包まれていました。
+
+### 追記（2026-12-15）— 標準 API に Groq を統合（TokenHarbor と併用、版番号は v6.7 のまま）
+
+標準（Default API）のまま、TokenHarbor の無料モデル（`:free`）と Groq のモデル（`groq/...`）を
+同じモデル一覧から選べるようにしました。接続先の切り替えは要りません。
+
+1. **中継 Worker の上流に Groq を追加**
+   - 上流は定数 `GROQ_UPSTREAM_BASE = "https://api.groq.com/openai/v1"` に固定（クライアントから URL を受け付けない＝SSRF 防止）。
+   - API キーは Worker シークレット **`GROQ_API_KEY`**（`wrangler secret put GROQ_API_KEY`）。
+     サーバーのキーを優先し、未設定のときだけクライアントの Bearer を使います（利用者の TokenHarbor 用キーを Groq に渡さないため）。
+2. **`GET /v1/models` は 2 上流を統合**
+   - TokenHarbor（`UPSTREAM_BASE`）と Groq の一覧を `Promise.allSettled` で並列取得し、片方が一時エラーでももう片方を返す。
+   - Groq 由来のモデルは **`groq/<モデルID>`** の接頭辞付きで返す（TokenHarbor の ID と衝突させず、チャット時の振り分けに使う）。
+     `owned_by` / `context_window` / `max_completion_tokens` などの元の項目はそのまま残し、`upstream_id` と `provider: "groq"` を添える。
+   - チャット以外専用のモデル（`whisper-*`・`canopylabs/orpheus-*`・`*-prompt-guard-*`・`gpt-oss-safeguard-*` など
+     `output_modalities` が text 以外のもの、およびガード／埋め込み系）は一覧から除外。
+   - 2026-12-15 時点で一覧に出る Groq のモデルは 4 件：`groq/openai/gpt-oss-120b` / `groq/openai/gpt-oss-20b` /
+     `groq/qwen/qwen3.8-27b` / `groq/allam-2-7b`。
+3. **`POST /v1/chat/completions` の振り分け**
+   - `model` が `groq/` で始まる場合だけ、接頭辞を外した ID で Groq の `/chat/completions` へ転送（`Authorization: Bearer <GROQ_API_KEY>`）。
+     それ以外は従来どおり TokenHarbor へ。
+   - **`max_tokens` の自動調整**: アプリは無制限時に 32768 を送るが、Groq のモデル上限はまちまち
+     （実測: `qwen/qwen3.8-27b` は 16384、`allam-2-7b` は 4096）。上限超過の 400 ではエラー文の上限値を読み取って
+     その値で 1 回やり直し、読み取れないときは 16384 → 8192 → 4096 → 2048 の順に下げる。
+   - **未対応パラメータの除去**: `chat_template_kwargs`（TokenHarbor / NIM 向け）は Groq へ送らない。
+     `reasoning_effort` 非対応モデルでは、エラー文から項目名を取り出して外してやり直す。
+   - Groq の 429（1 分あたりのリクエスト数・トークン量の上限）は、待ち時間の目安を添えた日本語の案内にして返す。
+4. **Web 側**
+   - 標準（Default API）のモデル一覧に **`:free`（TokenHarbor）と `groq/`（Groq）の両方**を表示（カスタム URL は従来どおり全件）。
+   - 表示名は `:free` が「（無料）」、`groq/` は接頭辞を省いて「（Groq）」を添える（一覧の列幅に収めるため）。
+     選ぶ値・お気に入り・送信する `model` は接頭辞付きのまま。
+   - コンポーザーのモデル一覧の見出しは「無料＋Groq」、接続テストは「接続OK（モデル 9 件・標準は無料（:free）と Groq のみ表示）」。
+   - 標準で選べるのは `:free` か `groq/` だけ。それ以外が手入力されたら既定モデルへ戻す（`enforceDefaultModel()`）。
+     お気に入り・手動入力・「最適なパフォーマンス」のモデル分類（`gpt-oss` は推論・`allam-2-7b` は小型）はそのまま動く。
+   - 起動挨拶などの内部呼び出しが送っていた `chat_template_kwargs` は、`groq/` のモデルでは送らない。
+5. **実機確認（2026-12-15、本番 `room-chat`）**
+   - 設定のモデル一覧・コンポーザーのモデル一覧に `:free` 5 件と `groq/` 4 件が並ぶ。
+   - `groq/openai/gpt-oss-120b` →「Groqに接続しています。」（思考 2 秒、ストリーミング）。
+   - `groq/qwen/qwen3.8-27b` →「1 2 3 4 5 6 7 8 9 10」（`max_tokens` 32768 → 16384 の自動リトライ経路）。
+   - 既存の `deepseek-v4.1-flash:free`（TokenHarbor）も従来どおり応答。
+   - JS エラー・unhandledrejection・CSP 違反は 0 件。
+   - スクリーンショット: `downloads/v6.7/9-groq-models.png`（モデル一覧）・`downloads/v6.7/10-groq-chat.png`（Groq で応答）。
+
+> 上の TokenHarbor 追記にある「標準では `:free` だけを表示」は、この統合で「`:free` と `groq/`」に広がりました。
 
 ## v6.6 のポイント（2026-12-14）— 最適なパフォーマンス（モデル3分類の自動最適化）
 
@@ -293,6 +337,9 @@ Android 版 v6.7（`versionCode 56` / `versionName 6.7`）は、Web 版 v6.7 を
 | NVIDIA NIM（直接・旧） | `https://integrate.api.nvidia.com/v1` | OpenAI互換 | `minimaxai/minimax-m3.1-flash` |
 
 API キーは端末内（`localStorage`）にのみ保存されます。
+
+既定の QwenFree 中継では、TokenHarbor の無料モデル（`deepseek-v4.1-flash:free` など）に加えて、
+Groq のモデル（`groq/openai/gpt-oss-120b` などの `groq/` 付きの ID）も同じ一覧から選べます（接続先は「Default API」のまま、設定不要）。
 
 ## デプロイ
 
