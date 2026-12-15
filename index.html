@@ -268,7 +268,7 @@ header .logo .free { color: #93a5e8; }
 #composer-ops {
   max-height: 0; overflow: hidden; transition: max-height .3s ease;
 }
-#composer-ops.open { max-height: 260px; }
+#composer-ops.open { max-height: min(62vh, 430px); }
 .ops-row {
   display: flex; align-items: center; gap: 6px; padding: 4px 2px 2px;
   flex-wrap: wrap;
@@ -316,21 +316,25 @@ header .logo .free { color: #93a5e8; }
   display: inline-flex; align-items: center;
   border: 1px solid #333333; border-radius: 999px;
   background: #141414; padding: 4px 10px;
-  font-weight: 700;
+  font-weight: 700; max-width: 100%;
 }
 #op-model:hover { border-color: #4a4a4a; background: #181818; }
 #op-model .op-state { font-weight: 700; margin-left: 0; }
-#op-model-state { display: inline-block; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+/* v6.8 fix: モデル名は途中で省略しない（旧: max-width 170px + ellipsis で「proto · deepseek-v4.1-fl…」に切れていた）。
+   入りきらない画面では折り返して全文を出す（短い名前は1行のまま）。 */
+#op-model-state { display: inline-block; white-space: normal; overflow-wrap: anywhere; text-align: left; line-height: 1.35; vertical-align: bottom; }
 #op-thinklevel .op-state { font-weight: 700; }
 .op-panel { display: none; padding: 2px 2px 6px; }
 .op-panel.open { display: block; }
-#op-model-panel.open { max-height: 168px; overflow-y: auto; overflow-x: hidden; }
+#op-model-panel.open { max-height: min(46vh, 320px); overflow-y: auto; overflow-x: hidden; }
 .op-panel .op-note { color: #999999; font-size: 12.5px; line-height: 1.6; padding: 4px 8px; }
 .op-choices { display: flex; flex-wrap: wrap; gap: 2px; }
+/* v6.8 fix: 一覧のモデル名も省略しない。長い名前は折り返して全文を出す（white-space: normal + overflow-wrap）。 */
 .op-choice {
   background: none; border: none; padding: 7px 10px; cursor: pointer;
   color: #a3a3a3; font-size: 13px; font-weight: 700; font-family: inherit; border-radius: 2px;
-  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 100%; text-align: left; line-height: 1.45;
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word;
 }
 .op-choice:hover { color: #f2f2f2; }
 .op-choice.on { color: #2ee6a8; }
@@ -502,8 +506,16 @@ header .logo .free { color: #93a5e8; }
 .field-label .hint { display: block; margin-top: 2px; font-size: 11.5px; color: #8a8a8a; }
 .field .field-label .val { color: #8ff5d2; font-variant-numeric: tabular-nums; font-weight: 700; }
 .val { color: #8ff5d2; font-variant-numeric: tabular-nums; font-weight: 700; }
-.row2 { display: flex; gap: 8px; align-items: center; }
+.row2 { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .row2 > input, .row2 > select { flex: 1; min-width: 0; }
+/* v6.8: 設定のモデル選択。狭い画面ではセレクトを1行分の幅で使えるようにする */
+#s-model { flex: 1 1 240px; }
+/* 選択中のモデル名を折り返して全文表示（ネイティブのセレクトは長い名前を切るため） */
+.s-model-current {
+  margin: 6px 0 0; font-size: 12.5px; color: #a3a3a3; line-height: 1.6;
+  white-space: normal; overflow-wrap: anywhere; word-break: break-word;
+}
+.s-model-current b { color: #f2f2f2; font-weight: 700; }
 .row2 > .btn, .row2 > button { flex: none; }
 
 .btn.small { padding: 5px 11px; font-size: 12px; }
@@ -926,13 +938,16 @@ header .logo .free { color: #93a5e8; }
   max-width: 100%; cursor: pointer;
 }
 .fav-chip:hover { border-color: #4a4a4a; color: #ffffff; }
-.fav-chip .fav-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 210px; }
+/* v6.8 fix: 設定のお気に入りチップもモデル名を省略しない */
+.fav-chip { align-items: flex-start; }
+.fav-chip .fav-name { white-space: normal; overflow-wrap: anywhere; text-align: left; line-height: 1.4; }
 .fav-chip svg { flex: none; color: #f2d06b; }
 .fav-empty { color: #8a8a8a; font-size: 12px; }
 .op-group-label {
   flex: 0 0 100%; padding: 4px 4px 2px; font-size: 11px; letter-spacing: .08em; color: #93a5e8;
 }
-.op-row { display: inline-flex; align-items: center; gap: 0; max-width: 100%; flex: 0 0 auto; }
+/* v6.8 fix: 1モデル1行。★＋名前を横に並べ、長い名前は名前側で折り返す */
+.op-row { display: flex; align-items: center; gap: 0; width: 100%; max-width: 100%; flex: 0 0 100%; }
 .op-star {
   flex: none; background: none; border: none; padding: 6px 4px; cursor: pointer;
   color: #8a8a8a; display: inline-flex; align-items: center;
@@ -940,7 +955,7 @@ header .logo .free { color: #93a5e8; }
 .op-star.on { color: #f2d06b; }
 .op-star:hover { color: #f2d06b; }
 .op-star svg { display: block; }
-.op-row .op-choice { max-width: 300px; }
+.op-row .op-choice { flex: 1; min-width: 0; max-width: none; }
 
 /* ---------- 生成カード（画像・動画） ---------- */
 .media-card {
@@ -1223,6 +1238,7 @@ header .logo .free { color: #93a5e8; }
         </select>
         <button type="button" class="btn" id="refresh-models">一覧取得</button>
       </div>
+      <p class="s-model-current" id="s-model-current">選択中: 自動選択（auto）</p>
     </div>
     <div class="field">
       <label class="field-label" for="s-model-text">モデル名（手入力）</label>
@@ -7461,6 +7477,18 @@ window.QF_BUILTIN_SKILLS = [
 
   function syncOps() {
     $("op-model-state").textContent = modelLabel();    $("op-model").setAttribute("aria-label", "モデル: " + modelLabel());
+    /* v6.8 fix: 設定のセレクトは長いモデル名を切るので、選択中の名前を折り返して全文出す */
+    const curModel = $("s-model-current");
+    if (curModel) {
+      curModel.replaceChildren();
+      const label = document.createElement("b");
+      label.textContent = isAutoModel() ? "自動選択（auto）" : modelDisplayName(S.model);
+      curModel.appendChild(document.createTextNode("選択中: "));
+      curModel.appendChild(label);
+      if (!isAutoModel() && isProtoModel(S.model)) {
+        curModel.appendChild(document.createTextNode("（/スキル名 でスキルを使えます）"));
+      }
+    }
     $("op-model").title = isAutoModel()
       ? "モデル: 自動選択（入力に応じて最適なモデルを使います）"
       : (isProtoModel(S.model)

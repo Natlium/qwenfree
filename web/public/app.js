@@ -5897,6 +5897,18 @@
 
   function syncOps() {
     $("op-model-state").textContent = modelLabel();    $("op-model").setAttribute("aria-label", "モデル: " + modelLabel());
+    /* v6.8 fix: 設定のセレクトは長いモデル名を切るので、選択中の名前を折り返して全文出す */
+    const curModel = $("s-model-current");
+    if (curModel) {
+      curModel.replaceChildren();
+      const label = document.createElement("b");
+      label.textContent = isAutoModel() ? "自動選択（auto）" : modelDisplayName(S.model);
+      curModel.appendChild(document.createTextNode("選択中: "));
+      curModel.appendChild(label);
+      if (!isAutoModel() && isProtoModel(S.model)) {
+        curModel.appendChild(document.createTextNode("（/スキル名 でスキルを使えます）"));
+      }
+    }
     $("op-model").title = isAutoModel()
       ? "モデル: 自動選択（入力に応じて最適なモデルを使います）"
       : (isProtoModel(S.model)
