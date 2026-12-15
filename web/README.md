@@ -1,4 +1,4 @@
-# QwenFree Web（v6.5）
+# QwenFree Web（v6.8）
 
 黒基調の AI チャットアプリ。Cloudflare Worker `room-chat` として配信する静的サイト＋
 軽量の Worker スクリプトで、中継 API は別 Worker `qwenfree-relay`（`../qwenfree-relay`）。
@@ -7,7 +7,10 @@
 - 中継 API: <https://qwenfree-relay.natlium0000.workers.dev>（`/v1`、既定）
 - 既定モデル: `deepseek-v4.1-flash:free`（2026-12-15 に上流を TokenHarbor へ切り替え。無料ルートのみ応答）
 - モデル一覧: 標準（Default API）では TokenHarbor の `:free` と Groq の `groq/...` を表示（カスタム URL では上流の全モデル）
-- 表記バージョン: **v6.7**（設定画面の「このアプリ」に表示）
+- 表記バージョン: **v6.8**（設定画面の「このアプリ」に表示）
+- **proto-type モデル（v6.8）**: モデル一覧の各モデルの下に `{modelId} proto-type` を並べ、それを選ぶと
+  スキル（`public/skills.js` の 6 本）のカタログを常時、該当するスキルの本文だけを動的に System へ注入する。
+  内部 ID は `proto-type::<実モデルID>` で、API へは実モデル ID を送る。無印モデルではスキルを注入しない。
 
 ## 構成
 
@@ -16,6 +19,7 @@
 | `public/index.html` | マークアップのみ。インライン `<style>` / `<script>` / `style=` / `on*=` はゼロ |
 | `public/style.css` | 全スタイル（モノクロ＋2px 角丸。アクセントは `#93a5e8` / `#2ee6a8`） |
 | `public/app.js` | 全ロジック。イベントはすべて `addEventListener`、描画は `esc()` / `textContent` |
+| `public/skills.js` | 厳選6本のスキル（`window.QF_BUILTIN_SKILLS`。SKILL.md 形式。出典は `../THIRD_PARTY_NOTICES.md`） |
 | `public/artifact-sandbox.html` | アーティファクト実行用のサンドボックス文書（iframe 内だけ） |
 | `src/index.ts` | 静的アセット配信＋セキュリティヘッダー（アプリ用 / サンドボックス用の 2 種 CSP） |
 | `wrangler.jsonc` | `name: room-chat`, `assets.html_handling: "none"`, `run_worker_first: true` |

@@ -5,6 +5,7 @@ import { fetchNews } from "./news";
 import { FeedbackBox } from "./feedback";
 import { PairBox } from "./pair";
 import { RateBox } from "./rate";
+import { ReadUrlError, readUrl } from "./readurl";
 
 export { RelayRoom, FeedbackBox, PairBox, RateBox };
 
@@ -145,6 +146,8 @@ const RATE_GAME_WRITE = { limit: 240, windowMs: 60_000 };
 const RATE_SEARCH = { limit: 20, windowMs: 60_000 };
 const RATE_WEATHER = { limit: 20, windowMs: 60_000 };
 const RATE_NEWS = { limit: 15, windowMs: 60_000 };
+/** v6.8: URL の本文取得（外部へ取りに行くので他より厳しめ） */
+const RATE_READ_URL = { limit: 10, windowMs: 60_000 };
 const RATE_FEEDBACK = { limit: 6, windowMs: 60_000 };
 const RATE_PAIR_CREATE = { limit: 10, windowMs: 60_000 };
 const RATE_PAIR_CLAIM = { limit: 15, windowMs: 60_000 };
@@ -440,6 +443,11 @@ export default {
         return await handleNews(request, env, url, cors);
       }
 
+      if (url.pathname === "/read-url") {
+        if (request.method !== "GET") return errorJson(405, "GET のみ利用できます。", cors);
+        return await handleReadUrl(request, env, url, cors);
+      }
+
       if (url.pathname === "/feedback") {
         if (request.method !== "POST") return errorJson(405, "POST のみ利用できます。", cors);
         return await handleFeedback(request, env, cors);
@@ -717,6 +725,46 @@ async function handleSearch(
  * - 上流は weather.ts で固定（Open-Meteo。リクエストから URL を受け付けない）
  * - 返すのは地点・現在の天気・12 時間分・7 日分だけ（上流の生データは返さない）
  */
+/**
+ * v6.8: GET /read-url?url=... — ページを取得して本文テキストを返す。
+ * SSRF 対策（スキーム・ポート・内部 IP・リダイレクト各ホップ・サイズ・時間）は readurl.ts 側。
+ * レート制限は他の取得系と同じく RateBox（IP 単位・全拠点で共有）。
+ */
+async function handleReadUrl(
+  request: Request,
+  env: Env,
+  url: URL,
+  cors: Record<string, string>,
+): Promise<Response> {
+  const rate = await checkRate(env, clientIp(request), "readurl", RATE_READ_URL);
+  if (rate.limited) return tooMany("ページの読み込みが多すぎます。少し待ってから試してください。", rate.retryAfter, cors);
+
+  const target = (url.searchParams.get("url") || "").trim();
+  if (!target) return errorJson(400, "url（読みたいページの URL）が必要です。", cors);
+
+  try {
+    const result = await readUrl(target);
+    return json(
+      {
+        url: result.url,
+        final_url: result.finalUrl,
+        title: result.title,
+        text: result.text,
+        chars: result.chars,
+        truncated: result.truncated,
+        content_type: result.contentType,
+        redirects: result.hops,
+      },
+      200,
+      cors,
+    );
+  } catch (err) {
+    if (err instanceof ReadUrlError) return errorJson(err.status, err.message, cors);
+    // 内部の詳細（ホスト名・IP・スタック）は返さない
+    return errorJson(502, "ページを読み込めませんでした。", cors);
+  }
+}
+
 async function handleWeather(
   request: Request,
   env: Env,

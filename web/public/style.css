@@ -315,7 +315,7 @@ header .logo .free { color: #93a5e8; }
 #op-thinklevel .op-state { font-weight: 700; }
 .op-panel { display: none; padding: 2px 2px 6px; }
 .op-panel.open { display: block; }
-#op-model-panel.open { max-height: 168px; overflow-y: auto; }
+#op-model-panel.open { max-height: 168px; overflow-y: auto; overflow-x: hidden; }
 .op-panel .op-note { color: #999999; font-size: 12.5px; line-height: 1.6; padding: 4px 8px; }
 .op-choices { display: flex; flex-wrap: wrap; gap: 2px; }
 .op-choice {
@@ -585,7 +585,7 @@ header .logo .free { color: #93a5e8; }
 .sheet-head { padding: 0 0 12px; }
 .sheet h2 { margin: 0 0 4px; font-size: 18px; }
 .sheet h3 { margin: 22px 0 10px; font-size: 13px; color: #93a5e8; letter-spacing: .06em; }
-.sheet-body { flex: 1; overflow-y: auto; overscroll-behavior: contain; }
+.sheet-body { flex: 1; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
 
 /* ---------- 部屋モーダル（オリジナルの #room-wrap と同じトーン） ---------- */
 .modal {
@@ -923,7 +923,7 @@ header .logo .free { color: #93a5e8; }
 .op-group-label {
   flex: 0 0 100%; padding: 4px 4px 2px; font-size: 11px; letter-spacing: .08em; color: #93a5e8;
 }
-.op-row { display: inline-flex; align-items: center; gap: 0; max-width: 100%; }
+.op-row { display: inline-flex; align-items: center; gap: 0; max-width: 100%; flex: 0 0 auto; }
 .op-star {
   flex: none; background: none; border: none; padding: 6px 4px; cursor: pointer;
   color: #8a8a8a; display: inline-flex; align-items: center;
@@ -931,7 +931,7 @@ header .logo .free { color: #93a5e8; }
 .op-star.on { color: #f2d06b; }
 .op-star:hover { color: #f2d06b; }
 .op-star svg { display: block; }
-.op-row .op-choice { max-width: 230px; }
+.op-row .op-choice { max-width: 300px; }
 
 /* ---------- 生成カード（画像・動画） ---------- */
 .media-card {
@@ -991,3 +991,44 @@ header .logo .free { color: #93a5e8; }
     scroll-behavior: auto !important;
   }
 }
+
+/* ---------- スキル（v6.8 proto-type） ---------- */
+/* 入力欄のチップ: 星の線画＋「スキル」。オンで白 */
+#op-skill {
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid transparent; border-radius: 999px;
+  padding: 5px 10px 6px;
+}
+#op-skill svg { display: block; }
+#op-skill:hover { border-color: #333333; }
+#op-skill.on { color: #f2f2f2; border-color: rgba(242, 242, 242, .38); background: rgba(242, 242, 242, .07); }
+#op-skill-state { max-width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#op-skill-panel.open { max-height: 200px; overflow-y: auto; }
+.op-choice.op-link { flex: 0 0 100%; text-align: left; color: #93a5e8; font-size: 12px; }
+.op-choice.op-link:hover { color: #b9c6f2; }
+
+/* 設定のスキル一覧 */
+.skill-list { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 10px; }
+.skill-item {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 9px 10px; border: 1px solid #242424; border-radius: 2px; background: #101010;
+}
+.skill-main { flex: 1 1 160px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.skill-name { font-size: 13px; font-weight: 700; color: #e5e5e5; font-family: ui-monospace, monospace; }
+.skill-desc { font-size: 11.5px; line-height: 1.55; color: #8a8a8a; }
+.skill-actions { display: flex; gap: 4px; flex: none; }
+.btn.skill-on { color: #2ee6a8; border-color: rgba(46, 230, 168, .45); }
+.btn.danger { color: #ff8fa3; border-color: rgba(255, 143, 163, .3); }
+.btn.danger:hover { border-color: rgba(255, 143, 163, .6); }
+
+/* スキル編集（モーダル） */
+#skill-backdrop { z-index: 50; }
+#skill-editor { z-index: 51; }
+.skill-body {
+  width: 100%; min-height: 180px; resize: vertical;
+  padding: 11px 12px; border: 1px solid #333333; border-radius: 2px;
+  background: #050505; color: #f2f2f2;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.7;
+  outline: none;
+}
+.skill-body:focus { border-color: #5b6ee1; }

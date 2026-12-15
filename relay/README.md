@@ -15,6 +15,7 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
 | GET | `/weather?q=地名` | 天気（Open-Meteo 固定上流）。`{ query, place, current, hourly, daily }`。見つからないときは 404 |
 | GET | `/news?q=検索語` | ニュース見出し。`{ query, source, count, matched, items: [{ title, url, source, published }] }` |
+| GET | `/read-url?url=...` | **v6.8**。ページを取得して読みやすい本文テキストを返す。`{ url, final_url, title, text, chars, truncated, content_type, redirects }`。SSRF 対策（http/https・80/443・`user:pass@` 不可・localhost/内部名/プライベート IP/DNS(DoH) 解決後の検査・リダイレクト各ホップ検証・2MB・20 秒・10 回/分）。実装は `src/readurl.ts` |
 | GET/POST | `/room/:code/messages` | `{ messages: [{ name, text, at }] }` / `{ ok: true }` |
 | GET/POST | `/room/:code/memory` | `{ memory: string[] }` / `{ ok: true }`（`{add}` / `{remove:index}`） |
 | GET/POST | `/room/:code/presence` | `{ members: {...} }` / `{ ok: true }` |
@@ -24,6 +25,11 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET | `/feedback/list?limit=N` | **管理者専用**。`Authorization: Bearer <FEEDBACK_ADMIN_TOKEN>` の一致だけで許可（Origin 不要・CORS なし）。新しい順に `{ ok, count, limit, items: [{ id, at, kind, body, country, context }] }`。未設定・不一致は 401 |
 | POST | `/pair/create` | 設定ペアリングの預かり。`{ idHash, iv, ciphertext }` → `{ ok, expiresAt, expiresIn }`（Durable Object `PairBox`。暗号文 40KB まで）。平文の `settings` / `memories` / `code` は **400 で拒否** |
 | POST | `/pair/claim` | 暗号文の引き換え。`{ idHash }` → `{ ok, iv, ciphertext, expiresAt }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+
+## v6.8 の変更（2026-12-16）— `/read-url` を追加
+
+- `GET /read-url?url=...`（SSRF 対策済み）を追加。詳細は上の表と `src/readurl.ts` の冒頭コメント。
+- レート制限の枠を追加（`RATE_READ_URL` = 10 回/分、`RateBox` の `scope: "readurl"`）。
 
 ## v6.7 の変更（2026-12-15）— 標準 API に Groq を統合（TokenHarbor と併用）
 

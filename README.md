@@ -1,4 +1,4 @@
-# QwenFree（v6.7）
+# QwenFree（v6.8）
 
 ローカルLLM / OpenAI互換APIで動く、黒基調のチャットアプリ。
 **v6.0 から、Web 版は Cloudflare Workers（静的アセット＋セキュリティヘッダー）＋中継 Worker の
@@ -6,28 +6,28 @@
 Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.dev/`）を WebView で開く構成**
 になりました（同じ画面・同じ機能）。
 
-- Web 版（v6.7）: <https://room-chat.natlium0000.workers.dev>
+- Web 版（v6.8）: <https://room-chat.natlium0000.workers.dev>
 - 中継 Worker: <https://qwenfree-relay.natlium0000.workers.dev>
 
 ## ディレクトリ構成
 
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
-| `web/` | **最新 v6.7 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
-| `relay/` | **最新の中継 Worker**（OpenAI 互換の上流（TokenHarbor＋Groq）へのプロキシ＋`/search`＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
-| `android/` | Android WebView アプリ（v6.7 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
-| `index.html` | v6.7 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
+| `web/` | **最新 v6.8 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`。厳選6本のスキルは `public/skills.js`） | Worker `room-chat` |
+| `relay/` | **最新の中継 Worker**（OpenAI 互換の上流（TokenHarbor＋Groq）へのプロキシ＋`/search`＋**`/read-url`**＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / **`readurl.ts`** / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
+| `android/` | Android WebView アプリ（v6.8 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
+| `index.html` | v6.8 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
 
 各ディレクトリの詳細は [`web/README.md`](web/README.md) と [`relay/README.md`](relay/README.md)。
 
 ### `index.html` の扱い（重要）
 
-- **Android 版 v6.7 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
-  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.7 の画面（最適なパフォーマンス・端末ペアリング・招待URL・フィードバックなど）が
+- **Android 版 v6.8 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
+  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.8 の画面（proto-type・スキル・`/read-url`・最適なパフォーマンス・端末ペアリング・招待URL・フィードバックなど）が
   そのまま入り、更新は Worker のデプロイだけで反映されます。
 - `android/build.sh` はリポジトリ直下の `index.html` があれば `assets/index.html` に同梱しますが、
   **任意**です（無くてもビルドは通り、`assets/` が空でもエラーになりません）。
-  直下の `index.html` は **v6.7 の単一HTML**（`web/public` の HTML/CSS/JS と
+  直下の `index.html` は **v6.8 の単一HTML**（`web/public` の HTML/CSS/JS と `skills.js`、
   `artifact-sandbox.html` を 1 枚にまとめたもの）で、オフライン時の予備として同梱されます。
 - WebView 側は `file://` を使わないので、`setAllowFileAccess(false)` /
   `setAllowUniversalAccessFromFileURLs(false)` にしてあります。v6.5 では **`isInAppUrl()` は https のみ**
@@ -37,6 +37,57 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `startVoiceInput`）経由で行います（`web/public/app.js` 側で連携）。
 - 旧 `relay-worker.js`（v5.5 の単一ファイル中継。`Access-Control-Allow-Origin: *`）は v6.5 で削除しました。
   中継は `relay/` だけです。
+
+## v6.8 のポイント（2026-12-16）— `proto-type` モデル（厳選6本のスキル）・`/read-url`・`optPerf` の誤爆修正
+
+### 1. モデル一覧に「無印」と「proto-type」
+
+- 設定のモデル選択と入力欄のモデル一覧に、**各実モデル（標準は `:free` と `groq/`、カスタムは全件）ごとに
+  無印と `{modelId} proto-type` の 2 行**を並べた。★（お気に入り）も無印 / proto-type をそれぞれ持てる。
+- 内部 ID は `proto-type::<実モデルID>`（例: `proto-type::deepseek-v4.1-flash:free`）。
+  保存値・お気に入り・ペアリングはこの ID のまま扱い、**API へ送るときだけ実モデル ID に戻す**。
+- 入力欄のタイルは `proto · deepseek-v4.1-flash:free` と表示し、その隣に「スキル」チップが出る。
+
+### 2. スキル（proto-type のときだけ有効）
+
+- **無印のモデル**: 従来どおりスキルを一切注入しない。
+- **proto-type のモデル**: System プロンプトにスキル名＋1行説明のカタログを常時載せ、
+  **今回使うスキルの `SKILL.md` 本文だけ**を `【スキル本文】` として動的注入する。
+  選ばれ方は「入力の `/スキル名`（例: `/game-forge`）> 入力欄のスキルチップ > 内容からの自動マッチ」の順。
+  自動マッチはスキルごとの手がかり（語）で判定し、ルーム向けゲームは `room-game` を優先する。
+- 設定の「スキル（proto-type）」で **ON/OFF・追加・編集・削除**、`/初期スキルを戻す` で組み込み6本を復元できる。
+  追加・編集は SKILL.md（frontmatter の `name` / `description` は読み取って外す）をそのまま貼れる。
+  ボタンに絵文字は使わず、モノクロの線画と文字だけ。
+- 組み込み6本（`web/public/skills.js`）: `game-forge` / `room-game` / `debug-lite` / `mono-ui` / `read-url` / `security-check`。
+  出典とライセンスは [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)（Apache-2.0 / MIT、`licenses/` に本文）。
+
+### 3. `GET /read-url`（中継 Worker）— SSRF 対策込み
+
+proto-type で URL を貼ると（`/read-url` または read-url スキルが選ばれたとき）、中継 Worker が
+ページを取得して本文テキストを返し、アプリはそれを**外部データとして明示したブロック**として文脈に添える。
+
+- `http://` / `https://` のみ・ユーザー情報（`user:pass@`）不可・ポートは 80/443 のみ。
+- `localhost` / `*.local` / `*.internal` / メタデータ名を拒否。IP リテラルは直接、ホスト名は
+  **DNS over HTTPS（1.1.1.1）で A/AAAA を引いてから** プライベート（10/8・172.16/12・192.168/16）・
+  ループバック（127/8・::1）・リンクローカル（169.254/16・fe80::/10）・CGNAT（100.64/10）・
+  マルチキャスト・予約帯・IPv4 埋め込み IPv6 を拒否（403）。
+- リダイレクトは `redirect: "manual"` で自分で追い、**各ホップで同じ検証**（最大 5 回）。
+- 本文 2MB・全体 20 秒・テキスト 20,000 字まで。HTML は script/style/noscript/svg/iframe 等を落として本文抽出。
+- レート制限は既存の `RateBox`（IP 単位・全拠点共有）で 10 回/分。
+- 本番実測: `example.com` 200／`http://127.0.0.1` 403／`169.254.169.254` 403／`file://` 400／Origin 無し 403／
+  `httpbin.org/redirect/2` は 2 ホップ追って本文取得。
+
+### 4. `optPerfOutputFormat()` の誤爆修正
+
+「最適なパフォーマンス」の出力形式の自動判定に渡す文字列を、**ユーザーが打った生入力だけ**に限定した
+（`send()` 内の `plainUserText`）。スキル本文や読み込んだページの本文に「絵」「画像」「作」があっても、
+`希望する出力形式：```image …` を勝手に付けない（`/スキル名` は送信本文から外す）。
+
+### 5. その他
+
+- `APP_VERSION = "6.8"`、Android `versionCode 57` / `versionName "6.8"`（署名鍵は `CN=QwenFree Local` のまま）。
+- 設定シートの横スクロールバーを解消（`.sheet-body { overflow-x: hidden }`）。
+- 入力欄のモデル一覧は、お気に入りのモデルでも proto-type 行が抜けないようにした（出した ID を覚えて補完）。
 
 ## v6.7 のポイント（2026-12-15）— セキュリティ残件の解消（招待URLのフラグメント化・フィードバック閲覧API・GETレート制限・サンドボックスCSP）
 

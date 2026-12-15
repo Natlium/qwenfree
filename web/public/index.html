@@ -100,6 +100,7 @@
     <div class="composer-box">
       <div class="attach-preview" id="attach-preview"></div>
       <div class="op-panel" id="op-model-panel"></div>
+      <div class="op-panel" id="op-skill-panel"></div>
       <div class="op-panel" id="op-think-panel">
         <div class="op-choices" id="op-think-choices"></div>
       </div>
@@ -115,6 +116,9 @@
         </button>
         <button type="button" class="op-btn precision-toggle" id="op-precision" aria-label="究極精度" aria-pressed="false" title="究極精度（いくつかの質問に答えるだけで、いちばん好みのものを見つけます）">
           <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.4" /><circle cx="12" cy="12" r="3.2" /><path d="M12 1.4v3.2M12 19.4v3.2M1.4 12h3.2M19.4 12h3.2" /></svg><span class="precision-label">究極精度</span>
+        </button>
+        <button type="button" class="op-btn skill-toggle" id="op-skill" aria-label="スキル" aria-pressed="false" title="スキル（proto-type モデルで使えます）" hidden>
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3.4l2.5 4.8 5.3.8-3.8 3.7.9 5.3-4.9-2.6-4.9 2.6.9-5.3L4.2 9l5.3-.8z" /></svg><span class="skill-label">スキル</span><span class="op-state" id="op-skill-state">自動</span>
         </button>
         <input type="file" id="file-input" multiple accept="image/*,video/*,.txt,.md,.json,.csv,.log,text/*" hidden />
       </div>
@@ -265,6 +269,15 @@
     </div>
     <button type="button" class="btn wide" id="reset-tuning">生成の調整をリセット</button>
 
+    <h3 class="sec" id="skills-sec">スキル（proto-type）</h3>
+    <p class="note">モデルで「proto-type」を選ぶと、ここに入っているスキルが使えます。スキル名を /game-forge のように付けるか、内容に合えば自動で本文が読み込まれます。無印のモデルでは何も読み込まれません。</p>
+    <div class="skill-list" id="skill-list"></div>
+    <div class="row2">
+      <button type="button" class="btn" id="skill-add">スキルを追加</button>
+      <button type="button" class="btn" id="skill-restore">初期スキルを戻す</button>
+    </div>
+    <p class="result" id="skill-status"></p>
+
     <h3 class="sec">口調</h3>
     <div class="field">
       <label class="field-label" for="s-tone">AIの口調</label>
@@ -414,6 +427,34 @@
   <p class="muted small">送信先は QwenFree の中継サーバーです。名前や住所などの個人情報は書かないでください。</p>
 </section>
 
+<div class="backdrop" id="skill-backdrop" hidden></div>
+<section class="modal" id="skill-editor" aria-label="スキルの編集" hidden>
+  <div class="modal-head">
+    <h2 id="skill-editor-title">スキルを編集</h2>
+    <button type="button" class="btn small" id="skill-close">閉じる</button>
+  </div>
+  <div class="field">
+    <label class="field-label" for="sk-id">名前（/名前 で呼び出します）</label>
+    <input type="text" id="sk-id" placeholder="my-skill" spellcheck="false" autocomplete="off" />
+  </div>
+  <div class="field">
+    <label class="field-label" for="sk-name">表示名</label>
+    <input type="text" id="sk-name" placeholder="My Skill" autocomplete="off" />
+  </div>
+  <div class="field">
+    <label class="field-label" for="sk-desc">1行説明（カタログに出ます）</label>
+    <input type="text" id="sk-desc" placeholder="何をするスキルか（1行）" autocomplete="off" />
+  </div>
+  <div class="field">
+    <label class="field-label" for="sk-body">SKILL.md の本文</label>
+    <textarea id="sk-body" class="skill-body" rows="12" spellcheck="false" placeholder="# 手順&#10;1. ..."></textarea>
+  </div>
+  <p class="note">本文には手順・出力形式・禁止事項を書きます。SKILL.md（--- で囲んだ name/description）をそのまま貼っても、こちらで読み取って外します。</p>
+  <button type="button" class="btn primary wide" id="sk-save">保存</button>
+  <p class="result" id="sk-status"></p>
+</section>
+
+<script src="/skills.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
