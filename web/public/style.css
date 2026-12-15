@@ -734,6 +734,10 @@ header .logo .free { color: #93a5e8; }
   padding: 4px 4px 6px;
 }
 .op-panel .op-head strong { font-size: 12px; letter-spacing: .06em; color: #93a5e8; }
+.op-panel .op-scope {
+  font-size: 11px; color: #8b94a8; letter-spacing: .02em;
+  border: 1px solid #2b2b2b; border-radius: 2px; padding: 1px 6px;
+}
 .op-panel .op-note { color: #999999; font-size: 12.5px; line-height: 1.6; padding: 4px 8px; }
 .op-choice.on { color: #2ee6a8; }
 

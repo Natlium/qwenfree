@@ -156,6 +156,9 @@
      カスタム URL の端末は別の上流の ID かもしれないのでそのままにする。 */
   const LEGACY_MODEL = /^(nvidia\/|minimaxai\/|moonshotai\/|google\/|bigcode\/|mistralai\/|perplexity-ai\/)/i;
   if (isDefaultUrl() && S.model !== AUTO_MODEL && LEGACY_MODEL.test(S.model)) S.model = DEFAULT_MODEL;
+  /* 標準（Default API）の一覧は :free のモデルだけ。保存値が :free 以外なら既定の :free へ戻す
+     （カスタム URL では上流のモデル名をそのまま使えるので何もしない） */
+  if (isDefaultUrl() && S.model !== AUTO_MODEL && !/:free$/.test(S.model)) S.model = DEFAULT_MODEL;
   S.searchOn = S.searchOn === true;
   S.precisionOn = S.precisionOn === true;
   /* v6.6: 未保存（v6.5 以前から更新した端末）は ON として扱う */
@@ -1434,6 +1437,26 @@
       .slice(0, 240) || "接続に失敗しました";
   }
 
+  /* ---------------------------------------------------------------- モデル一覧の絞り込み */
+  /* 標準（Default API）のときは、無料ルート（:free）のモデルだけを一覧に出す。
+     上流（TokenHarbor）は有料ルートのモデルも返すが、この接続では残高不足（402）で使えないため、
+     選べないモデルで一覧を埋めない。カスタム URL のときは上流が返した全モデルをそのまま出す。 */
+  function isFreeModel(name) {
+    return /:free$/.test(String(name == null ? "" : name));
+  }
+  /** 画面に出すモデル一覧（標準 = :free のみ / カスタム = 全件） */
+  function visibleModels(names) {
+    const list = (names || []).filter((n) => typeof n === "string" && n);
+    return isDefaultUrl() ? list.filter(isFreeModel) : list;
+  }
+  /** 標準なのに :free 以外が選ばれていたら、既定の :free へ戻す（保存も更新） */
+  function enforceFreeModel() {
+    if (!isDefaultUrl() || S.model === AUTO_MODEL || isFreeModel(S.model)) return false;
+    S.model = DEFAULT_MODEL;
+    saveSettings();
+    return true;
+  }
+
   async function fetchModels() {
     if (!baseUrl()) throw new Error("接続先URLが未入力です（設定 → 接続先URL）");
     if (apiFormat() === "openai") {
@@ -1602,16 +1625,19 @@
     auto.textContent = "自動選択（auto）";
     sel.appendChild(auto);
     /* 無料ルート（:free）のモデルを先に並べ、「（無料）」を付ける。
-       このアカウントは無料ルート以外は残高不足（402）で返るため、選ぶ前に分かるようにする。 */
-    const ordered = names.filter((n) => /:free$/.test(n)).concat(names.filter((n) => !/:free$/.test(n)));
+       このアカウントは無料ルート以外は残高不足（402）で返るため、選ぶ前に分かるようにする。
+       標準（Default API）のときは visibleModels() で :free だけになっている。 */
+    const ordered = names.filter(isFreeModel).concat(names.filter((n) => !isFreeModel(n)));
     for (const n of ordered) {
       const o = document.createElement("option");
       o.value = n;
-      o.textContent = /:free$/.test(n) ? n + "（無料）" : n;
+      o.textContent = isFreeModel(n) ? n + "（無料）" : n;
       sel.appendChild(o);
     }
+    enforceFreeModel();
     if (names.includes(S.model) || S.model === AUTO_MODEL) sel.value = S.model;
     else if (sel.options.length) sel.value = sel.options[0].value;
+    if ($("s-model-text") && !isAutoModel()) $("s-model-text").value = S.model;
   }
 
   async function refreshModels(showResult) {
@@ -1626,12 +1652,16 @@
       return false;
     }
     try {
-      const names = await fetchModels();
+      const fetched = await fetchModels();
+      /* 標準は :free のみ（カスタムは全件） */
+      const names = visibleModels(fetched);
       availableModels = names.slice();
       fillModelSelect(names);
+      syncOps();
       setStatus("接続OK・" + modelLabel() + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
       if (showResult && tr) {
-        tr.textContent = "接続OK（モデル " + names.length + " 件）";
+        tr.textContent = "接続OK（モデル " + names.length + " 件" +
+          (isDefaultUrl() && fetched.length !== names.length ? "・標準は無料（:free）のみ表示" : "") + "）";
         tr.className = "result ok";
       }
       return true;
@@ -2740,11 +2770,14 @@
     const box = $("fav-chips");
     if (!box) return;
     box.replaceChildren();
-    const list = favorites();
+    /* 標準では :free のモデルだけを出す（保存したお気に入りは消さない。カスタムに戻ると再び出る） */
+    const list = visibleModels(favorites());
     if (!list.length) {
       const p = document.createElement("span");
       p.className = "fav-empty";
-      p.textContent = "まだありません（モデル一覧の ★ で登録できます）";
+      p.textContent = favorites().length && isDefaultUrl()
+        ? "標準では無料のモデル（:free）だけを表示します"
+        : "まだありません（モデル一覧の ★ で登録できます）";
       box.appendChild(p);
       return;
     }
@@ -3767,7 +3800,7 @@
          数分残ってしまうのを防ぐ。未取得なら一覧から選ぶ。 */
       let model = DEFAULT_MODEL;
       if (!availableModels.length) {
-        try { availableModels = await fetchModels(); } catch (e) {}
+        try { availableModels = visibleModels(await fetchModels()); } catch (e) {}
       }
       if (availableModels.length && !availableModels.includes(DEFAULT_MODEL)) model = availableModels[0];
       if (!alive()) return;
@@ -4320,6 +4353,8 @@
         throw new Error("設定を復号できませんでした。コードをもう一度確認してください。");
       }
       const applied = applyImportedSettings(decoded.settings);
+      /* 標準（Default API）に戻る引き継ぎで :free 以外のモデルが入っていたら既定へ戻す */
+      enforceFreeModel();
       const addedMem = mergeImportedMemories(decoded.memories);
       saveSettings();
       syncSettings();
@@ -5314,8 +5349,11 @@
     note.textContent = "モデル一覧を取得中…（現在: " + modelLabel() + "）";
     panel.appendChild(note);
     try {
-      const names = await fetchModels();
+      const fetched = await fetchModels();
+      /* 標準は :free のみ（カスタムは全件） */
+      const names = visibleModels(fetched);
       fillModelSelect(names);
+      syncOps();
       if (!names.length) throw new Error("モデルがありません");
       renderModelPanel(names);
     } catch (e) {
@@ -5337,6 +5375,14 @@
     const title = document.createElement("strong");
     title.textContent = "モデル";
     head.appendChild(title);
+    if (isDefaultUrl()) {
+      /* 標準では :free のモデルしか出さない（上流は有料ルートも返すため、理由を添える） */
+      const scope = document.createElement("span");
+      scope.className = "op-scope";
+      scope.textContent = "無料のみ";
+      scope.title = "標準（Default API）では無料のモデル（:free）だけを表示します";
+      head.appendChild(scope);
+    }
     panel.appendChild(head);
     const box = document.createElement("div");
     box.className = "op-choices";
@@ -5399,7 +5445,7 @@
       box.appendChild(el);
     };
 
-    const favs = favorites().slice();
+    const favs = visibleModels(favorites()).slice();
     const rest = names.filter((n) => !favs.includes(n));
     if (favs.length) {
       label("お気に入り");
@@ -5696,6 +5742,8 @@
       S.apiFormat = "openai";
       $("s-url").value = "";
       $("field-url").hidden = true;
+      /* 標準の一覧は :free だけ。カスタムで選んでいた有料モデルが残っていたら既定へ戻す */
+      enforceFreeModel();
       const trDefault = $("test-result");
       if (trDefault) { trDefault.textContent = ""; trDefault.className = "result"; }
       saveSettings();
@@ -5729,6 +5777,8 @@
     saveSettings();
     $("s-url-preset").value = isDefaultUrl() ? "default" : "custom";
     $("field-url").hidden = isDefaultUrl();
+    /* 手入力で中継 URL（= 標準）に戻したときも :free 以外は戻す */
+    enforceFreeModel();
     // 空欄の案内だけは入力に合わせて消す（接続テストの結果表示はそのまま）
     const trInput = $("test-result");
     if (trInput && trInput.textContent === "接続先URLを入力してください" && S.url) {
@@ -5757,6 +5807,15 @@
     S.model = e.target.value.trim() || DEFAULT_MODEL;
     saveSettings();
     syncOps();
+  });
+  /* 入力欄から離れたとき、標準で :free 以外が入っていたら既定へ戻す（入力途中では消さない） */
+  $("s-model-text").addEventListener("change", () => {
+    if (enforceFreeModel()) {
+      $("s-model-text").value = S.model;
+      $("s-model").value = S.model;
+      setStatus("標準では無料モデル（:free）のみ使えます。既定の " + DEFAULT_MODEL + " に戻しました", "");
+      syncOps();
+    }
   });
   $("refresh-models").addEventListener("click", () => refreshModels(true));
   $("test-btn").addEventListener("click", () => refreshModels(true));
