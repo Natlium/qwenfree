@@ -1251,7 +1251,7 @@ header .logo .free { color: #93a5e8; }
       <input type="range" id="s-topp" min="0" max="1" step="0.01" />
     </div>
     <div class="field">
-      <label class="field-label" for="s-predict">最大生成トークン <span class="val" id="v-predict"></span><span class="hint">無制限 = 32768 トークンまで送信します（上流が多すぎると中継が 16384 → 8192 に自動で下げます）</span></label>
+      <label class="field-label" for="s-predict">最大生成トークン <span class="val" id="v-predict"></span><span class="hint">無制限 = 32768 トークンまで送信します（上流が多すぎると中継が上限に合わせて自動で下げます。例: 16384 → 8192 → 4096）</span></label>
       <input type="range" id="s-predict" min="0" max="32768" step="512" />
     </div>
     <div class="field">
@@ -1432,7 +1432,8 @@ header .logo .free { color: #93a5e8; }
   /* 「最大生成トークン」が無制限（0）のときに送る max_tokens。
      以前は 0 のとき max_tokens を一切送らず、上流（当時は NVIDIA NIM）のモデル既定上限（小さい値）に当たって
      思考だけで使い切られ、GLM / MiniMax / Mistral でアーティファクトが切れていた。
-     上流がこの値を受け付けない（400 / 422）場合は、中継 Worker が 16384 → 8192 に下げて再試行する。 */
+     上流がこの値を受け付けない（400 / 422）場合は、中継 Worker が上限に合わせて自動で下げて再試行する
+     （上限値がエラー文にあればその値。無ければ 16384 → 8192 → 4096 → 2048）。 */
   const UNLIMITED_MAX_TOKENS = 32768;
   /* アーティファクト（とゲーム）を動かすサンドボックス文書。
      配信版は /artifact-sandbox.html、単一HTML版は blob URL を window.QF_SANDBOX_URL で渡す。 */

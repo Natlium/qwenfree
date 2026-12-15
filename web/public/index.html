@@ -256,7 +256,7 @@
       <input type="range" id="s-topp" min="0" max="1" step="0.01" />
     </div>
     <div class="field">
-      <label class="field-label" for="s-predict">最大生成トークン <span class="val" id="v-predict"></span><span class="hint">無制限 = 32768 トークンまで送信します（上流が多すぎると中継が 16384 → 8192 に自動で下げます）</span></label>
+      <label class="field-label" for="s-predict">最大生成トークン <span class="val" id="v-predict"></span><span class="hint">無制限 = 32768 トークンまで送信します（上流が多すぎると中継が上限に合わせて自動で下げます。例: 16384 → 8192 → 4096）</span></label>
       <input type="range" id="s-predict" min="0" max="32768" step="512" />
     </div>
     <div class="field">
