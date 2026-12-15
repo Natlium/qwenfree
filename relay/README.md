@@ -1,6 +1,6 @@
 # qwenfree-relay
 
-QwenFree 用の中継 Worker。NVIDIA NIM（OpenAI 互換 API）へのプロキシと、
+QwenFree 用の中継 Worker。OpenAI 互換の上流（2026-12-15 から TokenHarbor）へのプロキシと、
 QwenFree のマルチユーザー部屋 API（Durable Object）を提供する。
 
 - 公開URL: <https://qwenfree-relay.natlium0000.workers.dev>
@@ -10,8 +10,8 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 
 | メソッド | パス | 内容 |
 | --- | --- | --- |
-| GET | `/v1/models` | 上流 `https://integrate.api.nvidia.com/v1/models` へ中継 |
-| POST | `/v1/chat/completions` | 上流 `.../v1/chat/completions` へ中継（SSE `stream:true` 透過） |
+| GET | `/v1/models` | 上流 `<UPSTREAM_BASE>/models`（既定 `https://tokenharbor.ai/v1/models`）へ中継 |
+| POST | `/v1/chat/completions` | 上流 `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
 | GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
 | GET | `/weather?q=地名` | 天気（Open-Meteo 固定上流）。`{ query, place, current, hourly, daily }`。見つからないときは 404 |
 | GET | `/news?q=検索語` | ニュース見出し。`{ query, source, count, matched, items: [{ title, url, source, published }] }` |
@@ -98,8 +98,11 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
   `https://qwenfree-spin.natlium0000.workers.dev` の 2 つ。いずれかと完全一致した場合のみ
   その Origin を `Access-Control-Allow-Origin` に返し、Origin 不一致・Origin 無しは 403。
 - 上流 URL はコード上で固定（リクエスト入力から URL を受け付けない = SSRF 防止）。
+  差し替えは `wrangler.jsonc` の `vars.UPSTREAM_BASE`（または定数 `DEFAULT_UPSTREAM_BASE`）だけ。
 - 認証: クライアントの `Authorization: Bearer ...` があればそれを、無ければ Worker シークレット
-  `NVIDIA_API_KEY` を上流へ送る。
+  `DEFAULT_API_KEY`（旧 `NVIDIA_API_KEY` もフォールバック）を上流へ送る。
+- 上流が `402 balance_zero`（プラン・残高なし）を返したときは、英語の生メッセージではなく
+  「無料モデル（:free）に変えるか残高を追加してください」と日本語で返す。
 - IP（`CF-Connecting-IP`）単位のレート制限は **Durable Object `RateBox`** に集約（v6.5）:
   `/v1/chat/completions` 20/分、`/v1/models` 60/分、`/search` 20/分、`/weather` 20/分、`/news` 15/分、
   `/feedback` 6/分、`/pair/create` 10/分、`/pair/claim` 15/分、ルーム書き込み 120/分、
@@ -126,7 +129,7 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 export PATH="/workspace/.devtools/node-v26.15.0-linux-x64/bin:$PATH"
 cd /workspace/qwenfree-relay
 CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler deploy
-printf '%s' "$NVIDIA_API_KEY" | CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler secret put NVIDIA_API_KEY
+printf '%s' "$DEFAULT_API_KEY" | CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler secret put DEFAULT_API_KEY
 ```
 
 `node_modules` は `/workspace/cloudflare-room-chat/node_modules` へのシンボリックリンク（wrangler 共用）。

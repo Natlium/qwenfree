@@ -11,7 +11,7 @@ export { RelayRoom, FeedbackBox, PairBox, RateBox };
 /**
  * QwenFree 用の中継 Worker。
  *
- * - NVIDIA NIM（OpenAI互換）へのプロキシ: GET /v1/models, POST /v1/chat/completions
+ * - 上流（OpenAI互換。2026-12-15 から TokenHarbor）へのプロキシ: GET /v1/models, POST /v1/chat/completions
  * - Web 検索: GET /search?q=... （上流は固定。タイトル・URL・スニペットの JSON を返す）
  * - 天気: GET /weather?q=... （Open-Meteo の地名検索＋予報。API キー不要・上流固定）
  * - ニュース: GET /news?q=... （Google News RSS → NHK / Yahoo の順。上流固定）
@@ -36,7 +36,23 @@ const ALLOWED_ORIGINS = new Set([
   "https://room-chat.natlium0000.workers.dev",
   "https://qwenfree-spin.natlium0000.workers.dev",
 ]);
-const NVIDIA_BASE = "https://integrate.api.nvidia.com/v1";
+/*
+ * 上流の既定 URL（OpenAI 互換）。2026-12-15 に NVIDIA NIM から TokenHarbor へ切り替えた。
+ * URL はクライアントから受け付けず、Worker の変数 UPSTREAM_BASE かこの定数だけ（SSRF 防止）。
+ * 差し替えるときは wrangler.jsonc の vars.UPSTREAM_BASE を変えるか、この定数を編集する。
+ */
+const DEFAULT_UPSTREAM_BASE = "https://tokenharbor.ai/v1";
+
+/** 上流 URL（https のみ受け付ける。環境変数は開発者だけが設定できる） */
+function upstreamBase(env: Env): string {
+  const raw = (env.UPSTREAM_BASE || "").trim().replace(/\/+$/, "");
+  return /^https:\/\/[^\s]+$/i.test(raw) ? raw : DEFAULT_UPSTREAM_BASE;
+}
+
+/** サーバー側の API キー（新しい DEFAULT_API_KEY を優先し、旧 NVIDIA_API_KEY はフォールバック） */
+function serverApiKey(env: Env): string {
+  return env.DEFAULT_API_KEY || env.NVIDIA_API_KEY || "";
+}
 
 /** API のリクエストボディ上限（2MB） */
 const MAX_API_BODY_BYTES = 2 * 1024 * 1024;
@@ -107,7 +123,12 @@ interface Env {
   FEEDBACK_GLOBAL: DurableObjectNamespace;
   PAIR_BOX: DurableObjectNamespace;
   RATE_BOX: DurableObjectNamespace;
+  /** 標準 API キー（2026-12-15 から TokenHarbor。wrangler secret put DEFAULT_API_KEY） */
+  DEFAULT_API_KEY?: string;
+  /** 旧キー（NVIDIA NIM 時代）。DEFAULT_API_KEY が未設定のときだけ使う */
   NVIDIA_API_KEY?: string;
+  /** 上流 URL の差し替え用（未設定なら DEFAULT_UPSTREAM_BASE） */
+  UPSTREAM_BASE?: string;
   /** v6.7: GET /feedback/list を開ける管理者トークン（wrangler secret） */
   FEEDBACK_ADMIN_TOKEN?: string;
 }
@@ -383,10 +404,10 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
   const rate = await checkRate(env, clientIp(request), "models", RATE_MODELS);
   if (rate.limited) return tooMany("リクエストが多すぎます。しばらく待ってください。", rate.retryAfter, cors);
 
-  const auth = clientAuthorization(request) || (env.NVIDIA_API_KEY ? "Bearer " + env.NVIDIA_API_KEY : "");
+  const auth = clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
   if (!auth) return errorJson(503, "サーバーの API キーが未設定です。", cors);
 
-  const upstream = await fetch(NVIDIA_BASE + "/models", {
+  const upstream = await fetch(upstreamBase(env) + "/models", {
     method: "GET",
     headers: { Authorization: auth, Accept: "application/json" },
   });
@@ -406,13 +427,13 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     return errorJson(400, "model と messages が必要です。", cors);
   }
 
-  const auth = clientAuthorization(request) || (env.NVIDIA_API_KEY ? "Bearer " + env.NVIDIA_API_KEY : "");
+  const auth = clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
   if (!auth) return errorJson(503, "サーバーの API キーが未設定です。", cors);
 
   // 上流 URL は固定（入力から URL を受け付けない）
   const accept = request.headers.get("Accept") || "text/event-stream";
   const callUpstream = (payload: unknown) =>
-    fetch(NVIDIA_BASE + "/chat/completions", {
+    fetch(upstreamBase(env) + "/chat/completions", {
       method: "POST",
       headers: {
         Authorization: auth,
@@ -439,7 +460,24 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     upstream = await callUpstream(payload);
   }
 
-  if (!upstream.ok) return upstreamErrorResponse(upstream, cors);
+  if (!upstream.ok) {
+    /* TokenHarbor: プラン／残高のないキーで有料モデルを呼ぶと 402 balance_zero が返る。
+       英語の生メッセージだけだと何を直せばいいか分からないので、
+       無料ルート（:free）があるモデルならその ID も添えて日本語で案内する。 */
+    if (upstream.status === 402) {
+      const detail = await upstreamDetail(upstream);
+      const free = /use model ["']?([A-Za-z0-9._:-]+:free)/i.exec(detail);
+      const hint = free
+        ? "無料版の「" + free[1] + "」なら使えます。"
+        : "モデルを「:free」付きの無料モデルに変えるか、TokenHarbor で残高を追加してください。";
+      return errorJson(
+        402,
+        "この標準 API キーのアカウントには有効なプラン・残高がありません（TokenHarbor）。" + hint,
+        cors,
+      );
+    }
+    return upstreamErrorResponse(upstream, cors);
+  }
 
   const headers = withHeaders(
     {

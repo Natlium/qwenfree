@@ -1,11 +1,18 @@
 {
-  // QwenFree 用の中継 Worker（NVIDIA NIM / OpenAI互換 + ルームAPI + フィードバック）
+  // QwenFree 用の中継 Worker（OpenAI互換の中継 + ルームAPI + フィードバック）
   // 公開URL: https://qwenfree-relay.natlium0000.workers.dev
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "qwenfree-relay",
   "account_id": "81388252d39702d48c6d814521694544",
   "main": "src/index.ts",
   "compatibility_date": "2025-04-01",
+
+  // 標準 API の上流（OpenAI互換）。2026-12-15 に NVIDIA NIM から TokenHarbor へ切り替えた。
+  // 差し替えはこの値を変えるだけでよい（コードは env.UPSTREAM_BASE を優先する）。
+  // API キーは secret: wrangler secret put DEFAULT_API_KEY
+  "vars": {
+    "UPSTREAM_BASE": "https://tokenharbor.ai/v1"
+  },
 
   // ルームごとの Durable Object（SQLite ストレージ版）と、フィードバック・ペアリング・レート制限の保存先
   "durable_objects": {

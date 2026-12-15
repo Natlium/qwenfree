@@ -5,7 +5,7 @@
 
 - 公開URL: <https://room-chat.natlium0000.workers.dev>
 - 中継 API: <https://qwenfree-relay.natlium0000.workers.dev>（`/v1`、既定）
-- 既定モデル: `nvidia/nemotron-3-ultra-550b-a55b`
+- 既定モデル: `deepseek-v4.1-flash:free`（2026-12-15 に上流を TokenHarbor へ切り替え。無料ルートのみ応答）
 - 表記バージョン: **v6.5**（設定画面の「このアプリ」に表示）
 
 ## 構成

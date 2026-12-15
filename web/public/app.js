@@ -10,7 +10,7 @@
 
   const APP_VERSION = "6.7";
   /* 「最大生成トークン」が無制限（0）のときに送る max_tokens。
-     以前は 0 のとき max_tokens を一切送らず、NVIDIA NIM 側のモデル既定上限（小さい値）に当たって
+     以前は 0 のとき max_tokens を一切送らず、上流（当時は NVIDIA NIM）のモデル既定上限（小さい値）に当たって
      思考だけで使い切られ、GLM / MiniMax / Mistral でアーティファクトが切れていた。
      上流がこの値を受け付けない（400 / 422）場合は、中継 Worker が 16384 → 8192 に下げて再試行する。 */
   const UNLIMITED_MAX_TOKENS = 32768;
@@ -19,26 +19,20 @@
   const SANDBOX_PAGE = (typeof window !== "undefined" && window.QF_SANDBOX_URL) || "/artifact-sandbox.html";
   const RELAY_BASE = "https://qwenfree-relay.natlium0000.workers.dev";
   const DEFAULT_API_URL = RELAY_BASE + "/v1";
-  const DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b";
+  const DEFAULT_MODEL = "deepseek-v4.1-flash:free";
   /* モデルの「自動選択」 */
   const AUTO_MODEL = "auto";
-  /* 画像を見るときの VLM（実際に応答を返すことを確認済み） */
-  const AUTO_VISION = "nvidia/nemotron-3.5-super-vl-120b-a12b";
-  /* 速い予備（既定モデルが開始できないときの最後の候補） */
-  const AUTO_FAST = "minimaxai/minimax-m3.1-flash";
-  /* 一覧には出るのに、この NVIDIA アカウントでは呼べないモデル（404 / 停止中）。
-     2026-12-14 に実際に /v1/chat/completions を叩いて確認した。自動選択では絶対に選ばない
-     （手で選んだ場合も humanApiError で「別のモデルを選んでください」と案内する）。 */
+  /* 画像を見るときの VLM（TokenHarbor で実際に画像を見て答えることを確認済み） */
+  const AUTO_VISION = "mimo-v2.5:free";
+  /* 速い予備（既定モデルが開始できないときの次の候補） */
+  const AUTO_FAST = "deepseek-v4-flash:free";
+  /* 一覧には出るのに、この環境では使えないモデル。自動選択では絶対に選ばない。
+     2026-12-15 の TokenHarbor 切り替え時に実測: muse-ember-1.1:free は content が空のまま
+     finish_reason=length で終わり、本文を返さない。 */
   const AUTO_BLOCKED = [
-    "moonshotai/kimi-k3.1-pro",
-    "google/gemma-3-12b-it",
-    "google/gemma-3-4b-it",
-    "nvidia/cosmos-reason2-8b",
-    "nvidia/nemotron-3.5-bolt-e4b",
-    "bigcode/starcoder2-15b",
-    "perplexity-ai/pplx-decider-v1.3",
+    "muse-ember-1.1:free",
   ];
-  const AUTO_FALLBACKS = [DEFAULT_MODEL, AUTO_FAST];
+  const AUTO_FALLBACKS = [DEFAULT_MODEL, AUTO_FAST, AUTO_VISION];
   const LS_SETTINGS = "qwenfree-v6-settings-v1";
   const LS_THREADS = "qwenfree-v6-threads-v1";
   const LS_ROOM_NAME = "qwenfree-v6-room-name-v1";
@@ -157,6 +151,11 @@
   }
   if (!S.model) S.model = DEFAULT_MODEL;
   if (S.model !== AUTO_MODEL && !/^[A-Za-z0-9._:/@+-]{2,120}$/.test(S.model)) S.model = DEFAULT_MODEL;
+  /* 2026-12-15: 標準 API の上流を TokenHarbor へ切り替えた。Default API を使っている端末に
+     旧 NVIDIA のモデル ID が残っていると上流に存在せずエラーになるので、新しい既定へ置き換える。
+     カスタム URL の端末は別の上流の ID かもしれないのでそのままにする。 */
+  const LEGACY_MODEL = /^(nvidia\/|minimaxai\/|moonshotai\/|google\/|bigcode\/|mistralai\/|perplexity-ai\/)/i;
+  if (isDefaultUrl() && S.model !== AUTO_MODEL && LEGACY_MODEL.test(S.model)) S.model = DEFAULT_MODEL;
   S.searchOn = S.searchOn === true;
   S.precisionOn = S.precisionOn === true;
   /* v6.6: 未保存（v6.5 以前から更新した端末）は ON として扱う */
@@ -164,6 +163,7 @@
   /* v6.4: 追加項目の検証（壊れた保存値で動かなくならないように） */
   if (!Array.isArray(S.favorites)) S.favorites = [];
   S.favorites = S.favorites.filter((m) => typeof m === "string" && /^[A-Za-z0-9._:/@+-]{2,120}$/.test(m)).slice(0, 24);
+  if (isDefaultUrl()) S.favorites = S.favorites.filter((m) => !LEGACY_MODEL.test(m));
   if (!["", "openai", "custom"].includes(S.mediaProvider)) S.mediaProvider = "";
   for (const k of ["mediaImageUrl", "mediaVideoUrl"]) {
     if (typeof S[k] !== "string" || (S[k] && !/^https?:\/\/\S+$/i.test(S[k]))) S[k] = "";
@@ -192,6 +192,7 @@
   function detectApiFormat(url) {
     const u = (url || "").trim().replace(/\/+$/, "");
     if (/integrate\.api\.nvidia\.com/i.test(u)) return "openai";
+    if (/tokenharbor\.ai/i.test(u)) return "openai";
     if (/\/v1$/i.test(u) || /\/v1\/chat\/completions$/i.test(u)) return "openai";
     return null;
   }
@@ -201,6 +202,7 @@
   function openaiBase() {
     let u = baseUrl().replace(/\/chat\/completions$/i, "");
     if (/integrate\.api\.nvidia\.com/i.test(u) && !/\/v1$/i.test(u)) u += "/v1";
+    if (/tokenharbor\.ai/i.test(u) && !/\/v1$/i.test(u)) u += "/v1";
     return u;
   }
   function requestHeaders(json) {
@@ -1511,12 +1513,12 @@
         body.chat_template_kwargs = { enable_thinking: false };
       }
       // Mistral の大型モデルは推論が非常に長く、出力が終わるまで数分かかる。
-      // NIM の reasoning_effort で思考の量を設定に合わせる（none は 400 なので low に寄せる）。
+      // 上流の reasoning_effort で思考の量を設定に合わせる（none は 400 なので low に寄せる）。
       if (/^mistralai\//i.test(modelId)) {
         body.reasoning_effort = { none: "low", low: "low", mid: "medium", high: "high" }[S.thinkLevel] || "medium";
       }
       /* v6.6: 推論モデルは「思考: なし／低」を reasoning_effort で抑える。
-         NIM はこのパラメータを受け付けることを実測済み（未対応のモデルでは無視されるだけ）。 */
+         上流（NIM / TokenHarbor）はこのパラメータを受け付けることを実測済み（未対応のモデルでは無視されるだけ）。 */
       if (optKind === "reasoning") {
         body.reasoning_effort = { none: "low", low: "low", mid: "medium", high: "high" }[S.thinkLevel] || "medium";
       }
@@ -1599,10 +1601,13 @@
     auto.value = AUTO_MODEL;
     auto.textContent = "自動選択（auto）";
     sel.appendChild(auto);
-    for (const n of names) {
+    /* 無料ルート（:free）のモデルを先に並べ、「（無料）」を付ける。
+       このアカウントは無料ルート以外は残高不足（402）で返るため、選ぶ前に分かるようにする。 */
+    const ordered = names.filter((n) => /:free$/.test(n)).concat(names.filter((n) => !/:free$/.test(n)));
+    for (const n of ordered) {
       const o = document.createElement("option");
       o.value = n;
-      o.textContent = n;
+      o.textContent = /:free$/.test(n) ? n + "（無料）" : n;
       sel.appendChild(o);
     }
     if (names.includes(S.model) || S.model === AUTO_MODEL) sel.value = S.model;
@@ -1806,9 +1811,9 @@
 
   /**
    * 入力内容からモデルを選ぶ（自動選択）。
-   * - 画像 -> 実際に応答する VLM（AUTO_VISION）
-   * - それ以外 -> Nemotron 3 Ultra（動作確認済みの既定。長文・コードもこれで安定）
-   * 上流で 404 になるモデル（AUTO_BLOCKED）は絶対に選ばない。
+   * - 画像 -> 実際に画像を見て答えられる VLM（AUTO_VISION）
+   * - それ以外 -> 既定モデル（無料ルートで速く、長文・コードも安定）
+   * 上流で使えないモデル（AUTO_BLOCKED）は絶対に選ばない。
    */
   function pickAutoModel(text, atts, level) {
     if ((atts || []).some((a) => a.kind === "image")) {
@@ -1833,7 +1838,7 @@
   /* ------------------------------------------------ 最適なパフォーマンス（v6.6） */
   /* モデルごとに1本ずつプロンプトを書くのではなく、モデルを3種類に分けて、
      専用のシステムプロンプト（英語・短め＝入力トークンを増やさない）と生成パラメータを当てる。
-     NIM / Groq はモデルの入れ替わりが速いので、ID の特徴から分類する。 */
+     NIM / Groq / TokenHarbor など上流はモデルの入れ替わりが速いので、ID の特徴から分類する。 */
   const OPT_PERF_PROMPTS = {
     /* A. 推論モデル: 考えすぎ・冗長な前置きを抑える（思考も出力トークンとして消費される） */
     reasoning:

@@ -14,7 +14,7 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
 | `web/` | **最新 v6.7 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`） | Worker `room-chat` |
-| `relay/` | **最新の中継 Worker**（NVIDIA NIM へのプロキシ＋`/search`＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
+| `relay/` | **最新の中継 Worker**（OpenAI 互換の上流（TokenHarbor）へのプロキシ＋`/search`＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
 | `android/` | Android WebView アプリ（v6.7 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
 | `index.html` | v6.7 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
 
@@ -61,6 +61,22 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
    接続先 URL が変わるインポートで `apikey` が含まれていない場合、既存の `S.apikey` を引き継がず空にします。
    接続先だけ差し替えて既存キーを外部 URL へ送らせる経路を塞ぎました（同じ接続先のインポートでは従来どおりキーは残ります）。
 7. **表記**: `v6.7`（`APP_VERSION = "6.7"`）、Android は `versionCode 56` / `versionName 6.7`。
+
+### 追記（2026-12-15）— 標準 API の上流を TokenHarbor へ切り替え（版番号は v6.7 のまま）
+
+- 中継 Worker の上流を `https://integrate.api.nvidia.com/v1` → **`https://tokenharbor.ai/v1`** に変更。
+  URL は `wrangler.jsonc` の `vars.UPSTREAM_BASE`（未設定なら定数 `DEFAULT_UPSTREAM_BASE`）で差し替え可能。
+- API キーは Worker シークレット **`DEFAULT_API_KEY`**（旧 `NVIDIA_API_KEY` はフォールバック）。
+- 上流が `402 balance_zero`（プラン・残高なし）を返したときは、日本語で
+  「無料モデル（`:free`）に変えるか残高を追加してください」と返す。
+- Web の既定モデルを **`deepseek-v4.1-flash:free`**、画像用を `mimo-v2.5:free`、予備を
+  `deepseek-v4-flash:free` / `mimo-v2.5:free` に変更。`muse-ember-1.1:free` は本文を返さないため自動選択から除外。
+- 設定のモデル一覧は無料ルート（`:free`）を先に並べ、「（無料）」を付ける。
+- Default API 使用中に旧 NVIDIA のモデル ID が残っている端末は、読み込み時に新しい既定モデルへ置き換える
+  （カスタム URL の端末はそのまま）。
+- 注意: 2026-12-15 時点のこのキーのアカウントはプラン未加入・残高 0 のため、**無料ルートの 5 モデルだけが応答する**
+  （`deepseek-v4-flash:free` / `deepseek-v4.1-flash:free` / `mimo-v2.5:free` / `mimo-v2.6-flash:free` / `muse-ember-1.1:free`）。
+  チャージ後はコード変更なしで有料モデルも使える。無料アカウントの上流制限は 60 リクエスト/分・1,800/時（アカウント単位）。
 
 ## v6.6 のポイント（2026-12-14）— 最適なパフォーマンス（モデル3分類の自動最適化）
 
@@ -240,9 +256,10 @@ Android 版 v6.7（`versionCode 56` / `versionName 6.7`）は、Web 版 v6.7 を
 
 | 接続先 | URL | API形式 | モデル例 |
 | --- | --- | --- | --- |
-| QwenFree 中継（既定） | `https://qwenfree-relay.natlium0000.workers.dev/v1` | OpenAI互換 | `nvidia/nemotron-3-ultra-550b-a55b` |
+| QwenFree 中継（既定・上流 TokenHarbor） | `https://qwenfree-relay.natlium0000.workers.dev/v1` | OpenAI互換 | `deepseek-v4.1-flash:free` |
 | 自宅PCのOllama（プロキシ経由） | `https://your-host.example.com` | Ollama | `qwen3.5:9b` |
-| NVIDIA NIM（直接） | `https://integrate.api.nvidia.com/v1` | OpenAI互換 | `minimaxai/minimax-m3.1-flash` |
+| TokenHarbor（直接） | `https://tokenharbor.ai/v1` | OpenAI互換 | `deepseek-v4.1-flash:free` |
+| NVIDIA NIM（直接・旧） | `https://integrate.api.nvidia.com/v1` | OpenAI互換 | `minimaxai/minimax-m3.1-flash` |
 
 API キーは端末内（`localStorage`）にのみ保存されます。
 
@@ -254,13 +271,14 @@ export PATH="/path/to/node/bin:$PATH"
 cd web
 CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler deploy
 
-# 中継 Worker（qwenfree-relay）— シークレット NVIDIA_API_KEY が必要
+# 中継 Worker（qwenfree-relay）— シークレット DEFAULT_API_KEY が必要
+#   printf '%s' "$DEFAULT_API_KEY" | ./node_modules/.bin/wrangler secret put DEFAULT_API_KEY
 cd ../relay
 CLOUDFLARE_API_TOKEN="$CLOUDFLARE_API_TOKEN" ./node_modules/.bin/wrangler deploy
 ```
 
 `wrangler.jsonc` の `account_id` はデプロイ先の識別子（秘密情報ではありません）。
-API トークンや NVIDIA のキーは環境変数／Worker シークレットで渡し、リポジトリには置きません。
+API トークンや上流 API キー（`DEFAULT_API_KEY`）は環境変数／Worker シークレットで渡し、リポジトリには置きません。
 
 ## セキュリティ（v6.5 Web 版）
 
