@@ -355,6 +355,10 @@ header .logo .free { color: #93a5e8; }
 @keyframes rise { from { transform: translateY(40px); opacity: .4; } }
 #settings h2 { margin: 0 0 4px; font-size: 18px; }
 #settings h3 { margin: 22px 0 10px; font-size: 13px; color: #93a5e8; letter-spacing: .06em; }
+/* v6.9: スキル・メモリ内の小見出し（カテゴリ別メモリ） */
+#settings h4.sub { margin: 20px 0 8px; font-size: 12px; color: #8a8a8a; letter-spacing: .06em; font-weight: 700; }
+#settings #shelf-tabs { margin: 10px 0; }
+#settings #shelf-note { margin: 8px 0 0; }
 .field { margin: 12px 0; }
 .field label { display: flex; justify-content: space-between; font-size: 13.5px; color: #d9d9d9; margin-bottom: 6px; }
 .field label .val { color: #8ff5d2; font-variant-numeric: tabular-nums; font-weight: 700; }

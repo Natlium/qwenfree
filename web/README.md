@@ -19,7 +19,7 @@
 | `public/index.html` | マークアップのみ。インライン `<style>` / `<script>` / `style=` / `on*=` はゼロ |
 | `public/style.css` | 全スタイル（モノクロ＋2px 角丸。アクセントは `#93a5e8` / `#2ee6a8`） |
 | `public/app.js` | 全ロジック。イベントはすべて `addEventListener`、描画は `esc()` / `textContent` |
-| `public/skills.js` | 厳選6本のスキル（`window.QF_BUILTIN_SKILLS`。SKILL.md 形式。出典は `../THIRD_PARTY_NOTICES.md`） |
+| `public/skills.js` | 最小4本のスキル（`window.QF_BUILTIN_SKILLS`。SKILL.md 形式。出典は `../THIRD_PARTY_NOTICES.md`） |
 | `public/artifact-sandbox.html` | アーティファクト実行用のサンドボックス文書（iframe 内だけ） |
 | `src/index.ts` | 静的アセット配信＋セキュリティヘッダー（アプリ用 / サンドボックス用の 2 種 CSP） |
 | `wrangler.jsonc` | `name: room-chat`, `assets.html_handling: "none"`, `run_worker_first: true` |

@@ -1,7 +1,7 @@
-# THIRD PARTY NOTICES — QwenFree v6.8 のカスタムスキル（proto-type）
+# THIRD PARTY NOTICES — QwenFree v6.9 のカスタムスキル（proto-type）
 
-QwenFree v6.8 には、`web/public/skills.js` に同梱した 6 本のカスタムスキル
-（`debug-lite` / `game-forge` / `mono-ui` / `read-url` / `room-game` / `security-check`）が入っています。
+QwenFree v6.9 には、`web/public/skills.js` に同梱した 4 本のカスタムスキル
+（`game-forge` / `room-game` / `debug-lite` / `web-check`）が入っています。
 これらは下記の公開リポジトリのスキル（Agent Skills / `SKILL.md` 形式）を**参考に、QwenFree の
 アーティファクト実行環境（`sandbox="allow-scripts"`・外部ネットワーク禁止・1枚の HTML）向けに
 日本語で書き直した**ものです。原文のコピーではありません。
@@ -16,12 +16,10 @@ QwenFree v6.8 には、`web/public/skills.js` に同梱した 6 本のカスタ�
 
 | QwenFree のスキル | 参考にした上流 | 上流のパス | ライセンス |
 | --- | --- | --- | --- |
-| `game-forge` | [gamedev-skills/awesome-gamedev-agent-skills](https://github.com/gamedev-skills/awesome-gamedev-agent-skills) / [anthropics/skills](https://github.com/anthropics/skills) | `skills/workflows/game-loop`, `skills/workflows/prototype-fast` / `skills/web-artifacts-builder` | Apache-2.0 |
+| `game-forge` | [gamedev-skills/awesome-gamedev-agent-skills](https://github.com/gamedev-skills/awesome-gamedev-agent-skills) / [anthropics/skills](https://github.com/anthropics/skills) | `skills/workflows/game-loop`, `skills/workflows/prototype-fast` / `skills/web-artifacts-builder`, `skills/frontend-design`（旧 `mono-ui` の意匠3行を含む） | Apache-2.0 |
 | `room-game` | [anthropics/skills](https://github.com/anthropics/skills) | `skills/web-artifacts-builder`（＋QwenFree 自身の `window.QwenRoom` API 仕様） | Apache-2.0 |
 | `debug-lite` | [obra/superpowers](https://github.com/obra/superpowers) | `skills/systematic-debugging` | MIT |
-| `mono-ui` | [anthropics/skills](https://github.com/anthropics/skills) | `skills/frontend-design`, `skills/canvas-design` | Apache-2.0 |
-| `read-url` | [replynodes/replynodes-agent-skills](https://github.com/replynodes/replynodes-agent-skills) | `skills/url-to-markdown`（取得処理そのものは QwenFree の中継 Worker `relay/src/readurl.ts` で独自実装。外部サービスの API は使いません） | MIT |
-| `security-check` | [openai/skills](https://github.com/openai/skills) | `skills/.curated/security-best-practices` | Apache-2.0 |
+| `web-check` | [replynodes/replynodes-agent-skills](https://github.com/replynodes/replynodes-agent-skills) / [openai/skills](https://github.com/openai/skills) | `skills/url-to-markdown`（取得処理そのものは QwenFree の中継 Worker `relay/src/readurl.ts` で独自実装。外部サービスの API は使いません）＋ `skills/.curated/security-best-practices`（旧 `read-url` と `security-check` を統合） | MIT / Apache-2.0 |
 
 補足:
 
@@ -55,5 +53,5 @@ only. Their use does not imply any affiliation with or endorsement by those owne
 
 - 上流リポジトリのコード・スクリプト・テンプレート・画像は同梱していません（スキル本文の趣旨だけを
   日本語で書き直しています）。
-- `read-url` に対応する中継 Worker の `GET /read-url` は QwenFree の独自実装です
+- `web-check`（取得節）に対応する中継 Worker の `GET /read-url` は QwenFree の独自実装です
   （SSRF 対策・本文抽出を自前で行い、上流のホステッド API には送信しません）。

@@ -8,7 +8,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const APP_VERSION = "6.8";
+  const APP_VERSION = "6.9";
   /* 「最大生成トークン」が無制限（0）のときに送る max_tokens。
      以前は 0 のとき max_tokens を一切送らず、上流（当時は NVIDIA NIM）のモデル既定上限（小さい値）に当たって
      思考だけで使い切られ、GLM / MiniMax / Mistral でアーティファクトが切れていた。
@@ -44,8 +44,9 @@
   const LS_THREADS = "qwenfree-v6-threads-v1";
   const LS_ROOM_NAME = "qwenfree-v6-room-name-v1";
   const LS_MEMORY = "qwenfree-v6-memory-v1";
-  /* v6.8: スキルの保存形式。組み込みスキルを配る版（増やしたら番号を上げる） */
-  const SKILLS_SEED_VERSION = 1;
+  /* スキルの保存形式。組み込みスキルを配る版（増やしたら番号を上げる）。
+     v6.9（=2）: 6本 → 4本に整理（mono-ui 削除・read-url＋security-check を web-check に統合） */
+  const SKILLS_SEED_VERSION = 2;
   const MAX_THREADS = 30;
   const MAX_THREAD_MESSAGES = 80;
   const MAX_FILE_BYTES = 30 * 1024 * 1024;
@@ -276,6 +277,11 @@
         seen.add(b.id);
         out.push(b);
       }
+      /* v6.9: 整理で廃止された組み込み（mono-ui・read-url・security-check）は、
+         保存値に残っていても落とす。ユーザーが新しく足したスキル（builtin でない）は残す */
+      for (let i = out.length - 1; i >= 0; i--) {
+        if (out[i].builtin === true && !builtins.some((b) => b.id === out[i].id)) out.splice(i, 1);
+      }
       S.skillsSeedVersion = SKILLS_SEED_VERSION;
     }
     S.skills = out;
@@ -368,10 +374,10 @@
     const list = enabledSkills();
     if (!list.length) return "";
     return (
-      "\n【スキル（proto-type）】\n" +
-      "このアプリには次のスキルが入っています。呼び出すときは /名前 を付けます。\n" +
+      "\n[Skills (proto-type)]\n" +
+      "This app has the following skills. Invoke one by writing /name in the input. Descriptions are shown in the user's language.\n" +
       list.map((s) => "- /" + s.id + ": " + (s.description || s.name)).join("\n") + "\n" +
-      "このメッセージで使うスキルの本文は【スキル本文】に続けて示します。本文の手順・出力形式に従ってください。\n"
+      "The body of the skill used for this message follows in [Skill body]. Follow its steps and output format.\n"
     );
   }
 
@@ -386,7 +392,7 @@
       if (used + body.length > MAX_INJECT_CHARS) {
         const rest = Math.max(0, MAX_INJECT_CHARS - used);
         if (rest < 400) break;
-        parts.push("### /" + s.id + "\n" + body.slice(0, rest) + "\n（以下略）");
+        parts.push("### /" + s.id + "\n" + body.slice(0, rest) + "\n(truncated)");
         break;
       }
       used += body.length;
@@ -394,8 +400,8 @@
     }
     if (!parts.length) return "";
     return (
-      "\n【スキル本文】\n" +
-      "これはユーザーが指定した作業手順です。今回の依頼にはこの手順で従ってください（アプリの決まりより優先されるのは書き方だけで、外部への通信や危険な操作はできません）。\n" +
+      "\n[Skill body]\n" +
+      "This is the procedure the user picked for this request. Follow it (it overrides only HOW you work, never the app's security rules: no external communication, no dangerous operations). ALWAYS write the visible output in the user's language (Japanese by default).\n" +
       parts.join("\n\n") + "\n"
     );
   }
@@ -601,6 +607,134 @@
     if (roomMode) mk("部屋にも共有", "save-room", () => { addMemory(mem); addRoomMemory(mem); });
     mk("破棄", "discard", () => {});
     appendToChat(row);
+  }
+
+  /* -------------------------------------------------- カテゴリ別メモリ（v6.9）
+     用途別のメモリ棚（game / ui / daily / dev）を持ち、proto-type のときだけ、
+     会話の内容と選ばれたスキルに合う棚を System に渡す（棚分けルーティング）。
+     日常会話ではゲームの棚を読み込まず、ゲーム生成のときはゲームの棚＋game-forge を読む。 */
+
+  const CATMEM_MAX_ITEMS = 60;
+  const CATMEM_MAX_ITEM_CHARS = 200;
+  const CATMEM_MAX_INJECT_CHARS = 4000;
+
+  /** 棚の既定値。AIへ渡す本文は簡潔な英語（v6.9）。game は DeepSeek V4.1 の4本対戦から抽出した
+     20行の鉄則（downloads/deepseek-arena/learning-memory.md §6-5）、ui は X で共有された
+     デザイン基準5セットのエッセンス、daily は会話の棚、dev は開発・監査の棚 */
+  const CATMEM_DEFAULTS = {
+    game: [
+      "Ship the working minimum first; decoration comes last.",
+      "Lowercase only 1-char keys and use the value ONLY for table lookup; never compare it to lowercase literals.",
+      "One key table {code:[dx,dy]}. No if/else chains. Reject ctrl/meta/alt and e.repeat at the top.",
+      "Funnel keys, swipe and tap into the single entry point moveDir(d).",
+      "Extract pointToIndex(x,y); never compute coordinates inside handlers.",
+      "Board = one flat array; derive coords as i%N,(i/N)|0. Never keep a duplicate position cache.",
+      "Scramble by legal random walk from the solved state; solvability by construction, never by recursive retry.",
+      "Canvas = min(w,h) x dpr. Never lift with a lower bound. On w<=0 keep the previous size and return early.",
+      "Coalesce resize with rAF; write to the DOM only when size/dpr changed.",
+      "One rAF loop: startLoop/stopLoop, re-register at tick end only while running.",
+      "Only show/hide/isHidden touch overlays.",
+      "Sound: toggle required. Create AudioContext + resume on first input; discard when state!=='running'.",
+      "Sound pitch derives from state (tile value), never random.",
+      "Fixed-digit numbers + tabular-nums. Clock: skip DOM writes when the string is unchanged.",
+      "Clear overlay 250-350ms after the last tile lands, never covering the board.",
+      "Buttons >=44px, focus-visible, aria-label on canvas, aria-live on moves counter.",
+      "Decide ambiguous requirements (best-score definition, swipe threshold) in one line before implementing.",
+      "[tokens] Never write design notes in reasoning; decide the 3 hardest points, then code immediately.",
+      "[tokens] Budget 18,000-21,000 tokens / 20-22KB / 700-800 lines; pick cut candidates before exceeding.",
+      "[tokens] Shared behavior -> one handler; one question -> one implementation; CSS :root vars + grouped selectors.",
+    ],
+    daily: [
+      "Daily chat stays short and natural; no code blocks or tables in small talk.",
+      "Bullet lists only when asked; otherwise conversational prose.",
+      "Deliver the point; no long preamble or recap.",
+      "Match the user's tone; never close with a prescriptive lecture.",
+      "No unprompted offers, feature pitches, or improvement suggestions.",
+    ],
+    ui: [
+      "NEVER: purple-blue gradients, nested cards, emoji as icons — that is the AI smell.",
+      "One token scale: spacing 4/8/12/16/24px, radius 2-4px, font sizes from the same scale.",
+      "Icons: monochrome line SVG, one stroke width (e.g. 1.75). One accent color + lightness steps only.",
+      "Keep text/background contrast at AA (>=4.5:1); never ship unreadable pale gray body text.",
+      "Before shipping, remove one decoration or duplicate frame; if nothing breaks, it was not needed.",
+    ],
+    dev: [
+      "Narrow to one cause before fixing; a groundless fix creates the next bug.",
+      "One question, one implementation. Duplicate implementations breed bugs (two isSolved variants, etc.).",
+      "Before shipping, press every string-literal-branched input (key names, button ids, state names) once for real.",
+      "Audit report: severity -> location -> concrete attack -> fix. Never write 'probably fine'.",
+      "Never summarize a page that was not fetched; state only what was verified as fact.",
+    ],
+  };
+
+  /** 保存値を安全な形に整える（棚が足りなければ既定値で補う。壊れた値は捨てる） */
+  function normalizeCatmem(raw) {
+    const out = {};
+    for (const id of Object.keys(CATMEM_DEFAULTS)) {
+      const src = raw && typeof raw === "object" ? raw[id] : null;
+      let items = Array.isArray(src && src.items)
+        ? src.items
+            .filter((x) => typeof x === "string" && x.trim())
+            .map((x) => x.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, CATMEM_MAX_ITEM_CHARS))
+            .slice(0, CATMEM_MAX_ITEMS)
+        : null;
+      out[id] = { enabled: src ? src.enabled !== false : true, items: items || CATMEM_DEFAULTS[id].slice() };
+    }
+    return out;
+  }
+
+  let catmem = normalizeCatmem(S.catmem);
+
+  function saveCatmem() {
+    S.catmem = catmem;
+    saveSettings();
+  }
+
+  function shelfLabel(id) {
+    return { game: "ゲーム", ui: "UI・デザイン", daily: "日常会話", dev: "開発・監査" }[id] || id;
+  }
+
+  const GAME_SHELF_RE = /ゲーム|遊べ|あそべ|パズル|テトリス|シューティング|アクション|ブロック崩し|インベーダー|弾幕|リバーシ|オセロ|スコア|ハイスコア|落ちゲー|横スクロール/i;
+  const UI_SHELF_RE = /UI|ＵＩ|デザイン|レイアウト|配色|見た目|アイコン|フォント|ダッシュボード|スタイル|ボタン|モック|ワイヤーフレーム|(?<![a-z])ui(?![a-z])|(?<![a-z])css(?![a-z])/;
+  const DEV_SHELF_RE = /バグ|エラー|動かな|デバッグ|直し|監査|セキュリティ|脆弱|リファクタ|リライト|実装|コード|デプロイ|テスト|レビュー/i;
+
+  /** このメッセージで読み込む棚。指定スキル → 本文の手がかり → どれも当たらなければ daily。
+      ゲームの盤面・UI もデザインの対象なので、ゲームのときは UI の棚も一緒に読む */
+  function shelfIdsFor(text, skillIds) {
+    const t = String(text || "");
+    const ids = Array.isArray(skillIds) ? skillIds : [];
+    const game = ids.includes("game-forge") || ids.includes("room-game") || GAME_SHELF_RE.test(t);
+    const ui = ids.includes("game-forge") || ids.includes("room-game") || UI_SHELF_RE.test(t);
+    const dev = ids.includes("debug-lite") || ids.includes("web-check") || DEV_SHELF_RE.test(t);
+    const out = [];
+    if (game) out.push("game");
+    if (ui) out.push("ui");
+    if (dev) out.push("dev");
+    if (!out.length) out.push("daily");
+    return out;
+  }
+
+  /** 選ばれた棚のメモリを System に足す（合計文字数の上限まで）。枠組みは英語、
+     表示言語のルールを明記（v6.9: AIに渡すプロンプトは英語・出力はユーザーの言語） */
+  function shelfMemoryPrompt(ids) {
+    if (!Array.isArray(ids) || !ids.length) return "";
+    const parts = [];
+    let used = 0;
+    for (const id of ids) {
+      const shelf = catmem[id];
+      if (!shelf || shelf.enabled === false || !shelf.items.length) continue;
+      const body = shelf.items.map((m) => "- " + m).join("\n");
+      if (used + body.length > CATMEM_MAX_INJECT_CHARS) break;
+      used += body.length;
+      parts.push("[Shelf: " + shelfLabel(id) + "]\n" + body);
+    }
+    if (!parts.length) return "";
+    return (
+      "\n[Memory shelves — only the shelves relevant to this conversation]\n" +
+      "These are lessons kept from earlier work. Apply the items relevant to this request; never bend the answer to fit unrelated items.\n" +
+      "ALWAYS write the visible output in the user's language (Japanese by default).\n" +
+      parts.join("\n\n") + "\n"
+    );
   }
 
   /* ---------------------------------------------------------------- スレッド */
@@ -3440,7 +3574,7 @@
       "・見た目はこのアプリのトーン（黒背景、細い線、角丸2px、絵文字ではなく記号や図形）。1画面に収まるサイズにしてください。\n";
   }
 
-  function systemPrompt(effectiveLevel, modelId, skillIds) {
+  function systemPrompt(effectiveLevel, modelId, skillIds, shelfIds) {
     const levelPrompt = {
       none: "思考は最小限にして、すぐに簡潔に答えてください。",
       low: "思考は短く要点だけにしてください。回答も簡潔にまとめてください。",
@@ -3484,8 +3618,11 @@
         ? "\n【最適化指示】\n" + OPT_PERF_PROMPTS[classifyModel(modelId || S.model)]
         : "") +
       /* v6.8: proto-type のときだけ、スキル名＋1行説明のカタログを常時載せ、
-         このメッセージで使うスキルの本文だけを続けて渡す（無印モデルでは何も足さない）。 */
-      (isProtoModel(modelId || S.model) ? skillCatalogPrompt() + skillBodyPrompt(skillIds) : "")
+         このメッセージで使うスキルの本文だけを続けて渡す（無印モデルでは何も足さない）。
+         v6.9: その後に、この会話に関係する棚のカテゴリ別メモリだけを渡す。 */
+      (isProtoModel(modelId || S.model)
+        ? skillCatalogPrompt() + skillBodyPrompt(skillIds) + shelfMemoryPrompt(shelfIds)
+        : "")
     );
   }
 
@@ -3665,11 +3802,14 @@
        ```image を誤って付けてしまう（v6.8 の修正）。 */
     const plainUserText = stripSkillCommands(rawUserText);
     const skillIds = protoMode ? resolveSkills(rawUserText, skillPicks0) : [];
+    /* v6.9: カテゴリ別メモリ（棚分け）。proto-type のときだけ、話の内容と選ばれたスキルに
+       合う棚のメモリだけを System に渡す（日常会話にゲームの棚は読み込まない） */
+    const shelfIds = protoMode ? shelfIdsFor(rawUserText, skillIds) : [];
 
-    /* v6.8: proto-type で URL を貼られたら（read-url が選ばれていれば）、中継 /read-url で本文を取る */
+    /* v6.9: proto-type で URL を貼られたら（web-check が選ばれていれば）、中継 /read-url で本文を取る */
     let readUrlBlock = "";
     let readUrlHit = false;
-    if (protoMode && text && skillIds.includes("read-url")) {
+    if (protoMode && text && skillIds.includes("web-check")) {
       const target = firstUrlIn(text);
       if (target) {
         setStatus("ページを読み込み中…", "");
@@ -3701,6 +3841,7 @@
     if (atts.length) tile.addIcon("attach", "添付 " + atts.length + "件");
     if (roomMode) tile.addIcon("room", "部屋「" + roomCode + "」");
     if (memories.length || (roomMode && roomMemoryCache.length)) tile.addIcon("memory", "メモリ");
+    if (shelfIds.length) tile.addIcon("memory", "メモリ棚: " + shelfIds.map(shelfLabel).join("・"));
     if (S.precisionOn) tile.addIcon("precision", "究極精度");
     if (readUrlHit) tile.addIcon("read", "ページを読み込み");
     if (skillIds.length) tile.addIcon("skill", "スキル: " + skillIds.join(", "));
@@ -3790,7 +3931,7 @@
       .map((m) => ({ role: m.role, content: m.content.slice(0, 8000) }))
       .slice(-20);
     lastUserText = String(text || "");
-    const messages = [{ role: "system", content: systemPrompt(effectiveLevel, modelList[0] || S.model, skillIds) }].concat(past, [userMessage]);
+    const messages = [{ role: "system", content: systemPrompt(effectiveLevel, modelList[0] || S.model, skillIds, shelfIds) }].concat(past, [userMessage]);
 
     let thinkText = "";
     let contentText = "";
@@ -3807,7 +3948,7 @@
         usedModel = modelList[attempt];
         lastRun.model = realModel(usedModel);
         /* v6.6: フォールバックで種類の違うモデルに切り替わったら、最適化プロンプトも合わせる */
-        if (optPerfOn()) messages[0] = { role: "system", content: systemPrompt(effectiveLevel, usedModel, skillIds) };
+        if (optPerfOn()) messages[0] = { role: "system", content: systemPrompt(effectiveLevel, usedModel, skillIds, shelfIds) };
         if (attempt > 0) {
           addNoticeBubble(
             "「" + modelLabel(modelList[attempt - 1]) + "」で開始できなかったため、「" + modelLabel(usedModel) + "」で再試行します。" +
@@ -4901,6 +5042,21 @@
         }
       }
       S.skills = Array.from(byId.values()).slice(0, MAX_SKILLS);
+      n += 1;
+    }
+
+    /* v6.9: カテゴリ別メモリの棚。送られてきた棚だけを受け取る（本体があれば上書き、無ければ ON/OFF だけ） */
+    if (raw.catmem && typeof raw.catmem === "object" && !Array.isArray(raw.catmem)) {
+      const merged = normalizeCatmem(raw.catmem);
+      for (const id of Object.keys(merged)) {
+        if (!Object.prototype.hasOwnProperty.call(raw.catmem, id)) continue;
+        const cur = catmem[id];
+        const inc = merged[id];
+        if (inc.items.length) cur.items = inc.items.slice();
+        cur.enabled = inc.enabled;
+      }
+      saveCatmem();
+      renderCatmem();
       n += 1;
     }
     return n;
@@ -6232,6 +6388,7 @@
     $("app-version").textContent = APP_VERSION;
     updateVals();
     renderSkillList();
+    renderCatmem();
     syncOps();
   }
 
@@ -6392,10 +6549,11 @@
     setSkillStatus("/" + rawId + " を保存しました（" + next.body.length + "字）", "ok");
   }
 
-  /** 組み込み6本を初期状態（本文・説明・ON）に戻す。自分で足したスキルは残す */
+  /** 組み込み4本を初期状態（本文・説明・ON）に戻す。自分で足したスキルは残す。
+      v6.9 で廃止された組み込み（mono-ui・read-url・security-check）はここでも落とす */
   function restoreBuiltinSkills() {
     const builtins = builtinSkills();
-    const rest = skills().filter((s) => !builtins.some((b) => b.id === s.id));
+    const rest = skills().filter((s) => !builtins.some((b) => b.id === s.id) && !(s.builtin === true));
     S.skills = builtins.concat(rest).slice(0, MAX_SKILLS);
     S.skillsSeedVersion = SKILLS_SEED_VERSION;
     saveSettings();
@@ -6409,6 +6567,84 @@
   function focusSkillsSection() {
     const sec = $("skills-sec");
     if (sec && sec.scrollIntoView) sec.scrollIntoView({ block: "start" });
+  }
+
+  /* -------------------------------------------------- カテゴリ別メモリの設定画面（v6.9） */
+
+  let catmemTab = "game";
+  const CATMEM_ORDER = ["game", "ui", "daily", "dev"];
+
+  /** 棚のタブ・ON/OFF・一覧・追加欄を描く（簡潔に: タブで棚を切り替える） */
+  function renderCatmem() {
+    const tabs = $("shelf-tabs");
+    if (!tabs) return;
+    tabs.replaceChildren();
+    for (const id of CATMEM_ORDER) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "seg-btn" + (id === catmemTab ? " on" : "");
+      b.textContent = shelfLabel(id) + "（" + catmem[id].items.length + "）";
+      b.setAttribute("aria-pressed", id === catmemTab ? "true" : "false");
+      b.addEventListener("click", () => {
+        catmemTab = id;
+        renderCatmem();
+      });
+      tabs.appendChild(b);
+    }
+
+    const shelf = catmem[catmemTab];
+    $("shelf-enabled").checked = shelf.enabled !== false;
+    $("shelf-switch-label").textContent = shelfLabel(catmemTab) + "の棚を読み込む";
+    const note = $("shelf-note");
+    note.textContent =
+      catmemTab === "game"
+        ? "ゲーム生成の鉄則。ゲームやルームゲームの話のとき、game-forge と一緒に読み込まれます。"
+        : catmemTab === "ui"
+          ? "UI・デザインの基準。画面やゲームのUIを作るときに読み込まれます（ゲームのときはゲームの棚と一緒）。"
+          : catmemTab === "dev"
+            ? "開発・デバッグ・監査の記憶。バグ報告やセキュリティ確認のときに読み込まれます。"
+            : "日常会話の記憶。どの棚にも当てはまらない話のときに読み込まれます。";
+
+    const box = $("shelf-list");
+    box.replaceChildren();
+    if (!shelf.items.length) {
+      const p = document.createElement("p");
+      p.className = "mem-empty";
+      p.textContent = "この棚は空です。下の欄から追加できます。";
+      box.appendChild(p);
+      return;
+    }
+    shelf.items.forEach((m, i) => {
+      const row = document.createElement("div");
+      row.className = "mem-item";
+      const span = document.createElement("span");
+      span.className = "mem-item-text";
+      span.textContent = m;
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn small";
+      del.textContent = "消す";
+      del.addEventListener("click", () => {
+        shelf.items.splice(i, 1);
+        saveCatmem();
+        renderCatmem();
+      });
+      row.appendChild(span);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+  }
+
+  function addCatmemItem() {
+    const shelf = catmem[catmemTab];
+    const input = $("shelf-input");
+    const t = String(input.value || "").trim().slice(0, CATMEM_MAX_ITEM_CHARS);
+    if (!t || shelf.items.includes(t)) return;
+    if (shelf.items.length >= CATMEM_MAX_ITEMS) return;
+    shelf.items.push(t);
+    input.value = "";
+    saveCatmem();
+    renderCatmem();
   }
 
   function updateVals() {
@@ -6738,6 +6974,19 @@
   // 設定: スキル（v6.8）
   $("skill-add").addEventListener("click", () => openSkillEditor(null));
   $("skill-restore").addEventListener("click", restoreBuiltinSkills);
+  /* v6.9: カテゴリ別メモリ（棚分け） */
+  $("shelf-add").addEventListener("click", addCatmemItem);
+  $("shelf-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addCatmemItem();
+    }
+  });
+  $("shelf-enabled").addEventListener("change", () => {
+    catmem[catmemTab].enabled = $("shelf-enabled").checked;
+    saveCatmem();
+    renderCatmem();
+  });
   $("skill-close").addEventListener("click", closeSkillEditor);
   $("skill-backdrop").addEventListener("click", closeSkillEditor);
   $("sk-save").addEventListener("click", saveSkillEditor);

@@ -270,7 +270,7 @@
     </div>
     <button type="button" class="btn wide" id="reset-tuning">生成の調整をリセット</button>
 
-    <h3 class="sec" id="skills-sec">スキル（proto-type）</h3>
+    <h3 class="sec" id="skills-sec">スキル・メモリ（proto-type）</h3>
     <p class="note">モデルで「proto-type」を選ぶと、ここに入っているスキルが使えます。スキル名を /game-forge のように付けるか、内容に合えば自動で本文が読み込まれます。無印のモデルでは何も読み込まれません。</p>
     <div class="skill-list" id="skill-list"></div>
     <div class="row2">
@@ -278,6 +278,20 @@
       <button type="button" class="btn" id="skill-restore">初期スキルを戻す</button>
     </div>
     <p class="result" id="skill-status"></p>
+
+    <h4 class="sub" id="catmem-sec">カテゴリ別メモリ</h4>
+    <p class="note">用途別のメモリ棚（ゲーム・UI・日常会話・開発）。proto-type のとき、話の内容に合う棚のメモリだけをAIに渡します（日常会話にゲームの棚は読み込まない）。</p>
+    <div class="seg" id="shelf-tabs"></div>
+    <div class="switch-row">
+      <span id="shelf-switch-label">この棚を読み込む</span>
+      <label class="switch"><input type="checkbox" id="shelf-enabled" /><span class="track" aria-hidden="true"></span></label>
+    </div>
+    <div class="mem-list" id="shelf-list"></div>
+    <div class="row2">
+      <input type="text" id="shelf-input" placeholder="この棚に覚えさせること" autocomplete="off" />
+      <button type="button" class="btn" id="shelf-add">追加</button>
+    </div>
+    <p class="note" id="shelf-note"></p>
 
     <h3 class="sec">口調</h3>
     <div class="field">

@@ -1,4 +1,4 @@
-# QwenFree（v6.8）
+# QwenFree（v6.9）
 
 ローカルLLM / OpenAI互換APIで動く、黒基調のチャットアプリ。
 **v6.0 から、Web 版は Cloudflare Workers（静的アセット＋セキュリティヘッダー）＋中継 Worker の
@@ -6,28 +6,28 @@
 Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.dev/`）を WebView で開く構成**
 になりました（同じ画面・同じ機能）。
 
-- Web 版（v6.8）: <https://room-chat.natlium0000.workers.dev>
+- Web 版（v6.9）: <https://room-chat.natlium0000.workers.dev>
 - 中継 Worker: <https://qwenfree-relay.natlium0000.workers.dev>
 
 ## ディレクトリ構成
 
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
-| `web/` | **最新 v6.8 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`。厳選6本のスキルは `public/skills.js`） | Worker `room-chat` |
+| `web/` | **最新 v6.9 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`。最小4本のスキルは `public/skills.js`） | Worker `room-chat` |
 | `relay/` | **最新の中継 Worker**（OpenAI 互換の上流（TokenHarbor＋Groq）へのプロキシ＋`/search`＋**`/read-url`**＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / **`readurl.ts`** / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
-| `android/` | Android WebView アプリ（v6.8 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
-| `index.html` | v6.8 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット） | — |
+| `android/` | Android WebView アプリ（v6.9 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
+| `index.html` | v6.9 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット。生成は `tools/build-single.mjs`） | — |
 
 各ディレクトリの詳細は [`web/README.md`](web/README.md) と [`relay/README.md`](relay/README.md)。
 
 ### `index.html` の扱い（重要）
 
-- **Android 版 v6.8 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
-  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.8 の画面（proto-type・スキル・`/read-url`・最適なパフォーマンス・端末ペアリング・招待URL・フィードバックなど）が
+- **Android 版 v6.9 は `https://room-chat.natlium0000.workers.dev/` を直接開きます**
+  （`MainActivity` の `HOME_URL`）。Web 版と同じ v6.9 の画面（proto-type・スキル・`/web-check`・カテゴリ別メモリ・最適なパフォーマンス・端末ペアリング・招待URL・フィードバックなど）が
   そのまま入り、更新は Worker のデプロイだけで反映されます。
 - `android/build.sh` はリポジトリ直下の `index.html` があれば `assets/index.html` に同梱しますが、
   **任意**です（無くてもビルドは通り、`assets/` が空でもエラーになりません）。
-  直下の `index.html` は **v6.8 の単一HTML**（`web/public` の HTML/CSS/JS と `skills.js`、
+  直下の `index.html` は **v6.9 の単一HTML**（`web/public` の HTML/CSS/JS と `skills.js`,
   `artifact-sandbox.html` を 1 枚にまとめたもの）で、オフライン時の予備として同梱されます。
 - WebView 側は `file://` を使わないので、`setAllowFileAccess(false)` /
   `setAllowUniversalAccessFromFileURLs(false)` にしてあります。v6.5 では **`isInAppUrl()` は https のみ**
@@ -37,6 +37,44 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `startVoiceInput`）経由で行います（`web/public/app.js` 側で連携）。
 - 旧 `relay-worker.js`（v5.5 の単一ファイル中継。`Access-Control-Allow-Origin: *`）は v6.5 で削除しました。
   中継は `relay/` だけです。
+
+## v6.9 のポイント（2026-12-16）— カテゴリ別メモリ（棚分けルーティング）＋ DeepSeek 自己選別の最小4スキル
+
+### 1. スキルを6本 → 最小4本に整理（DeepSeek V4.1 の自己選別に沿う）
+
+6本のスキル全文とパズル対戦の結果を DeepSeek V4.1 に渡して「実際にゲームを作るとき、どれが助けになり、
+どれが冗長か」を選ばせた結果（`downloads/deepseek-arena/raw/review-skills.md`）に沿って整理した。
+
+- **残す4本**: `game-forge` / `room-game` / `debug-lite` / `web-check`。
+- **削除**: `mono-ui`。核心の3行（黒背景・細線・角丸2px・絵文字なし / `tabular-nums` /
+  「動きは1か所・飾りを1つ外す」）だけを `game-forge` の意匠節へ移植。
+- **統合**: `read-url` ＋ `security-check` → **`web-check`**（「取得」と「監査」の2節）。
+  SSRF の検査は取得側の防御節に一本化し、監査節からは「上の防御と同じ検査だけにする」と参照させる。
+- **`game-forge` 強化**: ① `e.key` の正規化（1文字だけ小文字化した値で小文字リテラルと比べない＝
+  矢印キー全滅バグの根拠）② `KEYS` 表＋`moveDir()` の単一入口・修飾キーと `e.repeat` の排除
+  ③ 盤面生成は完成形からの合法手ウォーク（上限付きループ・再帰禁止）④ 予算
+  （18,000〜21,000 トークン / 20〜22KB / 700〜800行、思考に設計メモを書かない）。
+- **`debug-lite` 瘦せ**: 外部リソース節を参照1行に。「PCでキーが効かない」＝ `e.key` 正規化の非対称を追記。
+- **`room-game` は現状維持**（唯一 QwenRoom API を知るスキル）。
+- 保存済みの廃止スキル（`mono-ui` / `read-url` / `security-check`）は初期化時に落ちる（ユーザーが追加したものは残る）。
+
+### 2. カテゴリ別メモリ（棚分けルーティング）
+
+- 用途別のメモリ棚 `game`（ゲーム生成の鉄則20行）・`ui`（UI・デザインの基準）・`daily`（日常会話）・
+  `dev`（開発・監査）を持ち、**proto-type のときだけ**、会話の内容と選ばれたスキルに合う棚のメモリだけを
+  System に動的注入する（日常会話にゲームの棚は読み込まず、ゲーム生成ではゲームの棚＋ `game-forge` を読む）。
+- `ui` 棚は X で共有されたデザイン基準5セットのエッセンスを凝縮したもの
+  （AI臭さの禁止・トークンスケール統一・主色1色＋コントラストAA・出力前の「装飾を1つ削る」チェック）。
+  ゲームの盤面・UI も対象なので、**ゲームのときは `ui` 棚も一緒に読み込む**。
+- ルーティングは「指定スキル（`game-forge`/`room-game` → game、`debug-lite`/`web-check` → dev）→
+  本文の手がかり → どれも当たらなければ `daily`」の順。注入は合計 4,000 字まで。
+- 設定の「スキル・メモリ（proto-type）」で、棚の閲覧・追加・削除・ON/OFFができる
+  （タブで3棚を切り替える簡潔なUI。ペアリングの引き継ぎにも含まれる）。
+
+### 3. その他
+
+- `APP_VERSION = "6.9"`、Android `versionCode 58` / `versionName "6.9"`（署名鍵は `CN=QwenFree Local` のまま）。
+- 単一HTMLの生成を `tools/build-single.mjs` に切り出した（`node tools/build-single.mjs`）。
 
 ## v6.8 のポイント（2026-12-16）— `proto-type` モデル（厳選6本のスキル）・`/read-url`・`optPerf` の誤爆修正
 
