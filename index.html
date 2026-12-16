@@ -3415,10 +3415,15 @@ window.QF_BUILTIN_SKILLS = [
   function isGroqModel(name) {
     return /^groq\//.test(protoBase(name));
   }
-  /** 標準（Default API）で選んでよいモデルか（TokenHarbor の :free か Groq の groq/…）。
+  /* v6.9: 中継 Worker の仮想モデル qwenfree-turbo（Groq の爆速モデル＋鉄板骨格）。
+     ID に接頭辞が付かないので、標準（Default API）でも一覧に出すようここで判定する。 */
+  function isTurboModel(name) {
+    return protoBase(name) === "qwenfree-turbo";
+  }
+  /** 標準（Default API）で選んでよいモデルか（TokenHarbor の :free・Groq の groq/…・qwenfree-turbo）。
       v6.8: proto-type の ID は実モデル ID で判定する。 */
   function isDefaultAllowedModel(name) {
-    return isFreeModel(name) || isGroqModel(name);
+    return isFreeModel(name) || isGroqModel(name) || isTurboModel(name);
   }
   /** 一覧・ドロップダウンに出す表示名（:free は無料、groq/ は Groq と添える）
       Groq は一覧の列幅（op-choice の max-width）に収めるため接頭辞 groq/ を省いて表示する。
@@ -3427,6 +3432,7 @@ window.QF_BUILTIN_SKILLS = [
   function modelDisplayName(name) {
     const n = String(name == null ? "" : name);
     if (isProtoModel(n)) return modelDisplayName(protoBase(n)) + PROTO_SUFFIX;
+    if (isTurboModel(n)) return n + "（爆速）";
     if (isFreeModel(n)) return n + "（無料）";
     if (isGroqModel(n)) return n.slice("groq/".length) + "（Groq）";
     return n;
@@ -3522,7 +3528,7 @@ window.QF_BUILTIN_SKILLS = [
       const modelId = String(model || "");
       const heavyReasoner = /^minimaxai\/minimax/i.test(modelId);
       /* chat_template_kwargs は TokenHarbor / NIM 向けの項目。Groq は受け付けず 400 になるので送らない。 */
-      if (!isGroqModel(modelId) && (disableThinking || (heavyReasoner && S.thinkLevel !== "high"))) {
+      if (!isGroqModel(modelId) && !isTurboModel(modelId) && (disableThinking || (heavyReasoner && S.thinkLevel !== "high"))) {
         body.chat_template_kwargs = { enable_thinking: false };
       }
       // Mistral の大型モデルは推論が非常に長く、出力が終わるまで数分かかる。
@@ -3614,18 +3620,19 @@ window.QF_BUILTIN_SKILLS = [
     auto.value = AUTO_MODEL;
     auto.textContent = "自動選択（auto）";
     sel.appendChild(auto);
-    /* 無料ルート（:free）→ Groq（groq/）→ それ以外の順に並べる。
+    /* qwenfree-turbo → 無料ルート（:free）→ Groq（groq/）→ それ以外の順に並べる。
        このアカウントは無料ルート以外は残高不足（402）で返るため、選ぶ前に分かるようにする。
-       標準（Default API）のときは visibleModels() で :free と groq/ だけになっている。
+       標準（Default API）のときは visibleModels() で :free・groq/・qwenfree-turbo だけになっている。
        v6.8: 各実モデルのすぐ後ろに proto-type 版（同じモデルでスキル有効）を並べる。 */
     const bases = [];
     for (const n of names) {
       const b = protoBase(n);
       if (b && b !== AUTO_MODEL && !bases.includes(b)) bases.push(b);
     }
-    const ordered = bases.filter(isFreeModel)
-      .concat(bases.filter((n) => isGroqModel(n)))
-      .concat(bases.filter((n) => !isFreeModel(n) && !isGroqModel(n)));
+    const ordered = bases.filter(isTurboModel)
+      .concat(bases.filter((n) => !isTurboModel(n) && isFreeModel(n)))
+      .concat(bases.filter((n) => !isTurboModel(n) && isGroqModel(n)))
+      .concat(bases.filter((n) => !isTurboModel(n) && !isFreeModel(n) && !isGroqModel(n)));
     for (const n of ordered) {
       const o = document.createElement("option");
       o.value = n;
@@ -3666,7 +3673,7 @@ window.QF_BUILTIN_SKILLS = [
       setStatus("接続OK・" + modelLabel() + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
       if (showResult && tr) {
         tr.textContent = "接続OK（モデル " + names.length + " 件" +
-          (isDefaultUrl() && fetched.length !== names.length ? "・標準は無料（:free）と Groq のみ表示" : "") + "）";
+          (isDefaultUrl() && fetched.length !== names.length ? "・標準は無料（:free）・Groq・turbo のみ表示" : "") + "）";
         tr.className = "result ok";
       }
       return true;
@@ -7770,8 +7777,8 @@ window.QF_BUILTIN_SKILLS = [
       /* 標準では :free と groq/ のモデルしか出さない（上流は有料ルートも返すため、理由を添える） */
       const scope = document.createElement("span");
       scope.className = "op-scope";
-      scope.textContent = "無料＋Groq";
-      scope.title = "標準（Default API）では TokenHarbor の無料モデル（:free）と Groq のモデル（groq/…）だけを表示します";
+      scope.textContent = "無料・Groq・turbo";
+      scope.title = "標準（Default API）では TokenHarbor の無料モデル（:free）・Groq のモデル（groq/…）・中継の爆速モデル qwenfree-turbo を表示します";
       head.appendChild(scope);
     }
     panel.appendChild(head);

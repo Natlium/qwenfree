@@ -76,6 +76,21 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 - `APP_VERSION = "6.9"`、Android `versionCode 58` / `versionName "6.9"`（署名鍵は `CN=QwenFree Local` のまま）。
 - 単一HTMLの生成を `tools/build-single.mjs` に切り出した（`node tools/build-single.mjs`）。
 
+### 4. 仮想モデル `qwenfree-turbo`（中継 Worker の爆速モデル）
+
+日常会話を **1〜2 秒台**で返し、ゲーム生成も数秒で書き上げる独自モデル。中継 Worker が裏で振り分けるので、
+フロントからは普通のモデル名として見える（標準（Default API）の一覧の先頭に「qwenfree-turbo（爆速）」）。
+
+- **爆速**: Groq の `openai/gpt-oss-120b`（短い入力は `gpt-oss-20b`）を思考 `low` で呼ぶ。
+  実測はブラウザ経由で最初の文字まで 0.75 秒 / 完了 1.19 秒（日常会話）。
+- **ゲーム生成**: 「ゲーム/パズル/1枚HTMLを作って」の意図を中継が見つけたら、Gen 1 で蒸留した鉄板骨格
+  （統一キー表・rAF の停止条件・再開ボタン・モノクロ 1 枚 HTML・思考 5 行・予算 8〜12KB）を System に足して生成する。
+  実測は約 4.6〜4.9 秒（思考込み・思考の表示は約 5 秒）で、ブロック崩しを 1 枚の HTML として出力。
+- **自動フォールバック**: Groq の無料枠（10 RPM / 100 RPD / 8K TPM）に当たったとき（429 / 413 / 400 / 5xx・
+  12 秒タイムアウト・画像つき入力）は、TokenHarbor の `deepseek-v4.1-flash:free` へ自動で切り替えて応答を返す
+  （ストリーミング・非ストリーミングの両方）。
+- 応答ヘッダー `X-QwenFree-Turbo` に `groq:<model>` か `fallback:<model>` を残す（動作確認用・秘密は含めない）。
+
 ## v6.8 のポイント（2026-12-16）— `proto-type` モデル（厳選6本のスキル）・`/read-url`・`optPerf` の誤爆修正
 
 ### 1. モデル一覧に「無印」と「proto-type」

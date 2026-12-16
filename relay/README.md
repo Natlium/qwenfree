@@ -11,7 +11,7 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | メソッド | パス | 内容 |
 | --- | --- | --- |
 | GET | `/v1/models` | TokenHarbor `<UPSTREAM_BASE>/models`（既定 `https://tokenharbor.ai/v1/models`）と Groq `https://api.groq.com/openai/v1/models` の一覧を統合して返す（`Promise.allSettled`。Groq はチャット可能なモデルだけを `groq/<ID>` で付加） |
-| POST | `/v1/chat/completions` | `model` が `groq/` で始まる場合は Groq へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
+| POST | `/v1/chat/completions` | `model` が `qwenfree-turbo` なら turbo 処理（後述）、`groq/` で始まる場合は Groq へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
 | GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
 | GET | `/weather?q=地名` | 天気（Open-Meteo 固定上流）。`{ query, place, current, hourly, daily }`。見つからないときは 404 |
 | GET | `/news?q=検索語` | ニュース見出し。`{ query, source, count, matched, items: [{ title, url, source, published }] }` |
@@ -25,6 +25,27 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET | `/feedback/list?limit=N` | **管理者専用**。`Authorization: Bearer <FEEDBACK_ADMIN_TOKEN>` の一致だけで許可（Origin 不要・CORS なし）。新しい順に `{ ok, count, limit, items: [{ id, at, kind, body, country, context }] }`。未設定・不一致は 401 |
 | POST | `/pair/create` | 設定ペアリングの預かり。`{ idHash, iv, ciphertext }` → `{ ok, expiresAt, expiresIn }`（Durable Object `PairBox`。暗号文 40KB まで）。平文の `settings` / `memories` / `code` は **400 で拒否** |
 | POST | `/pair/claim` | 暗号文の引き換え。`{ idHash }` → `{ ok, iv, ciphertext, expiresAt }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+
+## v6.9 の変更（2026-12-16）— 仮想モデル `qwenfree-turbo`
+
+Groq の爆速モデルと、DeepSeek 長期対戦 Gen 1 で蒸留した「鉄板骨格」を中継側で合体させた仮想モデル。
+フロントからは普通のモデル ID として見え、中継が裏で振り分ける。
+
+- `GET /v1/models` の**先頭**に `qwenfree-turbo` を足す（`owned_by: "qwenfree"`、`upstream_id` と `fallback_id` 付き）。
+  標準（Default API）のフロントは `:free`・`groq/`・この 1 件だけを一覧に出す。
+- `POST /v1/chat/completions` で `model === "qwenfree-turbo"`（`proto-type::` が付いたまま届いても可）のとき:
+  1. **意図の判定**: 最後のユーザー発言に「ゲーム/パズル/1枚HTML」の題材＋作らせる意図があれば生成モード。
+  2. **生成モード**: `downloads/deepseek-evolution/gen1/skill-distilled.md`・`memory-distilled.md` を
+     重複なく削った最小限の英語骨格（`TURBO_GAME_RULES`。統一キー表・rAF の停止条件・再開ボタン・モノクロ 1 枚 HTML・
+     思考 5 行まで・予算 8〜12KB）を System の末尾に足す。`game-forge` スキル本文が既に入っていれば足さない。
+  3. **モデル**: 生成は `openai/gpt-oss-120b`、短く軽い入力は `openai/gpt-oss-20b`。`reasoning_effort: "low"`（爆速の要）。
+     `max_tokens` は 4096（生成は 8192）に抑え、Groq 無料枠の 8K TPM を守る。
+  4. **言語**: 生成以外でも System に 1 行だけ「ユーザーの言語（日本語）で答える」を足す（gpt-oss は英語に流れやすい）。
+  5. **フォールバック**: Groq が 429 / 413 / 400 / 5xx・応答ヘッダー 12 秒タイムアウト・画像つき入力・キー未設定のいずれかなら、
+     TokenHarbor の `deepseek-v4.1-flash:free` へ同じ内容（骨格込み）で自動フォールバックする。
+     ストリーミングは 1 バイトも流していない間の失敗ならフォールバックに差し替え、流した後の切断は終了の合図だけ送る。
+- どちらで返したかは応答ヘッダー `X-QwenFree-Turbo`（`groq:<model>` / `fallback:<model>`）に残す。秘密情報は含めない。
+- パラメータの自動再試行は `postChatWithRetry` に切り出して通常モデルと共有（挙動は従来どおり）。
 
 ## v6.8 の変更（2026-12-16）— `/read-url` を追加
 

@@ -85,7 +85,204 @@ function groqAuthorization(request: Request, env: Env): string {
   return clientAuthorization(request) || "";
 }
 
-/** Groq の一覧から、チャットで使えるモデルだけを残す */
+/* ------------------------------------------------------------------------------------------------
+ * 仮想モデル qwenfree-turbo（2026-12-16・ユーザーの承認済み）
+ *
+ * Groq の爆速モデル（gpt-oss）と、DeepSeek 長期対戦 Gen 1 で蒸留した「鉄板骨格」を中継側で合体させた
+ * 独自モデル。フロントからは普通のモデル ID として見え、中継が裏で振り分ける。
+ *   - 日常会話・通常質問 : Groq gpt-oss-120b（短く軽い入力は gpt-oss-20b）で 1〜2 秒台
+ *   - ゲーム/パズル/1枚HTML生成の意図 : 骨格ルールを System へ最小限の英語で足し、gpt-oss-120b で高速生成
+ *   - Groq の上限（429 / 413 / 400 / 5xx / タイムアウト）: TokenHarbor の deepseek-v4.1-flash:free へ
+ *     自動フォールバック（ストリーミング・非ストリーミングの両対応）
+ * 追加の秘密情報は要らない（Groq は GROQ_API_KEY、フォールバックは DEFAULT_API_KEY をそのまま使う）。
+ * ---------------------------------------------------------------------------------------------- */
+const TURBO_MODEL = "qwenfree-turbo";
+/** フロントの proto-type 接頭辞（剥がし忘れて届いても turbo として受け付ける） */
+const TURBO_PROTO_PREFIX = "proto-type::";
+/** turbo の本体（Groq）。速さ優先の軽い入力は 20b、それ以外と生成は 120b */
+const TURBO_GROQ_MODEL = "openai/gpt-oss-120b";
+const TURBO_GROQ_LIGHT_MODEL = "openai/gpt-oss-20b";
+/** Groq が使えないときの受け皿（TokenHarbor の無料ルート） */
+const TURBO_FALLBACK_MODEL = "deepseek-v4.1-flash:free";
+/** Groq の応答ヘッダーを待つ上限。超えたらフォールバック（本文の受信中は切らない） */
+const TURBO_HEADER_TIMEOUT_MS = 12_000;
+/** turbo の出力上限（Groq 無料枠の 8K TPM を守る。ゲーム生成だけ多めに取る） */
+const TURBO_MAX_TOKENS_CHAT = 4096;
+const TURBO_MAX_TOKENS_GAME = 8192;
+/** これ以下の短い入力で、コードや実装を求めていなければ軽いモデル（20b）にする */
+const TURBO_LIGHT_CHARS = 240;
+/** ゲーム・パズル・1枚HTML生成の「題材」を表す語 */
+const TURBO_GAME_NOUN_PATTERN =
+  /(ゲーム|ミニゲーム|パズル|テトリス|ブロック崩し|マインスイーパ|マインスイーパー|迷路|シューティング|インベーダー|落ちもの|落ち物|オセロ|リバーシ|三目並べ|スネーク|タイピング|クイズ|カードゲーム|トランプ|アーティファクト|(^|[^a-z])(game|games|puzzle|arcade|tetris|breakout|minesweeper|snake|2048|quiz|shooter|artifact)([^a-z]|$))/i;
+/** 作らせる意図を表す語 */
+const TURBO_BUILD_VERB_PATTERN =
+  /(作|つく|生成|描|書いて|くれ|ほしい|欲しい|頼む|make|create|build|write|generate|code|playable)/i;
+/** 1枚 HTML・キャンバスを求めている語 */
+const TURBO_HTML_HINT_PATTERN = /(html|アーティファクト|artifact|canvas|1枚|ワンページ|one-?page|シングルページ)/i;
+
+/**
+ * Gen 1 の蒸留（downloads/deepseek-evolution/gen1/skill-distilled.md・memory-distilled.md）から、
+ * 重複を削って最小限にした「鉄板骨格」。proto-type のスキルが既に入っているときは注入しない。
+ */
+const TURBO_GAME_RULES = [
+  "[QwenFree Turbo / one-page HTML game skeleton — follow exactly; it wins over other style preferences]",
+  "Output: exactly ONE ```artifact:html block with a title and a closing fence — the complete file, no placeholders, no truncation. Outside the block at most two sentences in the user's language.",
+  "Language: EVERY visible string (title, labels, counters, overlays, buttons) MUST be Japanese — スコア, 残機, ゲームオーバー, スタート. English UI text (Score, Lives, Game Over, Press Enter) is a failure, even though this instruction is in English.",
+  "Self-contained: no CDN, font, image URL, fetch, XHR, WebSocket or import; all art inline SVG or canvas. The frame runs with sandbox=\"allow-scripts\" (opaque origin, localStorage is a stub), so keep state in variables.",
+  "ONE screen; the canvas fills its frame at CSS size x devicePixelRatio and follows resize.",
+  "Thinking budget: at most 5 numbered lines (state model, input map, collision/flood rule, edge cases, layout metrics). Never restate the prompt, never draft code in reasoning, never re-plan after the code block starts.",
+  "Input: one key table only (`const KEYS={ArrowLeft:[-1,0],...}`); first line of keydown `if(e.ctrlKey||e.metaKey||e.altKey||e.repeat)return;`; normalize with `const k=e.key.length===1?e.key.toLowerCase():e.key;` and use k ONLY for table lookup — special keys keep their case, so test Enter/Space/Escape as `e.key === 'Enter'`. A comparison like `k === 'enter'` is dead code and locks the player out. Funnel every input (keys, pointer, tap, swipe) through one function; coordinate->cell conversion lives in `pointToIndex(x,y)`.",
+  "Loop: ONE requestAnimationFrame loop, re-registered at the end of a tick only while animating; stop it on game over, on clear and while waiting for a tap. `dt=Math.min(0.05,(t-last)/1000)`, `if(!(dt>0))dt=1/60`. Clear every timer on restart.",
+  "Collision: move in sub-steps of at most half a radius; resolve one axis at a time and correct to the contact edge before flipping the velocity; paddle bounce angle from the contact offset (max 60 degrees); launch at 50-65 degrees, never vertical.",
+  "State: one flat array or bit flags, no second state cache. Lives = ready/play/over state machine; restart resets score, counters and overlays and leaves exactly one loop.",
+  "Start/restart: ONE entry point. The visible スタート/リスタート button and Enter MUST both call the same start() (sets PLAY, launches the ball); a button wired to a reset() that only shows the READY overlay again is a bug. A READY/OVER overlay that says 「Enterで再開」 while the button is hidden is a dead end — the tappable button MUST be visible in every non-PLAY state, and losing a life MUST NOT clear the score.",
+  "Layout: the HUD uses box-sizing:border-box with 8px padding and lives inside canvas.clientWidth/clientHeight — no label may overflow the frame or overlap the play area.",
+  "Grid (minesweeper/puzzle): bit flags REVEALED=1, FLAG=2, MINE=4, count<<3; place mines after the first click excluding it and its 8 neighbours; flood with an explicit stack; counters recomputed from the array.",
+  "Look: background #0b0b0b, 1px lines, 2px radius, system-ui, tabular-nums, no emoji (line SVG only), buttons >= 44px, one accent colour; nothing clipped at 360x640.",
+  "Budget: a compact game, about 8-12 KB / 300-450 lines. Ship the working minimum, then stop.",
+].join("\n");
+
+/** proto-type の接頭辞を落としたモデル ID */
+function stripTurboPrefix(model: string): string {
+  return model.startsWith(TURBO_PROTO_PREFIX) ? model.slice(TURBO_PROTO_PREFIX.length) : model;
+}
+
+/** 最後のユーザー発言のテキスト（配列パートにも対応） */
+function lastUserText(messages: unknown[]): string {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i] as Record<string, unknown> | null;
+    if (!m || m.role !== "user") continue;
+    const content = m.content;
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((p) => {
+          const part = p as Record<string, unknown> | null;
+          return part && typeof part.text === "string" ? part.text : "";
+        })
+        .join(" ")
+        .trim();
+    }
+    return "";
+  }
+  return "";
+}
+
+/** 画像が付いたリクエストか（Groq の gpt-oss は視覚を持たないのでフォールバック側へ回す） */
+function hasImagePart(messages: unknown[]): boolean {
+  for (const m of messages) {
+    const content = (m as Record<string, unknown> | null)?.content;
+    if (!Array.isArray(content)) continue;
+    for (const p of content) {
+      const part = p as Record<string, unknown> | null;
+      if (!part) continue;
+      if (part.type === "image_url" || part.type === "image" || part.image_url) return true;
+    }
+  }
+  return false;
+}
+
+/** ゲーム・パズル・1枚HTML生成の意図か（題材＋作らせる意図、または HTML 指定＋作らせる意図） */
+function isTurboGameIntent(text: string): boolean {
+  const t = String(text || "");
+  if (!t) return false;
+  if (!TURBO_BUILD_VERB_PATTERN.test(t)) return false;
+  return TURBO_GAME_NOUN_PATTERN.test(t) || TURBO_HTML_HINT_PATTERN.test(t);
+}
+
+/** 短く軽い入力か（コードや実装を求めていなければ 20b で 1 秒台にする） */
+function isLightTurboRequest(text: string): boolean {
+  const t = String(text || "").trim();
+  if (!t || t.length > TURBO_LIGHT_CHARS) return false;
+  return !/(```|コード|実装|関数|html|スクリプト|デバッグ|修正|直して|code|script|debug|fix)/i.test(t);
+}
+
+/**
+ * 骨格ルールを System の末尾へ足す。
+ * proto-type のスキル本文や既存の骨格（artifact:html の指示）がすでに入っていれば重複させない。
+ */
+function injectTurboRules(messages: unknown[]): unknown[] {
+  const list = Array.isArray(messages) ? messages.slice() : [];
+  const joined = list
+    .map((m) => {
+      const content = (m as Record<string, unknown> | null)?.content;
+      if (typeof content === "string") return content;
+      if (Array.isArray(content)) {
+        return content
+          .map((p) => {
+            const part = p as Record<string, unknown> | null;
+            return part && typeof part.text === "string" ? part.text : "";
+          })
+          .join(" ");
+      }
+      return "";
+    })
+    .join("\n");
+  /* proto-type のスキル（game-forge 本文）が既に入っているときだけ重複を避ける。
+     アプリ自身の「```artifact:html」の一行指示は骨格ではないので、ここでは数えない。 */
+  if (/Game Forge|\[Skills \(proto-type\)\]|QwenFree Turbo/i.test(joined)) return list;
+
+  const first = list[0] as Record<string, unknown> | undefined;
+  if (first && first.role === "system" && typeof first.content === "string") {
+    list[0] = { ...first, content: first.content + "\n\n" + TURBO_GAME_RULES };
+    return list;
+  }
+  return [{ role: "system", content: TURBO_GAME_RULES }, ...list];
+}
+
+/**
+ * turbo の System に添える言語の一言。
+ * gpt-oss は英語へ流れやすいので、毎回「ユーザーの言語（日本語）で答える」と明示する。
+ */
+function injectTurboLanguage(messages: unknown[]): unknown[] {
+  const list = Array.isArray(messages) ? messages.slice() : [];
+  const japanese = /[\u3040-\u30ff\u4e00-\u9fff]/.test(lastUserText(list));
+  const line = japanese
+    ? "[QwenFree Turbo] Always answer in Japanese (the user's language). Never switch to English."
+    : "[QwenFree Turbo] Answer in the same language as the user's last message.";
+  const first = list[0] as Record<string, unknown> | undefined;
+  if (first && first.role === "system" && typeof first.content === "string") {
+    list[0] = { ...first, content: first.content + "\n" + line };
+    return list;
+  }
+  return [{ role: "system", content: line }, ...list];
+}
+
+/** turbo を Groq へ送るときのボディ（思考は最小・出力上限を守る・Groq が嫌う項目を落とす） */
+function buildTurboGroqPayload(
+  body: Record<string, unknown>,
+  model: string,
+  messages: unknown[],
+  gameMode: boolean,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = { ...body, model, messages };
+  /* chat_template_kwargs は TokenHarbor / NIM 向け。Groq は 400（property unsupported）で返す。 */
+  delete payload.chat_template_kwargs;
+  /* 爆速の要: 思考は最小。gpt-oss は reasoning_effort を受ける */
+  payload.reasoning_effort = "low";
+  const requested = Number(payload.max_tokens) || 0;
+  const cap = gameMode ? TURBO_MAX_TOKENS_GAME : TURBO_MAX_TOKENS_CHAT;
+  payload.max_tokens = requested > 0 ? Math.min(requested, cap) : cap;
+  return payload;
+}
+
+/** 上流のチャット応答をそのまま透過する（SSE / JSON のどちらも） */
+function relayUpstream(
+  upstream: Response,
+  cors: Record<string, string>,
+  extra: Record<string, string> = {},
+): Response {
+  const headers = withHeaders(
+    {
+      "Content-Type": upstream.headers.get("Content-Type") || "text/event-stream; charset=utf-8",
+      "X-Accel-Buffering": "no",
+    },
+    Object.assign({}, cors, extra),
+  );
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
+/** 上流の一覧から、チャットで使えるモデルだけを残す */
 function isGroqChatModel(entry: Record<string, unknown>): boolean {
   const id = typeof entry.id === "string" ? entry.id : "";
   if (!id) return false;
@@ -525,6 +722,18 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
     return errorJson(502, "モデル一覧を取得できませんでした。", cors);
   }
 
+  /* 仮想モデル qwenfree-turbo は先頭に置く（設定画面・コンポーザーの一覧で選びやすい位置）。
+     ID は "groq/" を付けない（付けるとモデル名そのものが Groq の ID として振り分けられるため）。 */
+  models.unshift({
+    id: TURBO_MODEL,
+    object: "model",
+    owned_by: "qwenfree",
+    provider: "groq",
+    upstream_id: TURBO_GROQ_MODEL,
+    fallback_id: TURBO_FALLBACK_MODEL,
+    description: "Groq の爆速モデル＋鉄板骨格ルール（ゲーム生成は骨格を自動注入・上限時は DeepSeek へ）",
+  });
+
   return json({ object: "list", data: models }, 200, cors);
 }
 
@@ -535,6 +744,16 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
   const body = await readJsonBody(request, MAX_API_BODY_BYTES);
   if (!isChatBody(body)) {
     return errorJson(400, "model と messages が必要です。", cors);
+  }
+
+  /* 仮想モデル qwenfree-turbo は専用の処理へ。
+     proto-type:: が付いたまま届いても受け付ける（通常はフロントが剥がして送る）。 */
+  const requestedModel = stripTurboPrefix(body.model);
+  if (requestedModel === TURBO_MODEL) {
+    return await handleTurboChat(request, env, cors, {
+      ...(body as Record<string, unknown>),
+      model: requestedModel,
+    });
   }
 
   /* "groq/" で始まるモデルは Groq へ、それ以外は TokenHarbor（UPSTREAM_BASE）へ転送する。 */
@@ -553,68 +772,22 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
 
   // 上流 URL は固定（入力から URL を受け付けない）
   const accept = request.headers.get("Accept") || "text/event-stream";
-  const upstreamBaseUrl = isGroq ? GROQ_UPSTREAM_BASE : upstreamBase(env);
-  const callUpstream = (payload: unknown) =>
-    fetch(upstreamBaseUrl + "/chat/completions", {
-      method: "POST",
-      headers: {
-        Authorization: auth,
-        "Content-Type": "application/json",
-        Accept: accept,
-      },
-      body: JSON.stringify(payload),
-    });
-
-  let payload: Record<string, unknown> = { ...(body as Record<string, unknown>), model: targetModel };
+  const payload: Record<string, unknown> = { ...(body as Record<string, unknown>), model: targetModel };
   if (isGroq) {
     /* chat_template_kwargs は TokenHarbor / NIM 向けの項目で、Groq は 400（property unsupported）を返す。 */
     delete payload.chat_template_kwargs;
   }
 
-  let upstream = await callUpstream(payload);
-  /* エラー本文は 1 度読むと消えるので、再試行のたびに覚えておき、最後の応答に添える */
-  let failureDetail = "";
-
-  /* パラメータが上流に合わないときの自動再試行（2026-12-15 に Groq で実測した 2 種類）。
-     1) max_tokens がモデルの上限を超える: エラー文の上限値（または MAX_TOKEN_FALLBACKS）まで下げる。
-        例: qwen/qwen3.8-27b は 16384、allam-2-7b は 4096 が上限。
-     2) 未対応のパラメータ（reasoning_effort など）: その項目を外して 1 度だけやり直す。
-     アプリは無制限時に 32768 を送るため、これが無いとモデル側の上限が低いモデルで本文が返らない。 */
-  for (let retry = 0; !upstream.ok && retry < MAX_PARAM_RETRIES; retry += 1) {
-    if (upstream.status !== 400 && upstream.status !== 422) break;
-    const detail = await upstreamDetail(upstream);
-    failureDetail = detail;
-
-    const unsupported =
-      /(?:property|parameter)\s+['"`]([A-Za-z0-9_]+)['"`]\s+is\s+(?:unsupported|not supported)/i.exec(detail) ||
-      /(?:unsupported|unknown|unrecognized|unexpected)\s+(?:property|parameter)\s*[: ]\s*['"`]?([A-Za-z0-9_]+)/i.exec(detail);
-    if (unsupported) {
-      const key = unsupported[1];
-      if (key !== "model" && key !== "messages" && key in payload) {
-        delete payload[key];
-        upstream = await callUpstream(payload);
-        failureDetail = "";
-        continue;
-      }
-    }
-
-    const requested = Number(payload.max_tokens) || 0;
-    if (requested > 0 && /max_tokens|max tokens|token/i.test(detail)) {
-      const stated = /max_tokens`?[^0-9]{0,48}?(\d{2,7})/i.exec(detail);
-      const statedLimit = stated ? Number(stated[1]) : 0;
-      const next = statedLimit > 0 && statedLimit < requested
-        ? statedLimit
-        : MAX_TOKEN_FALLBACKS.find((v) => v < requested) || 0;
-      if (next > 0) {
-        payload = { ...payload, max_tokens: next };
-        upstream = await callUpstream(payload);
-        failureDetail = "";
-        continue;
-      }
-    }
-
-    break;
-  }
+  /* パラメータが上流に合わないときの自動再試行は postChatWithRetry が受け持つ
+     （max_tokens の上限超過・未対応パラメータの除去）。 */
+  const attempt = await postChatWithRetry(
+    isGroq ? GROQ_UPSTREAM_BASE : upstreamBase(env),
+    auth,
+    payload,
+    accept,
+  );
+  const upstream = attempt.res;
+  const failureDetail = attempt.detail;
 
   if (!upstream.ok) {
     const detail = failureDetail || (await upstreamDetail(upstream));
@@ -649,15 +822,302 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     return errorJson(status, "上流 API がエラーを返しました。" + (detail ? " " + detail : ""), cors);
   }
 
+  // SSE ストリーミングをそのまま透過
+  return relayUpstream(upstream, cors);
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * 上流チャットの共通処理（turbo と通常モデルで同じ再試行ロジックを使う）
+ * ---------------------------------------------------------------------------------------------- */
+
+/**
+ * 上流の /chat/completions へ 1 回 POST する。
+ * timeoutMs を渡すと「応答ヘッダーが返るまで」の上限を掛ける（本文の受信中は切らないので、
+ * ストリーミングの長い生成を途中で落とさない）。
+ */
+async function postChatFetch(
+  baseUrl: string,
+  auth: string,
+  payload: unknown,
+  accept: string,
+  timeoutMs = 0,
+): Promise<Response> {
+  const init: RequestInit = {
+    method: "POST",
+    headers: {
+      Authorization: auth,
+      "Content-Type": "application/json",
+      Accept: accept,
+    },
+    body: JSON.stringify(payload),
+  };
+  if (timeoutMs <= 0) return fetch(baseUrl + "/chat/completions", init);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(baseUrl + "/chat/completions", { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface ChatAttempt {
+  res: Response;
+  payload: Record<string, unknown>;
+  detail: string;
+}
+
+/**
+ * パラメータが上流に合わないときの自動再試行（2026-12-15 に Groq で実測した 2 種類）。
+ * 1) max_tokens がモデルの上限を超える: エラー文の上限値（または MAX_TOKEN_FALLBACKS）まで下げる。
+ *    例: qwen/qwen3.8-27b は 16384、allam-2-7b は 4096 が上限。
+ * 2) 未対応のパラメータ（reasoning_effort など）: その項目を外して 1 度だけやり直す。
+ * アプリは無制限時に 32768 を送るため、これが無いとモデル側の上限が低いモデルで本文が返らない。
+ */
+async function postChatWithRetry(
+  baseUrl: string,
+  auth: string,
+  initial: Record<string, unknown>,
+  accept: string,
+  timeoutMs = 0,
+): Promise<ChatAttempt> {
+  let payload = initial;
+  /* エラー本文は 1 度読むと消えるので、再試行のたびに覚えておき、最後の応答に添える */
+  let failureDetail = "";
+  let upstream = await postChatFetch(baseUrl, auth, payload, accept, timeoutMs);
+
+  for (let retry = 0; !upstream.ok && retry < MAX_PARAM_RETRIES; retry += 1) {
+    if (upstream.status !== 400 && upstream.status !== 422) break;
+    const detail = await upstreamDetail(upstream);
+    failureDetail = detail;
+
+    const unsupported =
+      /(?:property|parameter)\s+['"`]([A-Za-z0-9_]+)['"`]\s+is\s+(?:unsupported|not supported)/i.exec(detail) ||
+      /(?:unsupported|unknown|unrecognized|unexpected)\s+(?:property|parameter)\s*[: ]\s*['"`]?([A-Za-z0-9_]+)/i.exec(detail);
+    if (unsupported) {
+      const key = unsupported[1];
+      if (key !== "model" && key !== "messages" && key in payload) {
+        delete payload[key];
+        upstream = await postChatFetch(baseUrl, auth, payload, accept, timeoutMs);
+        failureDetail = "";
+        continue;
+      }
+    }
+
+    const requested = Number(payload.max_tokens) || 0;
+    if (requested > 0 && /max_tokens|max tokens|token/i.test(detail)) {
+      const stated = /max_tokens`?[^0-9]{0,48}?(\d{2,7})/i.exec(detail);
+      const statedLimit = stated ? Number(stated[1]) : 0;
+      const next = statedLimit > 0 && statedLimit < requested
+        ? statedLimit
+        : MAX_TOKEN_FALLBACKS.find((v) => v < requested) || 0;
+      if (next > 0) {
+        payload = { ...payload, max_tokens: next };
+        upstream = await postChatFetch(baseUrl, auth, payload, accept, timeoutMs);
+        failureDetail = "";
+        continue;
+      }
+    }
+
+    break;
+  }
+
+  return { res: upstream, payload, detail: failureDetail };
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * qwenfree-turbo 本体
+ * ---------------------------------------------------------------------------------------------- */
+
+/** フォールバック（TokenHarbor の無料ルート）へ同じ内容を投げる。キーが無ければ null */
+async function requestTurboFallback(
+  request: Request,
+  env: Env,
+  body: Record<string, unknown>,
+  messages: unknown[],
+  accept: string,
+): Promise<Response | null> {
+  const auth = clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
+  if (!auth) return null;
+  const payload: Record<string, unknown> = { ...body, model: TURBO_FALLBACK_MODEL, messages };
+  const attempt = await postChatWithRetry(upstreamBase(env), auth, payload, accept);
+  return attempt.res;
+}
+
+/** 非ストリーミングの応答を、そのまま JSON として返す */
+async function jsonPassthrough(
+  upstream: Response,
+  cors: Record<string, string>,
+  via: string,
+): Promise<Response> {
+  const data = await upstream.json().catch(() => null);
+  if (!data) {
+    return errorJson(502, "上流の応答を読み取れませんでした。", Object.assign({ "X-QwenFree-Turbo": via }, cors));
+  }
+  return json(data, 200, Object.assign({ "X-QwenFree-Turbo": via }, cors));
+}
+
+/**
+ * turbo のストリーム。
+ * - そのまま流す
+ * - 1 バイトも流していない間に切れたら、フォールバックの応答に差し替える（利用者には継ぎ目が出ない）
+ * - 流した後に切れたら、終了の合図だけ送って閉じる（途中までの本文は消さない）
+ */
+function relayTurboStream(
+  upstream: Response,
+  cors: Record<string, string>,
+  fallback: () => Promise<Response | null>,
+  via: string,
+): Response {
+  const source = upstream.body;
   const headers = withHeaders(
     {
       "Content-Type": upstream.headers.get("Content-Type") || "text/event-stream; charset=utf-8",
       "X-Accel-Buffering": "no",
     },
-    cors,
+    Object.assign({ "X-QwenFree-Turbo": via }, cors),
   );
-  // SSE ストリーミングをそのまま透過
-  return new Response(upstream.body, { status: upstream.status, headers });
+  if (!source) return new Response(null, { status: upstream.status, headers });
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let sent = 0;
+      const pump = async (src: ReadableStream<Uint8Array>): Promise<boolean> => {
+        const reader = src.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return true;
+            if (value && value.byteLength) {
+              sent += value.byteLength;
+              controller.enqueue(value);
+            }
+          }
+        } catch {
+          return false;
+        }
+      };
+
+      let finished = await pump(source);
+      if (!finished && sent === 0) {
+        const alt = await fallback().catch(() => null);
+        if (alt && alt.ok && alt.body) finished = await pump(alt.body);
+      }
+      if (finished) {
+        try {
+          controller.close();
+        } catch {
+          /* すでに閉じている */
+        }
+        return;
+      }
+      try {
+        controller.enqueue(
+          encoder.encode(
+            sent === 0
+              ? 'data: {"error":{"message":"qwenfree-turbo: Groq と受け皿の無料モデルがどちらも応答できませんでした。少し待ってからもう一度お試しください。"}}\n\n'
+              : 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          ),
+        );
+      } catch {
+        /* すでに閉じている */
+      }
+      try {
+        controller.close();
+      } catch {
+        /* すでに閉じている */
+      }
+    },
+  });
+  return new Response(stream, { status: 200, headers });
+}
+
+/**
+ * POST /v1/chat/completions — model が qwenfree-turbo のときの処理。
+ *
+ * 1) 意図を見る: ゲーム・パズル・1枚HTML生成なら骨格ルールを System に足す
+ * 2) Groq（gpt-oss-120b / 短い入力は 20b・思考は low）で爆速応答
+ * 3) Groq が上限（429/413/400/5xx/タイムアウト）や画像つきで使えないときは、
+ *    TokenHarbor の deepseek-v4.1-flash:free へ自動フォールバック（ストリーミングも同様）
+ * どちらで返したかは X-QwenFree-Turbo ヘッダーに残す（秘密情報は含めない）。
+ */
+async function handleTurboChat(
+  request: Request,
+  env: Env,
+  cors: Record<string, string>,
+  body: Record<string, unknown> & { model: string; messages: unknown[] },
+): Promise<Response> {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const userText = lastUserText(messages);
+  const gameMode = isTurboGameIntent(userText);
+  /* ゲームは骨格ルール（言語の指示を含む）を、それ以外は言語の一言だけを System に添える */
+  const prepared = gameMode ? injectTurboRules(messages) : injectTurboLanguage(messages);
+  const wantsStream = body.stream === true;
+  const accept = wantsStream ? "text/event-stream" : "application/json";
+
+  const groqAuth = groqAuthorization(request, env);
+  const groqModel = !gameMode && isLightTurboRequest(userText) ? TURBO_GROQ_LIGHT_MODEL : TURBO_GROQ_MODEL;
+  let reason = "";
+
+  if (!groqAuth) {
+    reason = "Groq のキーが未設定";
+  } else if (hasImagePart(messages)) {
+    reason = "画像つきの入力（gpt-oss は視覚なし）";
+  } else {
+    const payload = buildTurboGroqPayload(body, groqModel, prepared, gameMode);
+    try {
+      const attempt = await postChatWithRetry(
+        GROQ_UPSTREAM_BASE,
+        groqAuth,
+        payload,
+        accept,
+        TURBO_HEADER_TIMEOUT_MS,
+      );
+      if (attempt.res.ok) {
+        const via = "groq:" + groqModel;
+        if (!wantsStream) return await jsonPassthrough(attempt.res, cors, via);
+        return relayTurboStream(
+          attempt.res,
+          cors,
+          () => requestTurboFallback(request, env, body, prepared, accept),
+          via,
+        );
+      }
+      reason = "Groq " + attempt.res.status + (attempt.detail ? ": " + attempt.detail : "");
+      try {
+        await attempt.res.body?.cancel();
+      } catch {
+        /* 本文は捨てるだけ */
+      }
+    } catch {
+      reason = "Groq の応答待ちがタイムアウト（" + Math.round(TURBO_HEADER_TIMEOUT_MS / 1000) + " 秒）";
+    }
+  }
+
+  /* フォールバック: TokenHarbor の無料ルートで同じ内容（骨格ルール込み）を返す */
+  const fallback = await requestTurboFallback(request, env, body, prepared, accept);
+  if (!fallback) {
+    return errorJson(
+      503,
+      "qwenfree-turbo の受け皿（無料モデル）用の API キーが未設定です。",
+      Object.assign({ "X-QwenFree-Turbo": "fallback:unavailable" }, cors),
+    );
+  }
+  if (!fallback.ok) {
+    const detail = await upstreamDetail(fallback);
+    const status = fallback.status >= 500 ? 502 : fallback.status;
+    return errorJson(
+      status,
+      "qwenfree-turbo: Groq を使えず（" + reason + "）、受け皿の無料モデルも応答しませんでした。" +
+        (detail ? " " + detail : ""),
+      Object.assign({ "X-QwenFree-Turbo": "fallback:" + TURBO_FALLBACK_MODEL }, cors),
+    );
+  }
+
+  const via = "fallback:" + TURBO_FALLBACK_MODEL;
+  if (!wantsStream) return await jsonPassthrough(fallback, cors, via);
+  return relayTurboStream(fallback, cors, async () => null, via);
 }
 
 /**
