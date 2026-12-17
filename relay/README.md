@@ -11,7 +11,7 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | メソッド | パス | 内容 |
 | --- | --- | --- |
 | GET | `/v1/models` | TokenHarbor `<UPSTREAM_BASE>/models`（既定 `https://tokenharbor.ai/v1/models`）と Groq `https://api.groq.com/openai/v1/models` の一覧を統合して返す（`Promise.allSettled`。Groq はチャット可能なモデルだけを `groq/<ID>` で付加） |
-| POST | `/v1/chat/completions` | `model` が `Lv30` なら图書館 v2 処理（後述）、`qwenfree-turbo` なら turbo 処理、`groq/` で始まる場合は Groq へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
+| POST | `/v1/chat/completions` | `model` が `Lv30` なら図書館 v2 処理（後述）、`qwenfree-turbo` なら turbo 処理、`groq/` で始まる場合は Groq へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
 | GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
 | GET | `/weather?q=地名` | 天気（Open-Meteo 固定上流）。`{ query, place, current, hourly, daily }`。見つからないときは 404 |
 | GET | `/news?q=検索語` | ニュース見出し。`{ query, source, count, matched, items: [{ title, url, source, published }] }` |
