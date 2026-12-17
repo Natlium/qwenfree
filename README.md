@@ -1,4 +1,4 @@
-# QwenFree（v6.9）
+# QwenFree（v6.10）
 
 ローカルLLM / OpenAI互換APIで動く、黒基調のチャットアプリ。
 **v6.0 から、Web 版は Cloudflare Workers（静的アセット＋セキュリティヘッダー）＋中継 Worker の
@@ -6,17 +6,17 @@
 Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.dev/`）を WebView で開く構成**
 になりました（同じ画面・同じ機能）。
 
-- Web 版（v6.9）: <https://room-chat.natlium0000.workers.dev>
+- Web 版（v6.10）: <https://room-chat.natlium0000.workers.dev>
 - 中継 Worker: <https://qwenfree-relay.natlium0000.workers.dev>
 
 ## ディレクトリ構成
 
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
-| `web/` | **最新 v6.9 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`。最小4本のスキルは `public/skills.js`） | Worker `room-chat` |
+| `web/` | **最新 v6.10 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`。最小4本のスキルは `public/skills.js`） | Worker `room-chat` |
 | `relay/` | **最新の中継 Worker**（OpenAI 互換の上流（TokenHarbor＋Groq）へのプロキシ＋`/search`＋**`/read-url`**＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / **`readurl.ts`** / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
-| `android/` | Android WebView アプリ（v6.9 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
-| `index.html` | v6.9 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット。生成は `tools/build-single.mjs`） | — |
+| `android/` | Android WebView アプリ（v6.10 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
+| `index.html` | v6.10 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット。生成は `tools/build-single.mjs`） | — |
 
 各ディレクトリの詳細は [`web/README.md`](web/README.md) と [`relay/README.md`](relay/README.md)。
 
@@ -37,6 +37,20 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `startVoiceInput`）経由で行います（`web/public/app.js` 側で連携）。
 - 旧 `relay-worker.js`（v5.5 の単一ファイル中継。`Access-Control-Allow-Origin: *`）は v6.5 で削除しました。
   中継は `relay/` だけです。
+
+## v6.10 のポイント（2026-12-17）— マルチAI比較（2〜3モデルを並列送信して見比べる）
+
+- コンポーザーに「比較」トグル（モノクロの線画 SVG＝天秤）を追加。オンにすると比較対象の
+  **2〜3モデル**を選ぶパネルが開く。初期値は **`Lv30` と `qwenfree-turbo`**（どちらも標準接続で生きている別経路）
+  なので、何も設定しなくてもそのまま送信できる。
+- 送信すると選んだモデルへ**並列**にリクエストを送り、**モデルごとの比較カード**にストリーム表示する。
+  カードにはモデル名・所要時間（・文字数）・思考（開閉可）・エラー時の案内と「再試行」を出す。
+  PC 幅では横並び、スマホ幅（〜390px）では `minmax(240px, 1fr)` で縦積みになり、はみ出さない。
+- 各カードの**アーティファクト（HTML/SVG）はその場でプレビュー**でき、全画面・コピー・保存も動く。
+- **「採用」**を押すと、その回答だけが通常の回答として**会話履歴に確定**する（他のカードは片付く）。
+  次のターンは採用した回答の続きになり、`[[memory: …]]` も採用した1本からだけ拾う。
+- 比較は1対1の会話用（部屋ではトグルを隠し、従来どおり選択中の1モデルで答える）。
+- `APP_VERSION = "6.10"`、Android `versionCode 60` / `versionName "6.10"`（署名鍵は `CN=QwenFree Local` のまま）。
 
 ## v6.9 のポイント（2026-12-16）— カテゴリ別メモリ（棚分けルーティング）＋ DeepSeek 自己選別の最小4スキル
 

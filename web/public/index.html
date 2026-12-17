@@ -101,6 +101,7 @@
       <div class="attach-preview" id="attach-preview"></div>
       <div class="op-panel" id="op-model-panel"></div>
       <div class="op-panel" id="op-skill-panel"></div>
+      <div class="op-panel" id="op-cmp-panel"></div>
       <div class="op-panel" id="op-think-panel">
         <div class="op-choices" id="op-think-choices"></div>
       </div>
@@ -110,6 +111,9 @@
       <div class="composer-bar">
         <button type="button" class="op-btn square" id="attach-btn" aria-label="添付" title="画像・動画・ファイルを添付">+</button>
         <button type="button" class="op-btn model-tile" id="op-model" aria-label="モデル" title="モデル"><span class="op-state" id="op-model-state">自動</span></button>
+        <button type="button" class="op-btn cmp-toggle" id="op-cmp" aria-label="マルチ比較" aria-pressed="false" title="マルチ比較（2〜3モデルに同時に聞いて見比べる）">
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v16.5" /><path d="M8.5 20h7" /><path d="M4 7h16" /><path d="M4 7l-2.2 4.6a2.6 2.6 0 0 0 4.4 0L4 7z" /><path d="M20 7l-2.2 4.6a2.6 2.6 0 0 0 4.4 0L20 7z" /></svg><span class="cmp-label">比較</span><span class="op-state" id="op-cmp-state">2</span>
+        </button>
         <button type="button" class="op-btn" id="op-thinklevel">思考:<span class="op-state" id="op-thinklevel-state">中</span></button>
         <button type="button" class="op-btn search-toggle" id="search-btn" aria-label="検索" aria-pressed="false" title="検索を許可する（オンで検索結果を参考に回答）">
           <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.4" /><path d="M16 16l4.6 4.6" /></svg><span class="search-label">検索</span>

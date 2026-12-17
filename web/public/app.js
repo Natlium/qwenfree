@@ -8,7 +8,7 @@
 (() => {
   const $ = (id) => document.getElementById(id);
 
-  const APP_VERSION = "6.9";
+  const APP_VERSION = "6.10";
   /* 「最大生成トークン」が無制限（0）のときに送る max_tokens。
      以前は 0 のとき max_tokens を一切送らず、上流（当時は NVIDIA NIM）のモデル既定上限（小さい値）に当たって
      思考だけで使い切られ、GLM / MiniMax / Mistral でアーティファクトが切れていた。
@@ -29,6 +29,13 @@
      無印のモデルは従来どおりスキルを一切注入しない。 */
   const PROTO_PREFIX = "proto-type::";
   const PROTO_SUFFIX = " proto-type";
+  /* v6.10: マルチ比較（2〜3モデルへ同時に送って回答を見比べる）。
+     初期値は、中継が別経路で振り分ける仮想モデル Lv30（OrcaRouter・AI図書館 v2）と
+     qwenfree-turbo（Groq の爆速＋鉄板骨格）。どちらも TokenHarbor の無料枠に依存しないので、
+     何も設定しなくてもそのまま比較を試せる。 */
+  const CMP_PRESETS = ["Lv30", "qwenfree-turbo"];
+  const CMP_MIN = 2;
+  const CMP_MAX = 3;
   /* 画像を見るときの VLM（TokenHarbor で実際に画像を見て答えることを確認済み） */
   const AUTO_VISION = "mimo-v2.5:free";
   /* 速い予備（既定モデルが開始できないときの次の候補） */
@@ -136,6 +143,9 @@
     /* v6.8: カスタムスキル（proto-type モデルのときだけ使う。null = 未保存＝組み込みを入れる） */
     skills: null,
     skillsSeedVersion: 0,
+    /* v6.10: マルチ比較（オンで 2〜3モデルへ同時送信）と、その比較対象 */
+    cmpOn: false,
+    cmpModels: [],
   };
 
   let S = Object.assign({}, defaults);
@@ -179,6 +189,13 @@
   /* v6.4: 追加項目の検証（壊れた保存値で動かなくならないように） */
   if (!Array.isArray(S.favorites)) S.favorites = [];
   S.favorites = S.favorites.filter((m) => typeof m === "string" && /^[A-Za-z0-9._:/@+-]{2,120}$/.test(m)).slice(0, 24);
+  /* v6.10: 比較対象は2〜3件（壊れた保存値・重複・auto は落とす） */
+  S.cmpOn = S.cmpOn === true;
+  if (!Array.isArray(S.cmpModels)) S.cmpModels = [];
+  S.cmpModels = S.cmpModels
+    .filter((m) => typeof m === "string" && m !== AUTO_MODEL && /^[A-Za-z0-9._:/@+-]{2,120}$/.test(m))
+    .filter((m, i, a) => a.indexOf(m) === i)
+    .slice(0, CMP_MAX);
   if (isDefaultUrl()) S.favorites = S.favorites.filter((m) => !LEGACY_MODEL.test(m));
   if (!["", "openai", "custom"].includes(S.mediaProvider)) S.mediaProvider = "";
   for (const k of ["mediaImageUrl", "mediaVideoUrl"]) {
@@ -1797,8 +1814,13 @@
     if (/router policy|length limit|context/i.test(raw) && status === 502) {
       return "このモデルではこの内容を処理できませんでした（別のモデルか、短い依頼で試してください）";
     }
-    if (status === 429) return "リクエストが多すぎます。少し待ってからもう一度試してください";
-    /* アカウントIDなどの内部情報を画面に出さない */
+    if (status === 429) {
+      /* 中継 Worker は 429 の理由を日本語で返す（Groq の利用上限・Lv30 の混雑・中継の回数制限）。
+         その案内を捨てずに「あと何秒で回復するか」まで見せる。機械的な英語だけなら従来の一文に戻す。 */
+      const detail = raw.replace(/^HTTP\s*429\s*/i, "").trim();
+      if (detail.length > 4 && /[\u3040-\u30ff\u4e00-\u9fff]/.test(detail)) return detail.slice(0, 200);
+      return "リクエストが多すぎます。少し待ってからもう一度試してください";
+    }    /* アカウントIDなどの内部情報を画面に出さない */
     return raw
       .replace(/\s*Function '[^']*'/g, "")
       .replace(/\s*for account '[^']*'/g, "")
@@ -3534,6 +3556,16 @@
     }
   }
 
+  /* 1ターンの後始末（通常送信と比較の両方から呼ぶ） */
+  function endTurn() {
+    sending = false;
+    activeController = null;
+    myGenerating = false;
+    setSendMode(false);
+    updateGenDock();
+    inputEl.focus();
+  }
+
   function judgeImportance(text, atts) {
     const t = (text || "").trim();
     if (atts && atts.length) return "high";
@@ -3852,18 +3884,29 @@
     const modelList = autoModel ? autoCandidates(primaryModel) : [primaryModel];
     let usedModel = primaryModel;
 
-    const tile = createThinkTile(topicFrom(text || (atts[0] && atts[0].name) || "添付"));
-    tile.addIcon("model", autoModel ? "自動 · " + primaryModel : modelLabel(primaryModel));
-    if (searchBlock) tile.addIcon("search", "検索: " + searchQuery);
-    if (weatherHit) tile.addIcon("weather", "天気" + (wPlace ? ": " + wPlace : ""));
-    if (newsHit) tile.addIcon("news", "ニュース" + (nQuery ? ": " + nQuery : ""));
-    if (atts.length) tile.addIcon("attach", "添付 " + atts.length + "件");
-    if (roomMode) tile.addIcon("room", "部屋「" + roomCode + "」");
-    if (memories.length || (roomMode && roomMemoryCache.length)) tile.addIcon("memory", "メモリ");
-    if (shelfIds.length) tile.addIcon("memory", "メモリ棚: " + shelfIds.map(shelfLabel).join("・"));
-    if (S.precisionOn) tile.addIcon("precision", "究極精度");
-    if (readUrlHit) tile.addIcon("read", "ページを読み込み");
-    if (skillIds.length) tile.addIcon("skill", "スキル: " + skillIds.join(", "));
+    /* v6.10: マルチ比較がオンなら、1本の思考タイルではなくモデルごとの比較カードに出す。
+       ルームでは全員が同じ1本の回答を見るので、通常の送信（選択中の1モデル）にする。 */
+    const cmpModels = S.cmpOn && !roomMode ? compareModels() : [];
+    const cmpTurn = cmpModels.length >= CMP_MIN;
+    let tile = null;
+    if (!cmpTurn) {
+      /* 比較がオンなのに2つ未満しか選ばれていないときは、通常送信の前に案内する */
+      if (S.cmpOn && !roomMode) {
+        addNoticeBubble("比較するモデルが " + cmpModels.length + " つしか選ばれていません。コンポーザーの「比較」から2〜3モデルを選んでください（今回は選択中のモデルで答えます）。");
+      }
+      tile = createThinkTile(topicFrom(text || (atts[0] && atts[0].name) || "添付"));
+      tile.addIcon("model", autoModel ? "自動 · " + primaryModel : modelLabel(primaryModel));
+      if (searchBlock) tile.addIcon("search", "検索: " + searchQuery);
+      if (weatherHit) tile.addIcon("weather", "天気" + (wPlace ? ": " + wPlace : ""));
+      if (newsHit) tile.addIcon("news", "ニュース" + (nQuery ? ": " + nQuery : ""));
+      if (atts.length) tile.addIcon("attach", "添付 " + atts.length + "件");
+      if (roomMode) tile.addIcon("room", "部屋「" + roomCode + "」");
+      if (memories.length || (roomMode && roomMemoryCache.length)) tile.addIcon("memory", "メモリ");
+      if (shelfIds.length) tile.addIcon("memory", "メモリ棚: " + shelfIds.map(shelfLabel).join("・"));
+      if (S.precisionOn) tile.addIcon("precision", "究極精度");
+      if (readUrlHit) tile.addIcon("read", "ページを読み込み");
+      if (skillIds.length) tile.addIcon("skill", "スキル: " + skillIds.join(", "));
+    }
     const t0 = Date.now();
     let presenceHeartbeat = null;
     if (roomMode) {
@@ -3909,6 +3952,7 @@
        これまでどおりユーザーの元のテキスト（storedUserText）で、ここは送信時の一時ペイロードのみ。
        v6.9: Lv30 は中継側の図書館 v2 の層が体裁を持つため、この整形はしない
        （「結論先行の簡潔なMarkdown」等の出力形式指示が、daily 棚の口調と衝突するため）。 */
+    const plainUserContent = userContent;  // v6.10: 比較用（Lv30 には整形後の文面を送らない）
     const lv30Now = isLv30Model(modelList[0] || S.model);
     if (optPerfOn() && !lv30Now) {
       userContent = optPerfRequest({
@@ -3934,19 +3978,22 @@
       });
     }
 
+    const wrappedUserContent = userContent;
+
     const imgs = attachmentImages(atts);
-    let userMessage;
-    if (imgs.length && apiFormat() === "openai") {
-      userMessage = {
-        role: "user",
-        content: [{ type: "text", text: userContent }]
-          .concat(imgs.map((u) => ({ type: "image_url", image_url: { url: u } }))),
-      };
-    } else if (imgs.length) {
-      userMessage = { role: "user", content: userContent, images: imgs.map((u) => u.split(",")[1] || u) };
-    } else {
-      userMessage = { role: "user", content: userContent };
-    }
+    /* v6.10: 比較カードごとに文面が違う（Lv30 は整形前）ので、メッセージ組み立てを関数にする */
+    const buildUserMessage = (content) => {
+      if (imgs.length && apiFormat() === "openai") {
+        return {
+          role: "user",
+          content: [{ type: "text", text: content }]
+            .concat(imgs.map((u) => ({ type: "image_url", image_url: { url: u } }))),
+        };
+      }
+      if (imgs.length) return { role: "user", content, images: imgs.map((u) => u.split(",")[1] || u) };
+      return { role: "user", content };
+    };
+    const userMessage = buildUserMessage(wrappedUserContent);
 
     const historyForApi = thread.messages.slice(-MAX_THREAD_MESSAGES).filter((m) => typeof m.content === "string");
     const past = historyForApi.slice(0, -1)
@@ -3954,6 +4001,29 @@
       .slice(-20);
     lastUserText = String(text || "");
     const messages = [{ role: "system", content: systemPrompt(effectiveLevel, modelList[0] || S.model, skillIds, shelfIds) }].concat(past, [userMessage]);
+
+    /* v6.10: マルチ比較はここから分岐する。各カードに専用の System と文面を渡し、
+       「採用」されるまで会話履歴（thread）には何も足さない。 */
+    if (cmpTurn) {
+      try {
+        await runCompareTurn({
+          thread,
+          models: cmpModels,
+          messagesFor: (m) => [{
+            role: "system",
+            content: systemPrompt(effectiveLevel, m, skillIds, shelfIds),
+          }].concat(past, [buildUserMessage(isLv30Model(m) ? plainUserContent : wrappedUserContent)]),
+        });
+        setStatus("比較しました（回答を選んで「採用」で続けられます）", "ok");
+      } catch (e) {
+        const aborted = activeController && activeController.signal.aborted;
+        addNoticeBubble(aborted ? "比較を停止しました。" : "比較できませんでした: " + humanApiError(e));
+        setStatus(aborted ? "停止しました" : "比較に失敗しました", aborted ? "" : "err");
+      } finally {
+        endTurn();
+      }
+      return;
+    }
 
     let thinkText = "";
     let contentText = "";
@@ -4117,13 +4187,8 @@
         setStatus("接続失敗", "err");
       }
     } finally {
-      sending = false;
-      activeController = null;
-      myGenerating = false;
       stopHeartbeat();
-      setSendMode(false);
-      updateGenDock();
-      inputEl.focus();
+      endTurn();
     }
   }
 
@@ -5412,6 +5477,8 @@
     await postPresence(false);
     // 入室したら、誰かが共有しているゲームがあれば拾う
     await pollRoomGame();
+    /* v6.10: 部屋ではマルチ比較を隠す */
+    syncCompareUI();
     clearInterval(roomTimer);
     roomTimer = setInterval(() => { pollRoom(); pollPresence(); pollRoomGame(); }, 2000);
     closeRoom();
@@ -5450,6 +5517,7 @@
     $("typing-indicator").hidden = true;
     inputEl.disabled = false;
     $("room-status").textContent = "退出しました";
+    syncCompareUI();
   }
 
   /* ---------------------------------------------------------------- ルームゲーム
@@ -6061,7 +6129,7 @@
   }
 
   function closeOpPanels(except) {
-    for (const id of ["op-model-panel", "op-think-panel", "op-voice-panel", "op-skill-panel"]) {
+    for (const id of ["op-model-panel", "op-think-panel", "op-voice-panel", "op-skill-panel", "op-cmp-panel"]) {
       if (id !== except) $(id).classList.remove("open");
     }
   }
@@ -6126,6 +6194,8 @@
         : "スキルは proto-type のモデルのときだけ使えます";
       if (!proto) $("op-skill-panel").classList.remove("open");
     }
+    /* v6.10: マルチ比較トグル（部屋では出さない） */
+    syncCompareUI();
   }
 
   function buildThinkChoices() {
@@ -6293,6 +6363,393 @@
     note.textContent = "「proto-type」を付けたモデルは、スキル（/game-forge など）を使えます。Lv30 は中継が図書館 v2（日常会話・UI・開発・ゲームの棚）を自動で適用します。";
     panel.appendChild(note);
     panel.appendChild(box);
+  }
+
+  /* ------------------------------------------------ マルチ比較（v6.10） */
+  /* 2〜3モデルへ同じメッセージを並列に送り、回答をカードで並べて見比べる。
+     会話履歴に残るのは「採用」を押した1本だけ（次のターンはその回答の続きになる）。 */
+
+  /** 比較に使うモデル（保存値。空なら初期値の Lv30 と qwenfree-turbo） */
+  function compareModels() {
+    const stored = Array.isArray(S.cmpModels) ? S.cmpModels : [];
+    const base = stored.length ? stored : CMP_PRESETS;
+    const out = [];
+    for (const m of base) {
+      if (typeof m !== "string" || !m || m === AUTO_MODEL) continue;
+      if (out.includes(m)) continue;
+      out.push(m);
+      if (out.length >= CMP_MAX) break;
+    }
+    return out;
+  }
+
+  function saveCompareModels(list) {
+    S.cmpModels = list.slice(0, CMP_MAX);
+    saveSettings();
+    syncCompareUI();
+  }
+
+  /** 比較トグルと選択数（部屋では全員が同じ1本を見るので出さない） */
+  function syncCompareUI() {
+    const btn = $("op-cmp");
+    if (!btn) return;
+    btn.hidden = !!roomMode;
+    if (roomMode) $("op-cmp-panel").classList.remove("open");
+    const picked = compareModels();
+    btn.classList.toggle("on", !!S.cmpOn);
+    btn.setAttribute("aria-pressed", S.cmpOn ? "true" : "false");
+    const state = $("op-cmp-state");
+    if (state) state.textContent = String(picked.length);
+    btn.title = S.cmpOn
+      ? "マルチ比較オン（" + picked.map(modelDisplayName).join(" / ") + " に同時に聞いて見比べます）"
+      : "マルチ比較オフ（2〜3モデルの回答を並べて見比べます）";
+  }
+
+  /** 比較対象を選ぶパネル（入力欄の上に開く） */
+  /** 選択状態だけを塗り直す（クリックでパネルを作り直さない＝外側クリック判定で閉じない） */
+  function paintCompareSelection() {
+    const panel = $("op-cmp-panel");
+    if (!panel) return;
+    const picked = compareModels();
+    const line = panel.querySelector(".cmp-picked");
+    if (line) {
+      line.textContent = "選択中（" + picked.length + "/" + CMP_MAX + "）: " +
+        (picked.length ? picked.map(modelDisplayName).join(" / ") : "なし（2つ以上選んでください）");
+    }
+    panel.querySelectorAll(".op-choice[data-model]").forEach((b) => {
+      const on = picked.includes(b.dataset.model);
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function renderComparePanel(names) {
+    const panel = $("op-cmp-panel");
+    if (!panel) return;
+    panel.replaceChildren();
+    const head = document.createElement("div");
+    head.className = "op-head";
+    const title = document.createElement("strong");
+    title.textContent = "マルチ比較";
+    head.appendChild(title);
+    const scope = document.createElement("span");
+    scope.className = "op-scope";
+    scope.textContent = "2〜3モデル";
+    scope.title = "送信すると選んだ2〜3モデルへ同時にリクエストを送り、回答を並べて見比べます";
+    head.appendChild(scope);
+    panel.appendChild(head);
+
+    const note = document.createElement("div");
+    note.className = "op-note";
+    note.textContent = "同じメッセージを選んだモデルへ同時に送ります。「採用」を押した回答だけが会話の続きになります。";
+    panel.appendChild(note);
+
+    const picked = compareModels();
+    const pickedLine = document.createElement("div");
+    pickedLine.className = "op-note cmp-picked";
+    pickedLine.textContent = "選択中（" + picked.length + "/" + CMP_MAX + "）: " +
+      (picked.length ? picked.map(modelDisplayName).join(" / ") : "なし（2つ以上選んでください）");
+    panel.appendChild(pickedLine);
+
+    const list = [];
+    for (const n of names || []) {
+      const b = protoBase(n);
+      if (!b || b === AUTO_MODEL || list.includes(b)) continue;
+      list.push(b);
+    }
+    if (!list.length) {
+      const err = document.createElement("div");
+      err.className = "op-note";
+      err.textContent = "モデル一覧を取得できませんでした。初期値の " + CMP_PRESETS.join(" / ") +
+        " で送信できます（設定 → 接続先URL を確認してください）。";
+      panel.appendChild(err);
+    }
+
+    const status = document.createElement("div");
+    status.className = "op-note cmp-limit";
+    status.hidden = true;
+
+    const box = document.createElement("div");
+    box.className = "op-choices";
+    for (const m of list) {
+      const on = picked.includes(m);
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "op-choice" + (on ? " on" : "");
+      b.textContent = modelDisplayName(m);
+      b.title = m;
+      b.dataset.model = m;
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+      b.addEventListener("click", () => {
+        const cur = compareModels();
+        const has = cur.includes(m);
+        if (!has && cur.length >= CMP_MAX) {
+          status.textContent = "比較できるのは" + CMP_MAX + "モデルまでです。どれかを外してから選んでください。";
+          status.hidden = false;
+          return;
+        }
+        const next = has ? cur.filter((x) => x !== m) : cur.concat([m]);
+        saveCompareModels(next);
+        paintCompareSelection();
+        if (next.length < CMP_MIN) {
+          status.textContent = "比較には2つ以上のモデルが必要です。";
+          status.hidden = false;
+        } else {
+          status.hidden = true;
+        }
+      });
+      box.appendChild(b);
+    }
+    panel.appendChild(box);
+    panel.appendChild(status);
+  }
+
+  async function openComparePanel(keep) {
+    const panel = $("op-cmp-panel");
+    if (!panel) return;
+    if (keep !== true) {
+      const wasOpen = panel.classList.contains("open");
+      closeOpPanels("op-cmp-panel");
+      panel.classList.toggle("open", !wasOpen);
+      if (wasOpen) return;
+    } else {
+      closeOpPanels("op-cmp-panel");
+      panel.classList.add("open");
+    }
+    renderComparePanel(availableModels.slice());
+    syncCompareUI();
+    if (availableModels.length || !baseUrl()) return;
+    try {
+      const fetched = await fetchModels();
+      availableModels = visibleModels(fetched);
+      fillModelSelect(availableModels.slice());
+      renderComparePanel(availableModels.slice());
+      syncCompareUI();
+    } catch (e) {
+      renderComparePanel([]);
+    }
+  }
+
+  /** 比較カード1枚（見出し＋思考＋本文＋採用/コピー/再試行） */
+  function compareCard(grid, model) {
+    const el = document.createElement("section");
+    el.className = "cmp-card";
+    el.dataset.model = model;
+    const head = document.createElement("div");
+    head.className = "cmp-card-head";
+    const name = document.createElement("span");
+    name.className = "cmp-name";
+    name.textContent = modelDisplayName(model);
+    name.title = model;
+    const time = document.createElement("span");
+    time.className = "cmp-time";
+    time.textContent = "待機";
+    head.appendChild(name);
+    head.appendChild(time);
+    el.appendChild(head);
+
+    const think = document.createElement("details");
+    think.className = "cmp-think";
+    think.hidden = true;
+    const sum = document.createElement("summary");
+    sum.textContent = "思考を見る";
+    const thinkBody = document.createElement("div");
+    think.appendChild(sum);
+    think.appendChild(thinkBody);
+    el.appendChild(think);
+
+    const body = document.createElement("div");
+    body.className = "cmp-body bubble";
+    el.appendChild(body);
+
+    const foot = document.createElement("div");
+    foot.className = "cmp-foot";
+    const adopt = document.createElement("button");
+    adopt.type = "button";
+    adopt.className = "cmp-btn adopt";
+    adopt.textContent = "採用";
+    adopt.title = "この回答で会話を続ける（会話履歴に残す）";
+    adopt.disabled = true;
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "cmp-btn";
+    copy.textContent = "コピー";
+    copy.disabled = true;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "cmp-btn";
+    retry.textContent = "再試行";
+    retry.hidden = true;
+    foot.appendChild(adopt);
+    foot.appendChild(copy);
+    foot.appendChild(retry);
+    el.appendChild(foot);
+    grid.appendChild(el);
+
+    return { el, model, name, time, think, thinkBody, body, adopt, copy, retry, raw: "", thinkRaw: "", text: "", done: false };
+  }
+
+  /** 1枚のカードへストリームで書き込む（完了で採用を有効化、失敗は案内と再試行） */
+  async function runCompareCard(card, messages) {
+    const ctrl = new AbortController();
+    const master = activeController;
+    const onAbort = () => { try { ctrl.abort(); } catch (e) {} };
+    if (master) {
+      if (master.signal.aborted) onAbort();
+      else master.signal.addEventListener("abort", onAbort);
+    }
+    const t0 = Date.now();
+    card.raw = "";
+    card.thinkRaw = "";
+    card.text = "";
+    card.done = false;
+    card.el.classList.remove("err");
+    card.adopt.disabled = true;
+    card.copy.disabled = true;
+    card.retry.hidden = true;
+    card.think.hidden = true;
+    card.think.open = false;
+    card.thinkBody.textContent = "";
+    card.body.innerHTML = '<div class="generating-placeholder">考えています…</div>';
+    card.time.textContent = "0.0秒";
+    const tick = setInterval(() => {
+      card.time.textContent = ((Date.now() - t0) / 1000).toFixed(1) + "秒";
+    }, 200);
+    let error = null;
+    try {
+      await streamChat({
+        model: card.model,
+        signal: ctrl.signal,
+        messages,
+        think: true,
+        onThink: (t) => {
+          card.thinkRaw += t;
+          card.think.hidden = false;
+          card.thinkBody.textContent = card.thinkRaw.slice(-2000);
+          card.time.textContent = ((Date.now() - t0) / 1000).toFixed(1) + "秒 · 思考中";
+        },
+        onContent: (c) => {
+          card.raw += c;
+          card.text = card.raw.replace(/\[\[memory:[^\]]*\]\]/g, "").trim();
+          card.body.innerHTML = renderMarkdown(card.text, true);
+          wireArtifacts(card.body);
+          card.time.textContent = ((Date.now() - t0) / 1000).toFixed(1) + "秒";
+          maybeScroll(false);
+        },
+      });
+    } catch (e) {
+      error = e;
+    } finally {
+      clearInterval(tick);
+      if (master) master.signal.removeEventListener("abort", onAbort);
+    }
+    const secs = Math.max(0.1, (Date.now() - t0) / 1000);
+    const aborted = ctrl.signal.aborted;
+    if (!error && !card.text) {
+      error = new Error("回答の本文が空でした（思考だけでトークンを使い切った可能性があります）");
+    }
+    if (!error) {
+      card.done = true;
+      card.time.textContent = secs.toFixed(1) + "秒 · " + card.text.length + "字";
+      card.body.innerHTML = renderMarkdown(card.text);
+      wireArtifacts(card.body);
+      card.adopt.disabled = false;
+      card.copy.disabled = false;
+      return true;
+    }
+    card.el.classList.add("err");
+    card.time.textContent = aborted ? "停止" : "失敗（" + secs.toFixed(1) + "秒）";
+    card.body.innerHTML = card.text ? renderMarkdown(card.text) : "";
+    const p = document.createElement("p");
+    p.className = "cmp-error";
+    p.textContent = aborted ? "停止しました。" : "エラー: " + humanApiError(error);
+    card.body.appendChild(p);
+    card.retry.hidden = !!aborted;
+    return false;
+  }
+
+  /** 採用: その回答を普通の回答として会話に確定する（他のカードは片付ける） */
+  function adoptCompareAnswer(wrap, card, thread) {
+    const text = card.text;
+    if (!text) return;
+    const row = document.createElement("div");
+    row.className = "row ai";
+    const b = document.createElement("div");
+    b.className = "bubble";
+    b.innerHTML = renderMarkdown(text);
+    row.appendChild(b);
+    wireArtifacts(b);
+    addRowCopy(row, () => text);
+    addRowFeedback(row, () => text);
+    const note = document.createElement("div");
+    note.className = "adopt-note";
+    note.textContent = "採用: " + modelDisplayName(card.model);
+    row.appendChild(note);
+    wrap.replaceWith(row);
+
+    thread.messages.push({ role: "assistant", content: text, at: Date.now() });
+    if (thread.messages.length > MAX_THREAD_MESSAGES) {
+      thread.messages = thread.messages.slice(-MAX_THREAD_MESSAGES);
+    }
+    thread.updatedAt = Date.now();
+    saveThreads();
+    renderThreadList();
+    lastReply = text.slice(0, 600);
+    lastRun = { model: realModel(card.model), error: "", status: "", at: Date.now() };
+    /* [[memory: …]] は採用した1本からだけ拾う（3本分の重複した提案を作らない） */
+    for (const mm of card.raw.matchAll(/\[\[memory:\s*([^\]]+)\]\]/g)) handleMemoryTag(mm[1], lastUserText);
+    if (S.readAloud) speak(text);
+    if (bridge()) {
+      try { AndroidBridge.notifyDone("QwenFree", stripForSpeech(text).slice(0, 120) || "回答が届きました"); } catch (e) {}
+    }
+    setStatus("接続OK・" + modelLabel(card.model) + "（採用）", "ok");
+    maybeScroll(true);
+  }
+
+  /** 比較ターン本体: カードを並べ、選んだモデルへ並列に送る */
+  async function runCompareTurn(o) {
+    const wrap = document.createElement("div");
+    wrap.className = "row ai cmp-row";
+    const box = document.createElement("div");
+    box.className = "cmp";
+    const head = document.createElement("div");
+    head.className = "cmp-head";
+    const title = document.createElement("span");
+    title.className = "cmp-title";
+    title.textContent = "マルチ比較";
+    const sub = document.createElement("span");
+    sub.className = "cmp-sub";
+    sub.textContent = o.models.map(modelDisplayName).join(" / ");
+    const hint = document.createElement("span");
+    hint.className = "cmp-hint";
+    hint.textContent = "採用した回答だけが会話に残ります";
+    head.appendChild(title);
+    head.appendChild(sub);
+    head.appendChild(hint);
+    const grid = document.createElement("div");
+    grid.className = "cmp-grid";
+    box.appendChild(head);
+    box.appendChild(grid);
+    wrap.appendChild(box);
+    appendToChat(wrap);
+    maybeScroll(true);
+
+    const cards = o.models.map((m) => compareCard(grid, m));
+    for (const card of cards) {
+      card.adopt.addEventListener("click", () => adoptCompareAnswer(wrap, card, o.thread));
+      card.copy.addEventListener("click", async () => {
+        const ok = await copyText(card.text);
+        card.copy.textContent = ok ? "コピーしました" : "コピーできません";
+        setTimeout(() => { card.copy.textContent = "コピー"; }, 1500);
+      });
+      card.retry.addEventListener("click", async () => {
+        if (!wrap.isConnected) return;
+        await runCompareCard(card, o.messagesFor(card.model));
+        maybeScroll(false);
+      });
+    }
+    await Promise.all(cards.map((card) => runCompareCard(card, o.messagesFor(card.model))));
+    maybeScroll(false);
   }
 
   /* v6.8: 入力欄のスキルチップ（proto-type のときだけ）。次のメッセージで使うスキルを選ぶ */
@@ -6733,6 +7190,14 @@
 
   // パネル
   $("op-model").addEventListener("click", openModelPanel);
+  /* v6.10: マルチ比較トグル（オンにしたら対象モデルの選択パネルを開く） */
+  $("op-cmp").addEventListener("click", async () => {
+    S.cmpOn = !S.cmpOn;
+    saveSettings();
+    syncCompareUI();
+    if (S.cmpOn) await openComparePanel(true);
+    else $("op-cmp-panel").classList.remove("open");
+  });
   /* v6.8: スキルのチップ（proto-type のときだけ出る） */
   $("op-skill").addEventListener("click", openSkillPanel);
   $("op-thinklevel").addEventListener("click", () => {

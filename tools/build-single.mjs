@@ -43,7 +43,7 @@ const out = [
   "<style>",
   css.trimEnd(),
   "</style>",
-  "<!-- 単一HTML版 v6.9: style.css / skills.js / app.js / artifact-sandbox.html を1枚に同梱 -->",
+  "<!-- 単一HTML版 v6.10: style.css / skills.js / app.js / artifact-sandbox.html を1枚に同梱 -->",
   "",
   "<body>",
   body.trimEnd(),

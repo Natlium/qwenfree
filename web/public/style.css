@@ -292,6 +292,72 @@ header .logo .free { color: #93a5e8; }
 #op-precision:hover { border-color: #333333; }
 #op-precision.on { color: #93a5e8; border-color: rgba(147, 165, 232, .45); background: rgba(147, 165, 232, .10); }
 #op-precision.on svg { filter: drop-shadow(0 0 4px rgba(147, 165, 232, .5)); }
+/* v6.10: マルチ比較トグル: 天秤の線画＋「比較」＋選択数。オンで砂色（#d9c07a） */
+#op-cmp {
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid transparent; border-radius: 999px;
+  padding: 5px 10px 6px;
+}
+#op-cmp svg { display: block; }
+#op-cmp:hover { border-color: #333333; }
+#op-cmp.on { color: #d9c07a; border-color: rgba(217, 192, 122, .45); background: rgba(217, 192, 122, .08); }
+#op-cmp.on svg { filter: drop-shadow(0 0 4px rgba(217, 192, 122, .45)); }
+#op-cmp[hidden] { display: none; }
+#op-cmp-panel.open { max-height: min(52vh, 380px); overflow-y: auto; overflow-x: hidden; }
+#op-cmp-panel .cmp-picked { color: #d9c07a; }
+#op-cmp-panel .cmp-limit { color: #ffb9c9; }
+
+/* 比較カード：PC 幅は横に並べ、狭い画面では縦に積む（minmax で自動） */
+.row.cmp-row { align-items: stretch; }
+.cmp {
+  width: 100%; min-width: 0; margin: 2px 0 4px;
+  border: 1px solid #262626; border-radius: 12px;
+  background: #090909; padding: 8px 8px 2px;
+}
+.cmp-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; padding: 2px 4px 8px; }
+.cmp-title { font-size: 12.5px; font-weight: 800; letter-spacing: .06em; color: #e5e5e5; }
+.cmp-sub { font-size: 11.5px; color: #a3a3a3; min-width: 0; overflow-wrap: anywhere; }
+.cmp-hint { font-size: 11px; color: #7a7a7a; margin-left: auto; }
+.cmp-grid {
+  display: grid; min-width: 0;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 8px; align-items: start;
+}
+.cmp-card {
+  min-width: 0; display: flex; flex-direction: column;
+  border: 1px solid #2a2a2a; border-radius: 10px; background: #101010; overflow: hidden;
+}
+.cmp-card.err { border-color: #4a2a33; }
+.cmp-card-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 10px; background: #161616; border-bottom: 1px solid #262626;
+}
+.cmp-name { font-size: 12.5px; font-weight: 700; color: #ededed; min-width: 0; overflow-wrap: anywhere; }
+.cmp-time { flex: none; font-size: 11px; color: #8a8a8a; font-variant-numeric: tabular-nums; }
+.cmp-card.err .cmp-time { color: #ff8fa3; }
+.cmp-think { margin: 6px 10px 0; font-size: 11.5px; color: #8a8a8a; }
+.cmp-think summary { cursor: pointer; }
+.cmp-think > div { max-height: 120px; overflow: auto; white-space: pre-wrap; padding: 4px 0; }
+.cmp-body {
+  flex: 1; min-width: 0; max-width: none; width: 100%;
+  padding: 6px 10px 4px; font-size: 14px; line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.cmp-error { margin: 6px 0 2px; color: #ff8fa3; font-size: 12.5px; line-height: 1.6; }
+.cmp-foot { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 10px 8px; border-top: 1px solid #1e1e1e; }
+.cmp-btn {
+  font-family: inherit; font-size: 12px; font-weight: 700; cursor: pointer;
+  padding: 5px 12px; border-radius: 999px; border: 1px solid #3a3a3a;
+  background: #1c1c1c; color: #e5e5e5;
+}
+.cmp-btn:hover { background: #242424; }
+.cmp-btn.adopt { border-color: #4a5678; background: #182136; color: #dfe7ff; }
+.cmp-btn.adopt:hover { background: #1f2a45; }
+.cmp-btn:disabled { opacity: .4; cursor: default; }
+.cmp-btn:disabled:hover { background: #1c1c1c; }
+.cmp-btn.adopt:disabled:hover { background: #182136; }
+.adopt-note { margin-top: 4px; font-size: 11px; color: #8a8a8a; }
+.cmp-body .artifact-frame { height: 320px; }
 /* 音声: 36px の完全な円形＋マイク線画。送信ボタンのすぐ左隣に並ぶ */
 #voice-btn {
   width: 36px; height: 36px; min-width: 36px; flex: none; padding: 0;
@@ -427,6 +493,9 @@ header .logo .free { color: #93a5e8; }
   .top-actions { gap: 4px; }
   .icon-btn.icon { width: 34px; height: 34px; }
   #status { font-size: 11px; }
+  /* v6.10: 入力欄の下の行が広がらないよう、比較はアイコンだけにする */
+  #op-cmp .cmp-label { display: none; }
+  #op-cmp { padding: 5px 7px 6px; }
 }
 
 /* ---------- 起動画面：多言語＋ランダムフォントの挨拶 ---------- */
