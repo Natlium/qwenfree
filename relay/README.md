@@ -11,7 +11,7 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | メソッド | パス | 内容 |
 | --- | --- | --- |
 | GET | `/v1/models` | TokenHarbor `<UPSTREAM_BASE>/models`（既定 `https://tokenharbor.ai/v1/models`）と Groq `https://api.groq.com/openai/v1/models` の一覧を統合して返す（`Promise.allSettled`。Groq はチャット可能なモデルだけを `groq/<ID>` で付加） |
-| POST | `/v1/chat/completions` | `model` が `qwenfree-turbo` なら turbo 処理（後述）、`groq/` で始まる場合は Groq へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
+| POST | `/v1/chat/completions` | `model` が `Lv30` なら图書館 v2 処理（後述）、`qwenfree-turbo` なら turbo 処理、`groq/` で始まる場合は Groq へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
 | GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
 | GET | `/weather?q=地名` | 天気（Open-Meteo 固定上流）。`{ query, place, current, hourly, daily }`。見つからないときは 404 |
 | GET | `/news?q=検索語` | ニュース見出し。`{ query, source, count, matched, items: [{ title, url, source, published }] }` |
@@ -25,6 +25,26 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET | `/feedback/list?limit=N` | **管理者専用**。`Authorization: Bearer <FEEDBACK_ADMIN_TOKEN>` の一致だけで許可（Origin 不要・CORS なし）。新しい順に `{ ok, count, limit, items: [{ id, at, kind, body, country, context }] }`。未設定・不一致は 401 |
 | POST | `/pair/create` | 設定ペアリングの預かり。`{ idHash, iv, ciphertext }` → `{ ok, expiresAt, expiresIn }`（Durable Object `PairBox`。暗号文 40KB まで）。平文の `settings` / `memories` / `code` は **400 で拒否** |
 | POST | `/pair/claim` | 暗号文の引き換え。`{ idHash }` → `{ ok, iv, ciphertext, expiresAt }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+
+## v6.9 の変更（2026-12-17）— 仮想モデル `Lv30`
+
+2026-12-17 の AI図書館 v2（`library/`・`work/library-bench/report.md`）を中継に凝縮して持つ仮想モデル。
+上流は OrcaRouter。フロントからは普通のモデル ID として見え、中継が棚を選んで System に足す。
+
+- `GET /v1/models` の**先頭**に `Lv30` を足す（`owned_by: "qwenfree"`・`provider: "orcarouter"`・`upstream_id` 付き）。
+- `POST /v1/chat/completions` で `model === "Lv30"` のとき（`src/lv30.ts`）:
+  1. **棚の判定**: 最後のユーザー発言から `daily`（既定）/ `ui` / `dev` / `game` を選ぶ。
+     ゲームは題材＋作らせる意図、UI は画面・デザイン語＋作らせる意図か 1枚HTML の指定、開発はバグ・監査・コードの文脈。
+  2. **層の注入**: 共通規約（仕様優先・葛藤は3行で打ち切り）＋選んだ棚を、アプリの System（先頭の system メッセージ）の
+     末尾に足す。ゲームの骨格は `TURBO_GAME_RULES` を共用。`daily` は見出し語・箇条書きを禁止し、口調を優先する。
+  3. **上流**: `https://api.orcarouter.ai/v1` の `deepseek/deepseek-v4.1-flash-1214-free`。
+     キーは Worker シークレット **`ORCAROUTER_API_KEY`**（`wrangler secret put ORCAROUTER_API_KEY`）。
+     `chat_template_kwargs` は削って送る。
+  4. **パラメータ**: コード生成は `reasoning_effort: "medium"`・`max_tokens` 32,768、日常会話は `"low"`・4,096。
+     エラーは 429（OrcaRouter の上限）・401/402/403（キー拒否）・5xx を日本語で返す。
+  5. **ヘッダー**: `X-QwenFree-Lv30`（`orcarouter:<model>` / `timeout` / `unavailable`）と
+     `X-QwenFree-Lv30-Shelf`（`daily` / `ui` / `dev` / `game`）。秘密情報は含めない。
+- `TURBO_GAME_RULES` は `Lv30` のゲーム棚でも使うため、両方の処理から参照する。
 
 ## v6.9 の変更（2026-12-16）— 仮想モデル `qwenfree-turbo`
 

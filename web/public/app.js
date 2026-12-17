@@ -1823,10 +1823,15 @@
   function isTurboModel(name) {
     return protoBase(name) === "qwenfree-turbo";
   }
-  /** 標準（Default API）で選んでよいモデルか（TokenHarbor の :free・Groq の groq/…・qwenfree-turbo）。
+  /* v6.9: 中継 Worker の仮想モデル Lv30（AI図書館 v2 の層を持つ。上流は OrcaRouter）。
+     ID に接頭辞が付かないので、標準（Default API）でも一覧に出すようここで判定する。 */
+  function isLv30Model(name) {
+    return protoBase(name) === "Lv30";
+  }
+  /** 標準（Default API）で選んでよいモデルか（Lv30・TokenHarbor の :free・Groq の groq/…・qwenfree-turbo）。
       v6.8: proto-type の ID は実モデル ID で判定する。 */
   function isDefaultAllowedModel(name) {
-    return isFreeModel(name) || isGroqModel(name) || isTurboModel(name);
+    return isLv30Model(name) || isFreeModel(name) || isGroqModel(name) || isTurboModel(name);
   }
   /** 一覧・ドロップダウンに出す表示名（:free は無料、groq/ は Groq と添える）
       Groq は一覧の列幅（op-choice の max-width）に収めるため接頭辞 groq/ を省いて表示する。
@@ -1835,6 +1840,7 @@
   function modelDisplayName(name) {
     const n = String(name == null ? "" : name);
     if (isProtoModel(n)) return modelDisplayName(protoBase(n)) + PROTO_SUFFIX;
+    if (isLv30Model(n)) return n;
     if (isTurboModel(n)) return n + "（爆速）";
     if (isFreeModel(n)) return n + "（無料）";
     if (isGroqModel(n)) return n.slice("groq/".length) + "（Groq）";
@@ -1931,7 +1937,7 @@
       const modelId = String(model || "");
       const heavyReasoner = /^minimaxai\/minimax/i.test(modelId);
       /* chat_template_kwargs は TokenHarbor / NIM 向けの項目。Groq は受け付けず 400 になるので送らない。 */
-      if (!isGroqModel(modelId) && !isTurboModel(modelId) && (disableThinking || (heavyReasoner && S.thinkLevel !== "high"))) {
+      if (!isGroqModel(modelId) && !isTurboModel(modelId) && !isLv30Model(modelId) && (disableThinking || (heavyReasoner && S.thinkLevel !== "high"))) {
         body.chat_template_kwargs = { enable_thinking: false };
       }
       // Mistral の大型モデルは推論が非常に長く、出力が終わるまで数分かかる。
@@ -2032,15 +2038,18 @@
       const b = protoBase(n);
       if (b && b !== AUTO_MODEL && !bases.includes(b)) bases.push(b);
     }
-    const ordered = bases.filter(isTurboModel)
-      .concat(bases.filter((n) => !isTurboModel(n) && isFreeModel(n)))
-      .concat(bases.filter((n) => !isTurboModel(n) && isGroqModel(n)))
-      .concat(bases.filter((n) => !isTurboModel(n) && !isFreeModel(n) && !isGroqModel(n)));
+    const ordered = bases.filter(isLv30Model)
+      .concat(bases.filter((n) => !isLv30Model(n) && isTurboModel(n)))
+      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && isFreeModel(n)))
+      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && isGroqModel(n)))
+      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && !isFreeModel(n) && !isGroqModel(n)));
     for (const n of ordered) {
       const o = document.createElement("option");
       o.value = n;
       o.textContent = modelDisplayName(n);
       sel.appendChild(o);
+      /* Lv30 は中継側に専用の知識層を持つので proto-type 版は出さない（一覧を短く保つ） */
+      if (isLv30Model(n)) continue;
       const p = document.createElement("option");
       p.value = protoModelId(n);
       p.textContent = modelDisplayName(protoModelId(n));
@@ -2076,7 +2085,7 @@
       setStatus("接続OK・" + modelLabel() + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
       if (showResult && tr) {
         tr.textContent = "接続OK（モデル " + names.length + " 件" +
-          (isDefaultUrl() && fetched.length !== names.length ? "・標準は無料（:free）・Groq・turbo のみ表示" : "") + "）";
+          (isDefaultUrl() && fetched.length !== names.length ? "・標準は Lv30・無料（:free）・Groq・turbo のみ表示" : "") + "）";
         tr.className = "result ok";
       }
       return true;
@@ -3582,7 +3591,10 @@
   }
 
   function systemPrompt(effectiveLevel, modelId, skillIds, shelfIds) {
-    const levelPrompt = {
+    /* v6.9: Lv30 は中継側の図書館 v2 の層が体裁と手順を持つため、汎用の「最適なパフォーマンス」
+       （コアテンプレート＋最適化指示）は重ねない。日常会話で「結論を先に」等の見出しを
+       強制しないための措置。日時・アーティファクト・メモリなど他の指示はそのまま残す。 */
+    const lv30 = isLv30Model(modelId || S.model);    const levelPrompt = {
       none: "思考は最小限にして、すぐに簡潔に答えてください。",
       low: "思考は短く要点だけにしてください。回答も簡潔にまとめてください。",
       high: "じっくり深く考えてください。複数の観点から検討し、根拠や注意点まで丁寧に答えてください。",
@@ -3592,7 +3604,7 @@
       /* v6.7: 「最適なパフォーマンス」ON のときは、ユーザー指定のコアテンプレートを
          System プロンプトの最先頭（日時などの動的設定より前）に固定で置く。
          毎ターン同じ文面なのでプロンプトキャッシュが効きやすい。 */
-      (optPerfOn() ? OPT_PERF_CORE + "\n\n" : "") +
+      (optPerfOn() && !lv30 ? OPT_PERF_CORE + "\n\n" : "") +
       "あなたは「QwenFree」というAIアシスタントです。落ち着いた知的な日本語で、要点から答えてください。\n" +
       "【現在の日時】" + now.line + "\n" +
       "時刻・曜日・日付・タイムゾーンを聞かれたら、上の値だけを使って即答してください（推測で別の日時を書かない）。\n" +
@@ -3621,7 +3633,7 @@
           : "") +
       (S.precisionOn ? precisionPrompt() : "") +
       (levelPrompt ? "\n" + levelPrompt : "") +
-      (optPerfOn()
+      (optPerfOn() && !lv30
         ? "\n【最適化指示】\n" + OPT_PERF_PROMPTS[classifyModel(modelId || S.model)]
         : "") +
       /* v6.8: proto-type のときだけ、スキル名＋1行説明のカタログを常時載せ、
@@ -3894,8 +3906,11 @@
 
     /* v6.7: 「最適なパフォーマンス」ON のときは、API に送る最新のユーザー発話だけを
        [REQUEST - DYNAMIC] の形に整える。画面の吹き出し・thread・localStorage に残るのは
-       これまでどおりユーザーの元のテキスト（storedUserText）で、ここは送信時の一時ペイロードのみ。 */
-    if (optPerfOn()) {
+       これまでどおりユーザーの元のテキスト（storedUserText）で、ここは送信時の一時ペイロードのみ。
+       v6.9: Lv30 は中継側の図書館 v2 の層が体裁を持つため、この整形はしない
+       （「結論先行の簡潔なMarkdown」等の出力形式指示が、daily 棚の口調と衝突するため）。 */
+    const lv30Now = isLv30Model(modelList[0] || S.model);
+    if (optPerfOn() && !lv30Now) {
       userContent = optPerfRequest({
         request: mainText + (atts.length ? "\n" + attachmentNote(atts) : ""),
         constraints: optPerfConstraints({
@@ -6180,8 +6195,8 @@
       /* 標準では :free と groq/ のモデルしか出さない（上流は有料ルートも返すため、理由を添える） */
       const scope = document.createElement("span");
       scope.className = "op-scope";
-      scope.textContent = "無料・Groq・turbo";
-      scope.title = "標準（Default API）では TokenHarbor の無料モデル（:free）・Groq のモデル（groq/…）・中継の爆速モデル qwenfree-turbo を表示します";
+      scope.textContent = "Lv30・無料・Groq・turbo";
+      scope.title = "標準（Default API）では中継の Lv30（AI図書館 v2）・TokenHarbor の無料モデル（:free）・Groq のモデル（groq/…）・中継の爆速モデル qwenfree-turbo を表示します";
       head.appendChild(scope);
     }
     panel.appendChild(head);
@@ -6265,7 +6280,9 @@
     }
     const restRows = [];
     for (const b of bases) {
-      for (const v of [b, protoModelId(b)]) if (!added.has(v)) restRows.push(v);
+      /* Lv30 は中継側に専用の知識層があるので proto-type 版を出さない */
+      const variants = isLv30Model(b) ? [b] : [b, protoModelId(b)];
+      for (const v of variants) if (!added.has(v)) restRows.push(v);
     }
     if (restRows.length) {
       label(favs.length ? "すべてのモデル" : "モデル（★でお気に入り）");
@@ -6273,7 +6290,7 @@
     }
     const note = document.createElement("div");
     note.className = "op-note";
-    note.textContent = "「proto-type」を付けたモデルは、スキル（/game-forge など）を使えます。";
+    note.textContent = "「proto-type」を付けたモデルは、スキル（/game-forge など）を使えます。Lv30 は中継が図書館 v2（日常会話・UI・開発・ゲームの棚）を自動で適用します。";
     panel.appendChild(note);
     panel.appendChild(box);
   }

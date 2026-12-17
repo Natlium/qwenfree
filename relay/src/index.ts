@@ -6,6 +6,7 @@ import { FeedbackBox } from "./feedback";
 import { PairBox } from "./pair";
 import { RateBox } from "./rate";
 import { ReadUrlError, readUrl } from "./readurl";
+import { buildLv30Layer, injectLv30Layer } from "./lv30";
 
 export { RelayRoom, FeedbackBox, PairBox, RateBox };
 
@@ -141,6 +142,32 @@ const TURBO_GAME_RULES = [
   "Look: background #0b0b0b, 1px lines, 2px radius, system-ui, tabular-nums, no emoji (line SVG only), buttons >= 44px, one accent colour; nothing clipped at 360x640.",
   "Budget: a compact game, about 8-12 KB / 300-450 lines. Ship the working minimum, then stop.",
 ].join("\n");
+
+/* ------------------------------------------------------------------------------------------------
+ * 仮想モデル Lv30（2026-12-17・ユーザーの指示）
+ *
+ * 2026-12-17 の AI図書館 v2（library/ と work/library-bench/report.md の実測）を中継に凝縮して持ち、
+ * OrcaRouter の無料モデルへ振り分ける独自モデル。フロントからは普通のモデル ID として見える。
+ *   - 上流: https://api.orcarouter.ai/v1 / deepseek/deepseek-v4.1-flash-1214-free（request 単価 0）
+ *   - 出す内容に合わせて棚を選ぶ: daily（既定）/ ui / dev / game（game は ui も一緒に）
+ *   - コードを作る依頼は effort medium・max_tokens 32,768、日常会話は effort low・4,096（速さ優先）
+ * API キーは secret: wrangler secret put ORCAROUTER_API_KEY（値はコード・ログに書かない）。
+ * ---------------------------------------------------------------------------------------------- */
+const LV30_MODEL = "Lv30";
+/** Lv30 の上流（OpenAI 互換）。URL はクライアントから受け付けず、この定数だけ（SSRF 防止） */
+const ORCAROUTER_UPSTREAM_BASE = "https://api.orcarouter.ai/v1";
+/** Lv30 の本体（2026-12-17 に無料で動作を確認したモデル ID） */
+const ORCAROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214-free";
+/** 上流の応答ヘッダーを待つ上限。超えたらエラー（本文の受信中は切らない） */
+const LV30_HEADER_TIMEOUT_MS = 25_000;
+/** 出力上限。コード生成は図書館ベンチと同じ 32,768、日常会話は 4,096 */
+const LV30_MAX_TOKENS_CODE = 32768;
+const LV30_MAX_TOKENS_CHAT = 4096;
+
+/** OrcaRouter の API キー（サーバー側だけ。クライアントの Bearer は使わない） */
+function orcarouterApiKey(env: Env): string {
+  return (env.ORCAROUTER_API_KEY || "").trim();
+}
 
 /** proto-type の接頭辞を落としたモデル ID */
 function stripTurboPrefix(model: string): string {
@@ -405,6 +432,8 @@ interface Env {
   UPSTREAM_BASE?: string;
   /** Groq の API キー（wrangler secret put GROQ_API_KEY）。標準の groq/ モデルだけに使う */
   GROQ_API_KEY?: string;
+  /** Lv30 の上流 OrcaRouter の API キー（wrangler secret put ORCAROUTER_API_KEY） */
+  ORCAROUTER_API_KEY?: string;
   /** v6.7: GET /feedback/list を開ける管理者トークン（wrangler secret） */
   FEEDBACK_ADMIN_TOKEN?: string;
 }
@@ -722,7 +751,7 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
     return errorJson(502, "モデル一覧を取得できませんでした。", cors);
   }
 
-  /* 仮想モデル qwenfree-turbo は先頭に置く（設定画面・コンポーザーの一覧で選びやすい位置）。
+  /* 仮想モデル Lv30 と qwenfree-turbo は先頭に置く（設定画面・コンポーザーの一覧で選びやすい位置）。
      ID は "groq/" を付けない（付けるとモデル名そのものが Groq の ID として振り分けられるため）。 */
   models.unshift({
     id: TURBO_MODEL,
@@ -732,6 +761,15 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
     upstream_id: TURBO_GROQ_MODEL,
     fallback_id: TURBO_FALLBACK_MODEL,
     description: "Groq の爆速モデル＋鉄板骨格ルール（ゲーム生成は骨格を自動注入・上限時は DeepSeek へ）",
+  });
+  /* Lv30 は先頭（Turbo より上）。図書館 v2（日常会話・UI・開発・ゲームの棚）を中継で自動適用する。 */
+  models.unshift({
+    id: LV30_MODEL,
+    object: "model",
+    owned_by: "qwenfree",
+    provider: "orcarouter",
+    upstream_id: ORCAROUTER_MODEL,
+    description: "AI図書館 v2 の知識層を持つモデル（日常会話は自然な口調・UI/開発/ゲームは出荷前チェックつき）",
   });
 
   return json({ object: "list", data: models }, 200, cors);
@@ -746,9 +784,17 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     return errorJson(400, "model と messages が必要です。", cors);
   }
 
+  /* 仮想モデル Lv30 は専用の処理へ（OrcaRouter ＋ 図書館 v2 の層）。 */
+  const requestedModel = stripTurboPrefix(body.model);
+  if (requestedModel === LV30_MODEL) {
+    return await handleLv30Chat(request, env, cors, {
+      ...(body as Record<string, unknown>),
+      model: requestedModel,
+    });
+  }
+
   /* 仮想モデル qwenfree-turbo は専用の処理へ。
      proto-type:: が付いたまま届いても受け付ける（通常はフロントが剥がして送る）。 */
-  const requestedModel = stripTurboPrefix(body.model);
   if (requestedModel === TURBO_MODEL) {
     return await handleTurboChat(request, env, cors, {
       ...(body as Record<string, unknown>),
@@ -1118,6 +1164,99 @@ async function handleTurboChat(
   const via = "fallback:" + TURBO_FALLBACK_MODEL;
   if (!wantsStream) return await jsonPassthrough(fallback, cors, via);
   return relayTurboStream(fallback, cors, async () => null, via);
+}
+
+/**
+ * POST /v1/chat/completions — model が Lv30 のときの処理。
+ *
+ * 1) 最後の発話から棚を選ぶ（daily / ui / dev / game。game は ui も一緒）
+ * 2) 図書館 v2 の層をアプリの System の末尾に足す（仕様優先・葛藤は3行・daily は口調優先）
+ * 3) OrcaRouter（deepseek/deepseek-v4.1-flash-1214-free）へ転送する
+ *     - コードを作る依頼: reasoning_effort medium・max_tokens 32,768（ベンチと同じ条件）
+ *     - 日常会話: reasoning_effort low・max_tokens 4,096（速さと自然さ優先）
+ * 使った棚と上流は X-QwenFree-Lv30 / X-QwenFree-Lv30-Shelf に残す（秘密情報は含めない）。
+ */
+async function handleLv30Chat(
+  request: Request,
+  env: Env,
+  cors: Record<string, string>,
+  body: Record<string, unknown> & { model: string; messages: unknown[] },
+): Promise<Response> {
+  const key = orcarouterApiKey(env);
+  if (!key) {
+    return errorJson(
+      503,
+      "Lv30 の上流キー（ORCAROUTER_API_KEY）が未設定です。",
+      Object.assign({ "X-QwenFree-Lv30": "unavailable" }, cors),
+    );
+  }
+
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const userText = lastUserText(messages);
+  const layer = buildLv30Layer(userText, TURBO_GAME_RULES);
+  const prepared = injectLv30Layer(messages, layer.text);
+  const wantsStream = body.stream === true;
+  const accept = wantsStream ? "text/event-stream" : "application/json";
+
+  const codeTask = layer.kind !== "daily";
+  const payload: Record<string, unknown> = { ...body, model: ORCAROUTER_MODEL, messages: prepared };
+  /* chat_template_kwargs は TokenHarbor / NIM 向け。OrcaRouter には送らない。 */
+  delete payload.chat_template_kwargs;
+  payload.reasoning_effort = codeTask ? "medium" : "low";
+  const requested = Number(payload.max_tokens) || 0;
+  const cap = codeTask ? LV30_MAX_TOKENS_CODE : LV30_MAX_TOKENS_CHAT;
+  payload.max_tokens = requested > 0 ? Math.min(requested, cap) : cap;
+
+  const via = "orcarouter:" + ORCAROUTER_MODEL;
+
+  let attempt: ChatAttempt;
+  try {
+    attempt = await postChatWithRetry(
+      ORCAROUTER_UPSTREAM_BASE,
+      "Bearer " + key,
+      payload,
+      accept,
+      LV30_HEADER_TIMEOUT_MS,
+    );
+  } catch {
+    return errorJson(
+      504,
+      "Lv30 の応答が時間内に始まりませんでした。少し待ってからもう一度お試しください。",
+      Object.assign({ "X-QwenFree-Lv30": "timeout" }, cors),
+    );
+  }
+
+  if (!attempt.res.ok) {
+    const detail = attempt.detail || (await upstreamDetail(attempt.res));
+    try {
+      await attempt.res.body?.cancel();
+    } catch {
+      /* 本文は捨てるだけ */
+    }
+    if (attempt.res.status === 429) {
+      const wait = Number(attempt.res.headers.get("retry-after") || "0");
+      const hint = Number.isFinite(wait) && wait > 0
+        ? Math.ceil(wait) + " 秒ほど待つと回復します。"
+        : "少し待ってからもう一度お試しください。";
+      return errorJson(
+        429,
+        "Lv30 は一時的に混み合っています（OrcaRouter の利用上限）。" + hint,
+        Object.assign({ "Retry-After": String(Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 20) }, cors),
+      );
+    }
+    if (attempt.res.status === 401 || attempt.res.status === 402 || attempt.res.status === 403) {
+      return errorJson(
+        502,
+        "Lv30 の上流（OrcaRouter）がこのキーを受け付けませんでした。中継の設定を確認してください。" +
+          (detail ? " " + detail : ""),
+        cors,
+      );
+    }
+    const status = attempt.res.status >= 500 ? 502 : attempt.res.status;
+    return errorJson(status, "Lv30 の上流 API がエラーを返しました。" + (detail ? " " + detail : ""), cors);
+  }
+
+  return relayUpstream(attempt.res, cors, { "X-QwenFree-Lv30": via, "X-QwenFree-Lv30-Shelf": layer.kind });
 }
 
 /**

@@ -73,8 +73,7 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 
 ### 3. その他
 
-- `APP_VERSION = "6.9"`、Android `versionCode 58` / `versionName "6.9"`（署名鍵は `CN=QwenFree Local` のまま）。
-- 単一HTMLの生成を `tools/build-single.mjs` に切り出した（`node tools/build-single.mjs`）。
+- `APP_VERSION = "6.9"`、Android `versionCode 58` / `versionName "6.9"`（署名鍵は `CN=QwenFree Local` のまま）。- 単一HTMLの生成を `tools/build-single.mjs` に切り出した（`node tools/build-single.mjs`）。
 
 ### 4. 仮想モデル `qwenfree-turbo`（中継 Worker の爆速モデル）
 
@@ -90,6 +89,29 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   12 秒タイムアウト・画像つき入力）は、TokenHarbor の `deepseek-v4.1-flash:free` へ自動で切り替えて応答を返す
   （ストリーミング・非ストリーミングの両方）。
 - 応答ヘッダー `X-QwenFree-Turbo` に `groq:<model>` か `fallback:<model>` を残す（動作確認用・秘密は含めない）。
+
+### 5. 仮想モデル `Lv30`（中継 Worker の図書館 v2 モデル・2026-12-17）
+
+2026-12-17 の「AI図書館 v2」（`library/` と `work/library-bench/report.md` の実測。UI-1 は図書館 v2 で 100点／
+生成コード 297行、DEV-1 は 100点）を中継 Worker の中に凝縮して持つ独自モデル。
+標準（Default API）の一覧と入力欄のモデル選択の**先頭**に `Lv30` として並ぶ（`proto-type` 版は出さない）。
+
+- **上流**: OrcaRouter `https://api.orcarouter.ai/v1` の `deepseek/deepseek-v4.1-flash-1214-free`（無料・request 単価 0）。
+  キーは Worker シークレット `ORCAROUTER_API_KEY`（値はコード・ログ・README に書かない）。
+- **棚分け**: 最後の発話から `daily`（既定）/ `ui` / `dev` / `game` を選び、図書館 v2 の層を System の末尾に足す
+  （`game` は `ui` も一緒に、ゲーム骨格は `qwenfree-turbo` と同じ `TURBO_GAME_RULES`）。
+- **共通規約**: 仕様と規則が衝突したら仕様を取る。葛藤は出力前に3行で打ち切る（思考暴走の抑制）。
+- **`ui` 棚**: viewport＋box-sizing、`100vh` 禁止、`@media` 1本以上、`:root` 変数表・複数テーマを書かない、
+  400〜450行以内、44px（px指定）、`:focus-visible`、`click` 1本既定、出荷前セルフチェック。
+- **`dev` 棚**: 入力ドメイン1行列挙、同時 load の世代番号、戻り値の形固定、
+  プロトタイプ汚染対策（`__proto__`/`constructor`/`prototype` 除外・`for...in` 禁止）。
+- **`daily` 棚（ユーザー指定）**: 「結論。」のような見出し語を出さない。箇条書き・太字見出しも使わず、
+  相手の口調・ノリに合わせて1〜3文で返す（定型の前置き・説教・提案を書かない）。
+  このため Lv30 では「最適なパフォーマンス」のコアテンプレート・最適化指示・`[REQUEST - DYNAMIC]` 整形を重ねない。
+- **パラメータ**: コード生成は `reasoning_effort: "medium"`・`max_tokens` 32,768（ベンチと同じ条件）、
+  日常会話は `reasoning_effort: "low"`・4,096。応答ヘッダー `X-QwenFree-Lv30` / `X-QwenFree-Lv30-Shelf` に振り分けを残す。
+- **実測（2026-12-17・本番）**: 日常会話 約6秒（100字・見出しなし）、UI生成 31〜39秒、ゲーム生成 54〜59秒。
+  page の JS 例外 0・CSP 違反 0（途中描画の SVG 警告と、起動挨拶の TokenHarbor 429 は Lv30 と無関係）。
 
 ## v6.8 のポイント（2026-12-16）— `proto-type` モデル（厳選6本のスキル）・`/read-url`・`optPerf` の誤爆修正
 
