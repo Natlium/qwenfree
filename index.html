@@ -3510,6 +3510,11 @@ window.QF_BUILTIN_SKILLS = [
   function isGroqModel(name) {
     return /^groq\//.test(protoBase(name));
   }
+  /* v6.10: Gemini（Google AI Studio）の無料モデルは中継 Worker が "gemini/" を付けて返す
+     （接頭辞で Google へ振り分けられる）。 */
+  function isGeminiModel(name) {
+    return /^gemini\//.test(protoBase(name));
+  }
   /* v6.9: 中継 Worker の仮想モデル qwenfree-turbo（Groq の爆速モデル＋鉄板骨格）。
      ID に接頭辞が付かないので、標準（Default API）でも一覧に出すようここで判定する。 */
   function isTurboModel(name) {
@@ -3523,7 +3528,7 @@ window.QF_BUILTIN_SKILLS = [
   /** 標準（Default API）で選んでよいモデルか（Lv30・TokenHarbor の :free・Groq の groq/…・qwenfree-turbo）。
       v6.8: proto-type の ID は実モデル ID で判定する。 */
   function isDefaultAllowedModel(name) {
-    return isLv30Model(name) || isFreeModel(name) || isGroqModel(name) || isTurboModel(name);
+    return isLv30Model(name) || isFreeModel(name) || isGroqModel(name) || isGeminiModel(name) || isTurboModel(name);
   }
   /** 一覧・ドロップダウンに出す表示名（:free は無料、groq/ は Groq と添える）
       Groq は一覧の列幅（op-choice の max-width）に収めるため接頭辞 groq/ を省いて表示する。
@@ -3536,6 +3541,8 @@ window.QF_BUILTIN_SKILLS = [
     if (isTurboModel(n)) return n + "（爆速）";
     if (isFreeModel(n)) return n + "（無料）";
     if (isGroqModel(n)) return n.slice("groq/".length) + "（Groq）";
+    /* v6.10: Gemini は接頭辞を省いて、どの会社のモデルか添える（Groq と同じ見せ方） */
+    if (isGeminiModel(n)) return n.slice("gemini/".length) + "（Gemini）";
     return n;
   }
   /** 画面に出すモデル一覧（標準 = :free と groq/ / カスタム = 全件） */
@@ -3628,8 +3635,8 @@ window.QF_BUILTIN_SKILLS = [
       // 「思考: 高」を選んでいるとき以外はモデル側の思考を切る（2026-12-14 に実測）。
       const modelId = String(model || "");
       const heavyReasoner = /^minimaxai\/minimax/i.test(modelId);
-      /* chat_template_kwargs は TokenHarbor / NIM 向けの項目。Groq は受け付けず 400 になるので送らない。 */
-      if (!isGroqModel(modelId) && !isTurboModel(modelId) && !isLv30Model(modelId) && (disableThinking || (heavyReasoner && S.thinkLevel !== "high"))) {
+      /* chat_template_kwargs は TokenHarbor / NIM 向けの項目。Groq と Gemini は受け付けず 400 になるので送らない。 */
+      if (!isGroqModel(modelId) && !isGeminiModel(modelId) && !isTurboModel(modelId) && !isLv30Model(modelId) && (disableThinking || (heavyReasoner && S.thinkLevel !== "high"))) {
         body.chat_template_kwargs = { enable_thinking: false };
       }
       // Mistral の大型モデルは推論が非常に長く、出力が終わるまで数分かかる。
@@ -3732,9 +3739,10 @@ window.QF_BUILTIN_SKILLS = [
     }
     const ordered = bases.filter(isLv30Model)
       .concat(bases.filter((n) => !isLv30Model(n) && isTurboModel(n)))
-      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && isFreeModel(n)))
-      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && isGroqModel(n)))
-      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && !isFreeModel(n) && !isGroqModel(n)));
+      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && isGeminiModel(n)))
+      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && !isGeminiModel(n) && isFreeModel(n)))
+      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && !isGeminiModel(n) && isGroqModel(n)))
+      .concat(bases.filter((n) => !isLv30Model(n) && !isTurboModel(n) && !isGeminiModel(n) && !isFreeModel(n) && !isGroqModel(n)));
     for (const n of ordered) {
       const o = document.createElement("option");
       o.value = n;
@@ -5100,7 +5108,7 @@ window.QF_BUILTIN_SKILLS = [
       const p = document.createElement("span");
       p.className = "fav-empty";
       p.textContent = favorites().length && isDefaultUrl()
-        ? "標準では無料（:free）と Groq のモデルだけを表示します"
+        ? "標準では無料（:free）・Groq・Gemini のモデルだけを表示します"
         : "まだありません（モデル一覧の ★ で登録できます）";
       box.appendChild(p);
       return;
@@ -7935,8 +7943,8 @@ window.QF_BUILTIN_SKILLS = [
       /* 標準では :free と groq/ のモデルしか出さない（上流は有料ルートも返すため、理由を添える） */
       const scope = document.createElement("span");
       scope.className = "op-scope";
-      scope.textContent = "Lv30・無料・Groq・turbo";
-      scope.title = "標準（Default API）では中継の Lv30（AI図書館 v2）・TokenHarbor の無料モデル（:free）・Groq のモデル（groq/…）・中継の爆速モデル qwenfree-turbo を表示します";
+      scope.textContent = "Lv30・無料・Groq・Gemini・turbo";
+      scope.title = "標準（Default API）では中継の Lv30（AI図書館 v2）・TokenHarbor の無料モデル（:free）・Groq のモデル（groq/…）・Gemini の無料モデル（gemini/…）・中継の爆速モデル qwenfree-turbo を表示します";
       head.appendChild(scope);
     }
     panel.appendChild(head);

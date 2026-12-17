@@ -15,6 +15,8 @@ export { RelayRoom, FeedbackBox, PairBox, RateBox };
  *
  * - 上流（OpenAI互換。2026-12-15 から TokenHarbor）へのプロキシ: GET /v1/models, POST /v1/chat/completions
  * - Groq（2026-12-15 に標準へ統合）: モデル ID の "groq/" 接頭辞で振り分け、Groq の OpenAI 互換 API へ転送
+ * - Gemini（2026-12-17 に標準へ統合）: モデル ID の "gemini/" 接頭辞で振り分け、Google AI Studio の
+ *   OpenAI 互換 API へ転送（無料枠で日本語応答を確認した 4 モデルだけを一覧に出す）
  * - Web 検索: GET /search?q=... （上流は固定。タイトル・URL・スニペットの JSON を返す）
  * - 天気: GET /weather?q=... （Open-Meteo の地名検索＋予報。API キー不要・上流固定）
  * - ニュース: GET /news?q=... （Google News RSS → NHK / Yahoo の順。上流固定）
@@ -167,6 +169,84 @@ const LV30_MAX_TOKENS_CHAT = 4096;
 /** OrcaRouter の API キー（サーバー側だけ。クライアントの Bearer は使わない） */
 function orcarouterApiKey(env: Env): string {
   return (env.ORCAROUTER_API_KEY || "").trim();
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Gemini（Google AI Studio）の無料モデル（2026-12-17・ユーザーの指示）
+ *
+ * 標準（Default API）の一覧に "gemini/" 接頭辞つきで並べ、この接頭辞が付いたモデルだけを
+ * Google AI Studio の OpenAI 互換 API へ振り分ける。上流 URL はこの定数だけ（SSRF 防止）。
+ * API キーは secret: wrangler secret put GEMINI_API_KEY（値はコード・ログ・報告に書かない）。
+ *
+ * 2026-12-17 に /v1beta/openai/models と /chat/completions を実際に叩いて確認した結果:
+ *   - 200 と日本語応答: gemini-4-hydrogen / gemini-3-flash-preview / gemini-3.5-flash-lite /
+ *     gemini-3.1-flash-lite / gemini-flash-lite-latest（gemini-3.8-flash は 503 が多く 69 秒かかる回があり、
+ *     gemini-flash-latest は 50〜78 秒・1 回は 120 秒で無応答だったため一覧から外した）
+ *   - 無料枠の上限が 0 で 429: gemini-4-neon / gemini-4-carbon
+ *   - 503（high demand が続く）: gemma-4-31b-it / gemma-4-26b-a4b-it / gemini-3.5-flash / gemini-3.6-flash
+ *   - gemini-4-argon は 404（新規利用終了・gemini-4-carbon への移行案内）
+ * ---------------------------------------------------------------------------------------------- */
+const GEMINI_UPSTREAM_BASE = "https://generativelanguage.googleapis.com/v1beta/openai";
+/** Gemini 由来のモデル ID に付ける接頭辞（中継が Google へ振り分ける目印。TokenHarbor の ID と衝突させない） */
+const GEMINI_MODEL_PREFIX = "gemini/";
+/** 一覧に出す無料モデル（実測で日本語応答が安定したものだけ）。この並びで上から表示される */
+const GEMINI_MODELS: { id: string; description: string }[] = [
+  {
+    id: "gemini-4-hydrogen",
+    description: "Gemini 4 系の主力モデル（思考つき・長めの考察やコード向き）",
+  },
+  {
+    id: "gemini-3-flash-preview",
+    description: "思考つきのバランス型（数秒で返る・日常会話から実装まで）",
+  },
+  {
+    id: "gemini-3.5-flash-lite",
+    description: "最新の軽量モデル（1 秒台で返る・短い質問向き）",
+  },
+  {
+    id: "gemini-3.1-flash-lite",
+    description: "安定版の軽量モデル（1 秒台で返る・短い質問向き）",
+  },
+];
+/**
+ * Gemini の思考モデルは思考トークンも max_tokens の枠を食う。
+ * 実測: max_tokens 200 では content が空のまま finish_reason=length（total 243）。
+ * 小さい上限でも本文が残るよう下限を設ける。
+ */
+const GEMINI_MIN_MAX_TOKENS = 2048;
+/** Gemini の API キー（サーバー側だけ。クライアントの Bearer は使わない） */
+function geminiApiKey(env: Env): string {
+  return (env.GEMINI_API_KEY || "").trim();
+}
+
+/** "gemini/" の後ろを Gemini のモデル ID にする（念のため "models/" も落とす） */
+function geminiModelId(model: string): string {
+  return model.slice(GEMINI_MODEL_PREFIX.length).replace(/^models\//, "");
+}
+
+/** この鍵で使ってよい（＝一覧に出している）Gemini モデルか */
+function isKnownGeminiModel(id: string): boolean {
+  return GEMINI_MODELS.some((m) => m.id === id);
+}
+
+/**
+ * Gemini へ送るボディを整える。
+ * - chat_template_kwargs は TokenHarbor / NIM 向け。Google は 400（Unknown name）で弾くので外す。
+ * - reasoning_effort は low / medium / high だけ。none / minimal は 400（invalid argument）なので low に寄せる。
+ * - max_tokens が小さいと思考だけで枠を使い切り本文が空になるので下限まで上げる。
+ */
+function prepareGeminiPayload(body: Record<string, unknown>, model: string): Record<string, unknown> {
+  const payload: Record<string, unknown> = { ...body, model };
+  delete payload.chat_template_kwargs;
+  if ("reasoning_effort" in payload) {
+    const raw = String(payload.reasoning_effort == null ? "" : payload.reasoning_effort).toLowerCase();
+    payload.reasoning_effort = raw === "low" || raw === "medium" || raw === "high" ? raw : "low";
+  }
+  const max = Number(payload.max_tokens);
+  if (Number.isFinite(max) && max > 0 && max < GEMINI_MIN_MAX_TOKENS) {
+    payload.max_tokens = GEMINI_MIN_MAX_TOKENS;
+  }
+  return payload;
 }
 
 /** proto-type の接頭辞を落としたモデル ID */
@@ -434,6 +514,8 @@ interface Env {
   GROQ_API_KEY?: string;
   /** Lv30 の上流 OrcaRouter の API キー（wrangler secret put ORCAROUTER_API_KEY） */
   ORCAROUTER_API_KEY?: string;
+  /** Gemini の無料モデル用の API キー（Google AI Studio。wrangler secret put GEMINI_API_KEY） */
+  GEMINI_API_KEY?: string;
   /** v6.7: GET /feedback/list を開ける管理者トークン（wrangler secret） */
   FEEDBACK_ADMIN_TOKEN?: string;
 }
@@ -736,6 +818,22 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
     }
   }
 
+  /* Gemini（Google AI Studio）の無料モデルは "gemini/" 接頭辞で返す（チャット時の振り分けに使う）。
+     上流の一覧（73 件）には画像・音声・embedding・利用終了モデルも混ざるので、実測で日本語応答が
+     安定した 4 件だけを載せる。キーが未設定のときは一覧に出さない。 */
+  if (geminiApiKey(env)) {
+    for (const m of GEMINI_MODELS) {
+      models.push({
+        id: GEMINI_MODEL_PREFIX + m.id,
+        object: "model",
+        owned_by: "google",
+        provider: "gemini",
+        upstream_id: m.id,
+        description: m.description,
+      });
+    }
+  }
+
   if (!models.length) {
     /* どちらからも取れなかったときだけエラー。TokenHarbor（主）のエラーを優先して返す。 */
     const failure = [token, groq].find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
@@ -802,11 +900,21 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     });
   }
 
-  /* "groq/" で始まるモデルは Groq へ、それ以外は TokenHarbor（UPSTREAM_BASE）へ転送する。 */
+  /* "groq/" で始まるモデルは Groq へ、"gemini/" で始まるモデルは Google AI Studio へ、
+     それ以外は TokenHarbor（UPSTREAM_BASE）へ転送する。 */
   const isGroq = body.model.startsWith(GROQ_MODEL_PREFIX);
-  const targetModel = isGroq ? body.model.slice(GROQ_MODEL_PREFIX.length) : body.model;
+  const isGemini = body.model.startsWith(GEMINI_MODEL_PREFIX);
+  const targetModel = isGroq
+    ? body.model.slice(GROQ_MODEL_PREFIX.length)
+    : isGemini
+      ? geminiModelId(body.model)
+      : body.model;
   if (!targetModel || (isGroq && !GROQ_MODEL_ID_PATTERN.test(targetModel))) {
     return errorJson(400, "モデル名が正しくありません。", cors);
+  }
+
+  if (isGemini) {
+    return await handleGeminiChat(request, env, cors, body as Record<string, unknown>, targetModel);
   }
 
   const auth = isGroq
@@ -870,6 +978,67 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
 
   // SSE ストリーミングをそのまま透過
   return relayUpstream(upstream, cors);
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * POST /v1/chat/completions — model が "gemini/…" のときの処理
+ * ---------------------------------------------------------------------------------------------- */
+
+/**
+ * Google AI Studio の OpenAI 互換 API へ送る。
+ * - キーはサーバーの GEMINI_API_KEY だけを使う（クライアントの Bearer は TokenHarbor 用なので渡さない）。
+ * - 送れるモデルは一覧に出している 4 件に限る（サーバーのキーで有料の大型モデルを呼ばせないため）。
+ * - パラメータは prepareGeminiPayload で Google 向けに整える（chat_template_kwargs 削除・
+ *   reasoning_effort の正規化・max_tokens の下限）。
+ */
+async function handleGeminiChat(
+  request: Request,
+  env: Env,
+  cors: Record<string, string>,
+  body: Record<string, unknown>,
+  modelId: string,
+): Promise<Response> {
+  const key = geminiApiKey(env);
+  if (!key) return errorJson(503, "サーバーの Gemini キー（GEMINI_API_KEY）が未設定です。", cors);
+  if (!isKnownGeminiModel(modelId)) {
+    return errorJson(
+      400,
+      "その Gemini モデルはこの接続では選べません（一覧の gemini/ モデルから選んでください）。",
+      cors,
+    );
+  }
+
+  const accept = request.headers.get("Accept") || "text/event-stream";
+  const payload = prepareGeminiPayload(body, modelId);
+  const attempt = await postChatWithRetry(GEMINI_UPSTREAM_BASE, "Bearer " + key, payload, accept);
+  const upstream = attempt.res;
+  const extra = Object.assign({ "X-QwenFree-Gemini": modelId }, cors);
+
+  if (!upstream.ok) {
+    const detail = attempt.detail || (await upstreamDetail(upstream));
+    /* 無料枠は 1 分あたりの回数・トークン量の上限が低く、しばらく待つと回復する。 */
+    if (upstream.status === 429) {
+      return errorJson(
+        429,
+        "Gemini の無料枠の上限に達しました（1 分あたりの回数・トークン量）。少し待つと回復します。" +
+          (detail ? " " + detail : ""),
+        Object.assign({ "Retry-After": "30" }, extra),
+      );
+    }
+    if (upstream.status === 400 || upstream.status === 404) {
+      return errorJson(
+        upstream.status,
+        "Gemini がこのリクエストを受け付けませんでした（モデルが利用できないか、内容が長すぎる可能性があります）。" +
+          (detail ? " " + detail : ""),
+        extra,
+      );
+    }
+    const status = upstream.status >= 500 ? 502 : upstream.status;
+    return errorJson(status, "Gemini の API がエラーを返しました。" + (detail ? " " + detail : ""), extra);
+  }
+
+  // SSE ストリーミングをそのまま透過
+  return relayUpstream(upstream, cors, { "X-QwenFree-Gemini": modelId });
 }
 
 /* ------------------------------------------------------------------------------------------------

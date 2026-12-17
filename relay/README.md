@@ -1,6 +1,6 @@
 # qwenfree-relay
 
-QwenFree 用の中継 Worker。OpenAI 互換の上流（2026-12-15 から TokenHarbor＋Groq）へのプロキシと、
+QwenFree 用の中継 Worker。OpenAI 互換の上流（2026-12-15 から TokenHarbor＋Groq、2026-12-17 に Gemini を追加）へのプロキシと、
 QwenFree のマルチユーザー部屋 API（Durable Object）を提供する。
 
 - 公開URL: <https://qwenfree-relay.natlium0000.workers.dev>
@@ -10,8 +10,8 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 
 | メソッド | パス | 内容 |
 | --- | --- | --- |
-| GET | `/v1/models` | TokenHarbor `<UPSTREAM_BASE>/models`（既定 `https://tokenharbor.ai/v1/models`）と Groq `https://api.groq.com/openai/v1/models` の一覧を統合して返す（`Promise.allSettled`。Groq はチャット可能なモデルだけを `groq/<ID>` で付加） |
-| POST | `/v1/chat/completions` | `model` が `Lv30` なら図書館 v2 処理（後述）、`qwenfree-turbo` なら turbo 処理、`groq/` で始まる場合は Groq へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
+| GET | `/v1/models` | TokenHarbor `<UPSTREAM_BASE>/models`（既定 `https://tokenharbor.ai/v1/models`）と Groq `https://api.groq.com/openai/v1/models` の一覧を統合して返す（`Promise.allSettled`。Groq はチャット可能なモデルだけを `groq/<ID>` で付加）。`GEMINI_API_KEY` があれば Gemini の無料 4 モデルを `gemini/<ID>` で付加 |
+| POST | `/v1/chat/completions` | `model` が `Lv30` なら図書館 v2 処理（後述）、`qwenfree-turbo` なら turbo 処理、`groq/` で始まる場合は Groq へ、`gemini/` で始まる場合は Google AI Studio へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
 | GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
 | GET | `/weather?q=地名` | 天気（Open-Meteo 固定上流）。`{ query, place, current, hourly, daily }`。見つからないときは 404 |
 | GET | `/news?q=検索語` | ニュース見出し。`{ query, source, count, matched, items: [{ title, url, source, published }] }` |
@@ -25,6 +25,29 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | GET | `/feedback/list?limit=N` | **管理者専用**。`Authorization: Bearer <FEEDBACK_ADMIN_TOKEN>` の一致だけで許可（Origin 不要・CORS なし）。新しい順に `{ ok, count, limit, items: [{ id, at, kind, body, country, context }] }`。未設定・不一致は 401 |
 | POST | `/pair/create` | 設定ペアリングの預かり。`{ idHash, iv, ciphertext }` → `{ ok, expiresAt, expiresIn }`（Durable Object `PairBox`。暗号文 40KB まで）。平文の `settings` / `memories` / `code` は **400 で拒否** |
 | POST | `/pair/claim` | 暗号文の引き換え。`{ idHash }` → `{ ok, iv, ciphertext, expiresAt }`。**1 回だけ**・期限 5 分。`404`（見つからない/使用済み）/ `410`（期限切れ）/ `429`（ロック） |
+
+## v6.10 の変更（2026-12-17）— Gemini（Google AI Studio）の無料モデルを標準に統合
+
+- 上流に Google AI Studio（`https://generativelanguage.googleapis.com/v1beta/openai`）を追加。URL は定数
+  `GEMINI_UPSTREAM_BASE` に固定（SSRF 防止）。キーは `wrangler secret put GEMINI_API_KEY`。
+- 一覧に出すのは **2026-12-17 に実際に 200 と日本語応答を確認した無料 4 モデルだけ**（`gemini/<ID>` で返し、
+  `provider: "gemini"` / `upstream_id` / `description` を添える）。
+  - `gemini/gemini-4-hydrogen` … 思考つきの主力（3〜23 秒）
+  - `gemini/gemini-3-flash-preview` … 思考つきのバランス型（4〜5 秒）
+  - `gemini/gemini-3.5-flash-lite` … 最新の軽量（1 秒台）
+  - `gemini/gemini-3.1-flash-lite` … 安定版の軽量（1 秒台）
+  - 一覧から外したもの: `gemini-4-neon` / `gemini-4-carbon`（無料枠の上限が 0 で 429）、
+    `gemma-4-31b-it` / `gemma-4-26b-a4b-it` / `gemini-3.5-flash` / `gemini-3.6-flash`（503 が続く）、
+    `gemini-3.8-flash`（503 が多く 1 回 69 秒）、`gemini-flash-latest`（50〜78 秒・1 回 120 秒で無応答）、
+    `gemini-4-argon`（404・新規利用終了）。
+- チャット時は `gemini/`（と念のため `models/`）を外した ID で Google へ転送。**使えるのは一覧の 4 件だけ**に
+  制限する（サーバーのキーで有料の大型モデルを呼ばせないため）。キーはサーバーの `GEMINI_API_KEY` だけで、
+  クライアントの Bearer（TokenHarbor 用）は渡さない。
+- パラメータの調整（実測した 400 の回避）: `chat_template_kwargs` は `Unknown name` で 400 になるので削除、
+  `reasoning_effort` は `low` / `medium` / `high` のみ受け付け `none` は 400 なので `low` に寄せる、
+  `max_tokens` が 2048 未満だと思考だけで枠を使い切り本文が空（実測: 200 で content 空・`finish_reason=length`）
+  になるため下限 2048 を設ける。ストリーミング（SSE）はそのまま透過する。
+- 429 は「無料枠の上限に達しました（1 分あたりの回数・トークン量）」と日本語で返し、`Retry-After: 30` を添える。
 
 ## v6.9 の変更（2026-12-17）— 仮想モデル `Lv30`
 

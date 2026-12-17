@@ -14,7 +14,7 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 | パス | 中身 | デプロイ |
 | --- | --- | --- |
 | `web/` | **最新 v6.10 の Web アプリ本体**（`public/` の HTML/CSS/JS ＋ `src/index.ts` ＋ `wrangler.jsonc`。最小4本のスキルは `public/skills.js`） | Worker `room-chat` |
-| `relay/` | **最新の中継 Worker**（OpenAI 互換の上流（TokenHarbor＋Groq）へのプロキシ＋`/search`＋**`/read-url`**＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / **`readurl.ts`** / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
+| `relay/` | **最新の中継 Worker**（OpenAI 互換の上流（TokenHarbor＋Groq＋Gemini）へのプロキシ＋`/search`＋**`/read-url`**＋部屋API＋`/feedback`＋`/pair/*`。`src/index.ts` / `room.ts` / `search.ts` / **`readurl.ts`** / `weather.ts` / `news.ts` / `feedback.ts` / `pair.ts` / `rate.ts`） | Worker `qwenfree-relay` |
 | `android/` | Android WebView アプリ（v6.10 / aapt2 + javac + d8 + apksigner でローカルビルド） | ローカルビルド（`.github/workflows/android-apk.yml` 同梱） |
 | `index.html` | v6.10 の単一HTML（`web/public` を 1 枚にまとめたもの。Android の予備アセット。生成は `tools/build-single.mjs`） | — |
 
@@ -50,6 +50,10 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 - **「採用」**を押すと、その回答だけが通常の回答として**会話履歴に確定**する（他のカードは片付く）。
   次のターンは採用した回答の続きになり、`[[memory: …]]` も採用した1本からだけ拾う。
 - 比較は1対1の会話用（部屋ではトグルを隠し、従来どおり選択中の1モデルで答える）。
+- **Gemini（Google AI Studio）の無料モデルを標準に追加**（同日）。中継が `gemini/` 接頭辞で Google へ振り分け、
+  モデル一覧（設定・コンポーザー）と比較パネルに **`gemini-4-hydrogen` / `gemini-3-flash-preview` /
+  `gemini-3.5-flash-lite` / `gemini-3.1-flash-lite`** の4件が「（Gemini）」付きで並ぶ。
+  既存の `Lv30`・`qwenfree-turbo`・`:free`・`groq/` はそのまま。
 - `APP_VERSION = "6.10"`、Android `versionCode 60` / `versionName "6.10"`（署名鍵は `CN=QwenFree Local` のまま）。
 
 ## v6.9 のポイント（2026-12-16）— カテゴリ別メモリ（棚分けルーティング）＋ DeepSeek 自己選別の最小4スキル
