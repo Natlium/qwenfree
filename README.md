@@ -110,7 +110,7 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   このため Lv30 では「最適なパフォーマンス」のコアテンプレート・最適化指示・`[REQUEST - DYNAMIC]` 整形を重ねない。
 - **パラメータ**: コード生成は `reasoning_effort: "medium"`・`max_tokens` 32,768（ベンチと同じ条件）、
   日常会話は `reasoning_effort: "low"`・4,096。応答ヘッダー `X-QwenFree-Lv30` / `X-QwenFree-Lv30-Shelf` に振り分けを残す。
-- **実測（2026-12-17・本番）**: 日常会話 約6秒（100字・見出しなし）、UI生成 31〜39秒、ゲーム生成 54〜59秒。
+- **実測（2026-12-17・本番）**: 日常会話 約2秒（低effort・100字前後の自然な口調）、UI生成 31〜39秒、ゲーム生成 53〜59秒。
   page の JS 例外 0・CSP 違反 0（途中描画の SVG 警告と、起動挨拶の TokenHarbor 429 は Lv30 と無関係）。
 
 ## v6.8 のポイント（2026-12-16）— `proto-type` モデル（厳選6本のスキル）・`/read-url`・`optPerf` の誤爆修正
