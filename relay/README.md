@@ -49,6 +49,27 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
   になるため下限 2048 を設ける。ストリーミング（SSE）はそのまま透過する。
 - 429 は「無料枠の上限に達しました（1 分あたりの回数・トークン量）」と日本語で返し、`Retry-After: 30` を添える。
 
+## v6.10 の変更（2026-12-17）— 429 / 402 の自動一時停止（クールダウン）と自動逃がし
+
+- **クールダウン**: 上流が 429 / 402 を返したら、`Retry-After`（秒数 or HTTP 日付）→ エラー文の
+  `try again in 5.5s` / `1h2m30s` / `30秒後` → 既定値（429 は 60 秒・402 は 30 分）の順で回復までの秒数を決め、
+  **プロバイダ＋上流モデル単位**（`tokenharbor:<ID>` / `groq:<ID>` / `gemini:<ID>` / `orcarouter:<ID>`）で
+  メモリに覚える。下限 5 秒・上限 24 時間。期限は延びる方向にだけ更新する（短い再試行で長い停止を消さない）。
+  メモリは isolate ごとなので、端末側（`localStorage`）にも同じ期限を持たせて表示と自動選択を支える。
+- **自動逃がし**: `qwenfree-turbo` / `auto` / `Lv30` / 通常モデルのどれでも、主モデルが停止中なら上流を叩かず、
+  生きている実用モデルへ順に逃がして回答する。優先順は
+  **Groq `openai/gpt-oss-120b` → `gemini/gemini-3.5-flash-lite` → `gemini/gemini-4-hydrogen` →
+  `gemini/gemini-3-flash-preview` → `gemini/gemini-3.1-flash-lite` → TokenHarbor `deepseek-v4.1-flash:free` →
+  OrcaRouter**（主モデルと同じルート・停止中・キー未設定のものは除く。1 リクエストで最大 3 候補）。
+  Lv30 は図書館 v2 の層、turbo は骨格ルールを付けたまま逃がす。画像つきの入力は gpt-oss が受け付けないので
+  Groq を候補から外す。逃がし先の 4xx は「そのモデルが受け付けない」だけなので次の候補へ進む。
+- **レスポンス**: 逃がしたときは `X-QwenFree-Fallback-Model`（答えたモデル）と `X-QwenFree-Fallback-From`
+  （要求されたモデル）、停止したモデルは `X-QwenFree-Paused: <ID>|<429\|402>|<残り秒>,…` を返す。
+  `GET /v1/models` は停止中のモデルに `cooldown_until`（ISO）/ `cooldown_reason` / `cooldown_seconds_left` /
+  `cooldown_status` を付ける。`qwenfree-turbo` は gpt-oss-120b と 20b の両方が止まっているときだけ停止扱い。
+- **CORS**: ブラウザから読めるよう `Access-Control-Expose-Headers` に上記のヘッダーと `Retry-After` を追加。
+  中継自身の回数制限（IP 単位）の 429 には `X-QwenFree-Limit: relay` を付け、モデルの停止と区別する。
+
 ## v6.9 の変更（2026-12-17）— 仮想モデル `Lv30`
 
 2026-12-17 の AI図書館 v2（`library/`・`work/library-bench/report.md`）を中継に凝縮して持つ仮想モデル。

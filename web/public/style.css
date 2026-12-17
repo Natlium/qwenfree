@@ -357,6 +357,14 @@ header .logo .free { color: #93a5e8; }
 .cmp-btn:disabled:hover { background: #1c1c1c; }
 .cmp-btn.adopt:disabled:hover { background: #182136; }
 .adopt-note { margin-top: 4px; font-size: 11px; color: #8a8a8a; }
+/* v6.10: 429/402 で自動逃がししたときの小さな注記（回答の本文の下に添える） */
+.fallback-note {
+  margin-top: 8px; padding-top: 6px; border-top: 1px solid #1f1f1f;
+  font-size: 11.5px; line-height: 1.5; color: #8a8a8a;
+}
+/* v6.10: 429/402 で停止中のモデル（一覧・比較パネル） */
+.op-choice.cooling { color: #7f7f7f; }
+.op-choice.cooling:hover { color: #b5b5b5; }
 .cmp-body .artifact-frame { height: 320px; }
 /* 音声: 36px の完全な円形＋マイク線画。送信ボタンのすぐ左隣に並ぶ */
 #voice-btn {

@@ -532,6 +532,20 @@ function corsHeaders(origin: string): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": origin,
     "Vary": "Origin",
+    /* v6.10: レート制限の期限と自動逃がしの結果はブラウザから読めないと使えない（CORS の既定では
+       公開されない独自ヘッダー）。ここで明示的に公開する。 */
+    "Access-Control-Expose-Headers": [
+      "Retry-After",
+      "X-QwenFree-Fallback-Model",
+      "X-QwenFree-Fallback-From",
+      "X-QwenFree-Paused",
+      "X-QwenFree-Served-Provider",
+      "X-QwenFree-Turbo",
+      "X-QwenFree-Gemini",
+      "X-QwenFree-Lv30",
+      "X-QwenFree-Lv30-Shelf",
+      "X-QwenFree-Limit",
+    ].join(", "),
   };
 }
 
@@ -628,9 +642,14 @@ async function checkRate(
   };
 }
 
-/** 429 の応答（Retry-After 付き） */
+/** 429 の応答（Retry-After 付き）。中継自身の回数制限には X-QwenFree-Limit: relay を付け、
+    フロントが「モデルの停止」と取り違えないようにする。 */
 function tooMany(message: string, retryAfter: number, cors: Record<string, string>): Response {
-  return errorJson(429, message, Object.assign({ "Retry-After": String(retryAfter) }, cors));
+  return errorJson(
+    429,
+    message,
+    Object.assign({ "Retry-After": String(retryAfter), "X-QwenFree-Limit": "relay" }, cors),
+  );
 }
 
 class HttpError extends Error {
@@ -785,6 +804,465 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
+/* ------------------------------------------------------------------------------------------------
+ * 429 / 402 の自動一時停止（クールダウン）と自動逃がし（v6.10・2026-12-17・ユーザーの承認済み）
+ *
+ * 1) 上流が 429 / 402 を返したら、Retry-After かエラー文から回復までの秒数を出して、
+ *    プロバイダ＋モデル単位でメモリに覚える（isolate が替わると消えるが、端末側も localStorage に
+ *    同じ期限を持つので、一覧の「一時停止中」表示と自動選択はエッジ再起動に左右されない）。
+ * 2) 停止中のモデルへ来たリクエスト（qwenfree-turbo / auto / Lv30 / 通常モデル）は、生きている
+ *    実用モデルへ自動で逃がして回答する。逃がした先は X-QwenFree-Fallback-Model と
+ *    X-QwenFree-Fallback-From、停止したモデルは X-QwenFree-Paused で返す。
+ * 3) GET /v1/models は停止中のモデルに cooldown_until / cooldown_reason / cooldown_seconds_left を付ける。
+ * ---------------------------------------------------------------------------------------------- */
+
+type ChatProvider = "tokenharbor" | "groq" | "gemini" | "orcarouter";
+
+interface ChatRoute {
+  provider: ChatProvider;
+  /** 上流へ送るモデル ID */
+  upstreamId: string;
+  /** フロントとレスポンスヘッダーで見せるモデル ID（gemini/…・groq/…・Lv30 など） */
+  modelId: string;
+}
+
+interface CooldownEntry {
+  /** 回復予定（epoch ms）。過ぎたらまた使ってよい */
+  until: number;
+  /** 429 / 402 */
+  status: number;
+  /** 画面に出す短い理由（上流の生文・キーは入れない） */
+  reason: string;
+}
+
+/** プロバイダ＋モデル単位のクールダウン（この isolate のメモリ） */
+const cooldowns = new Map<string, CooldownEntry>();
+const COOLDOWN_MAX_ROWS = 500;
+const COOLDOWN_MIN_SECONDS = 5;
+/** 上流が返した期限が長すぎるときの上限（24 時間） */
+const COOLDOWN_MAX_SECONDS = 24 * 60 * 60;
+const COOLDOWN_429_DEFAULT_SECONDS = 60;
+const COOLDOWN_402_DEFAULT_SECONDS = 30 * 60;
+/** 自動逃がしで試す候補の上限（主モデルのほかに最大 3 つ） */
+const FAILOVER_MAX_ATTEMPTS = 3;
+/** 仮想モデル auto（フロントは通常 auto を実モデルに解決してから送るが、来ても受け付ける） */
+const AUTO_MODEL_ID = "auto";
+
+function tokenharborRoute(id: string): ChatRoute {
+  return { provider: "tokenharbor", upstreamId: id, modelId: id };
+}
+function groqRoute(id: string): ChatRoute {
+  return { provider: "groq", upstreamId: id, modelId: GROQ_MODEL_PREFIX + id };
+}
+function geminiRoute(id: string): ChatRoute {
+  return { provider: "gemini", upstreamId: id, modelId: GEMINI_MODEL_PREFIX + id };
+}
+function orcarouterRoute(modelId = LV30_MODEL): ChatRoute {
+  return { provider: "orcarouter", upstreamId: ORCAROUTER_MODEL, modelId };
+}
+function routeKey(route: ChatRoute): string {
+  return route.provider + ":" + route.upstreamId;
+}
+function routeBase(env: Env, route: ChatRoute): string {
+  if (route.provider === "groq") return GROQ_UPSTREAM_BASE;
+  if (route.provider === "gemini") return GEMINI_UPSTREAM_BASE;
+  if (route.provider === "orcarouter") return ORCAROUTER_UPSTREAM_BASE;
+  return upstreamBase(env);
+}
+
+/** そのプロバイダへ送る Authorization（サーバーのキーを優先。無ければ空文字 = 使えない） */
+function routeAuth(request: Request, env: Env, route: ChatRoute): string {
+  if (route.provider === "groq") return groqAuthorization(request, env);
+  if (route.provider === "gemini") {
+    const key = geminiApiKey(env);
+    return key ? "Bearer " + key : "";
+  }
+  if (route.provider === "orcarouter") {
+    const key = orcarouterApiKey(env);
+    return key ? "Bearer " + key : "";
+  }
+  return clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
+}
+
+/** "gemini/…" "groq/…" それ以外（TokenHarbor）から、送り先のルートを決める */
+function resolveChatRoute(model: string): ChatRoute | null {
+  const m = String(model || "");
+  if (m.startsWith(GROQ_MODEL_PREFIX)) {
+    const id = m.slice(GROQ_MODEL_PREFIX.length);
+    return GROQ_MODEL_ID_PATTERN.test(id) ? groqRoute(id) : null;
+  }
+  if (m.startsWith(GEMINI_MODEL_PREFIX)) {
+    const id = geminiModelId(m);
+    return isKnownGeminiModel(id) ? geminiRoute(id) : null;
+  }
+  if (!/^[A-Za-z0-9._:/@+-]{1,120}$/.test(m)) return null;
+  return tokenharborRoute(m);
+}
+
+/** Retry-After（秒数 or HTTP 日付）を秒にする。無ければ 0 */
+function retryAfterSeconds(headers: Headers): number {
+  const raw = (headers.get("retry-after") || "").trim();
+  if (!raw) return 0;
+  const n = Number(raw);
+  if (Number.isFinite(n) && n > 0) return Math.ceil(n);
+  const at = Date.parse(raw);
+  if (Number.isFinite(at)) return Math.max(1, Math.ceil((at - Date.now()) / 1000));
+  return 0;
+}
+
+/** エラー文の「try again in 5.5s」「1h2m30s」「30秒後」などから秒を読む（読めなければ 0） */
+function detailCooldownSeconds(detail: string): number {
+  const text = String(detail || "");
+  if (!/retry|try again|wait|reset|quota|exceed|limit|上限|後で|後/i.test(text)) return 0;
+  const en = /(?:(\d{1,3})\s*h(?:ours?)?)?\s*(?:(\d{1,3})\s*m(?:in(?:utes?)?)?)?\s*(\d{1,5}(?:\.\d+)?)\s*s(?:ec(?:onds?)?)?/i.exec(text);
+  if (en && (en[1] || en[2] || en[3])) {
+    return (Number(en[1] || 0) * 3600) + (Number(en[2] || 0) * 60) + Number(en[3] || 0);
+  }
+  const ja = /(?:(\d{1,3})\s*時間)?\s*(?:(\d{1,3})\s*分)?\s*(\d{1,5})\s*秒/.exec(text);
+  if (ja) return (Number(ja[1] || 0) * 3600) + (Number(ja[2] || 0) * 60) + Number(ja[3]);
+  return 0;
+}
+
+/** 429 / 402 のクールダウン秒数（Retry-After → エラー文 → 既定値） */
+function cooldownSecondsFor(status: number, headers: Headers | null, detail: string): number {
+  const fromHeader = headers ? retryAfterSeconds(headers) : 0;
+  if (fromHeader > 0) return Math.min(COOLDOWN_MAX_SECONDS, Math.max(COOLDOWN_MIN_SECONDS, fromHeader));
+  const fromDetail = detailCooldownSeconds(detail);
+  if (fromDetail > 0) return Math.min(COOLDOWN_MAX_SECONDS, Math.max(COOLDOWN_MIN_SECONDS, fromDetail));
+  return status === 402 ? COOLDOWN_402_DEFAULT_SECONDS : COOLDOWN_429_DEFAULT_SECONDS;
+}
+
+function cooldownReasonText(status: number): string {
+  return status === 402 ? "残高・プランの上限（402）" : "利用上限（429）";
+}
+
+/** いま停止中ならその記録、動いていれば null（期限切れはここで捨てる） */
+function activeCooldown(route: ChatRoute): CooldownEntry | null {
+  const key = routeKey(route);
+  const entry = cooldowns.get(key);
+  if (!entry) return null;
+  if (entry.until <= Date.now()) {
+    cooldowns.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+/** 429 / 402 を覚える（期限が延びる方向にだけ更新する） */
+function markCooldown(route: ChatRoute, status: number, seconds: number, _detail: string): CooldownEntry {
+  const entry: CooldownEntry = {
+    until: Date.now() + Math.max(COOLDOWN_MIN_SECONDS, seconds) * 1000,
+    status,
+    reason: cooldownReasonText(status),
+  };
+  const key = routeKey(route);
+  const prev = cooldowns.get(key);
+  if (prev && prev.until > entry.until) return prev;
+  cooldowns.set(key, entry);
+  if (cooldowns.size > COOLDOWN_MAX_ROWS) {
+    const now = Date.now();
+    for (const [k, v] of cooldowns) if (v.until <= now) cooldowns.delete(k);
+    if (cooldowns.size > COOLDOWN_MAX_ROWS) {
+      const oldest = [...cooldowns.entries()].sort((a, b) => a[1].until - b[1].until)[0];
+      if (oldest) cooldowns.delete(oldest[0]);
+    }
+  }
+  return entry;
+}
+
+/** 成功したら停止の記録を消す */
+function clearCooldown(route: ChatRoute): void {
+  cooldowns.delete(routeKey(route));
+}
+
+/** /v1/models の 1 件に付ける停止の注記（停止していなければ空） */
+function cooldownFields(route: ChatRoute): Record<string, unknown> {
+  const entry = activeCooldown(route);
+  if (!entry) return {};
+  return {
+    cooldown_until: new Date(entry.until).toISOString(),
+    cooldown_reason: entry.reason,
+    cooldown_seconds_left: Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)),
+    cooldown_status: entry.status,
+  };
+}
+
+/**
+ * qwenfree-turbo の停止の注記。turbo は入力の軽さで gpt-oss-120b / 20b を使い分けるので、
+ * 片方だけ止まっていても turbo は動く（両方止まっているときだけ「一時停止中」にする）。
+ */
+function turboCooldownFields(): Record<string, unknown> {
+  const heavy = activeCooldown(groqRoute(TURBO_GROQ_MODEL));
+  const light = activeCooldown(groqRoute(TURBO_GROQ_LIGHT_MODEL));
+  if (!heavy || !light) return {};
+  return cooldownFields(groqRoute(TURBO_GROQ_MODEL));
+}
+
+/**
+ * 自動逃がしの優先順位（主モデルは除く）。
+ * 実用モデルだけを並べる: Groq の爆速 → Gemini の軽量・主力 → Gemini の予備 → TokenHarbor の無料 → Lv30 の上流。
+ * qwenfree-turbo / Lv30 自身は層を持つ仮想モデルなので候補に入れない（無限の入れ子を避ける）。
+ */
+function fallbackChain(request: Request, env: Env, primary: ChatRoute | null): ChatRoute[] {
+  const order: ChatRoute[] = [
+    groqRoute(TURBO_GROQ_MODEL),
+    geminiRoute("gemini-3.5-flash-lite"),
+    geminiRoute("gemini-4-hydrogen"),
+    geminiRoute("gemini-3-flash-preview"),
+    geminiRoute("gemini-3.1-flash-lite"),
+    tokenharborRoute(TURBO_FALLBACK_MODEL),
+    orcarouterRoute(ORCAROUTER_MODEL),
+  ];
+  const out: ChatRoute[] = [];
+  for (const route of order) {
+    if (primary && routeKey(route) === routeKey(primary)) continue;
+    if (out.some((r) => routeKey(r) === routeKey(route))) continue;
+    if (activeCooldown(route)) continue;
+    if (!routeAuth(request, env, route)) continue;
+    out.push(route);
+  }
+  return out;
+}
+
+/** auto の主モデル（生きている実用モデルの先頭。無ければ null） */
+function autoPrimaryRoute(request: Request, env: Env): ChatRoute | null {
+  const order: ChatRoute[] = [
+    tokenharborRoute("deepseek-v4.1-flash:free"),
+    geminiRoute("gemini-3.5-flash-lite"),
+    geminiRoute("gemini-3-flash-preview"),
+    groqRoute(TURBO_GROQ_MODEL),
+    orcarouterRoute(ORCAROUTER_MODEL),
+  ];
+  for (const route of order) {
+    if (activeCooldown(route)) continue;
+    if (!routeAuth(request, env, route)) continue;
+    return route;
+  }
+  return null;
+}
+
+interface ForwardResult {
+  res: Response;
+  detail: string;
+}
+
+/**
+ * 1 つのルートへ /chat/completions を送る（プロバイダごとのパラメータ調整もここで行う）。
+ * 失敗した応答の本文はここで読み切って detail にし、ストリームは閉じる。
+ * 送れるキーが無ければ null。
+ */
+async function forwardChat(
+  request: Request,
+  env: Env,
+  route: ChatRoute,
+  body: Record<string, unknown>,
+  accept: string,
+  opts: { messages?: unknown[]; timeoutMs?: number; reasoningEffort?: string; maxTokensCap?: number } = {},
+): Promise<ForwardResult | null> {
+  const auth = routeAuth(request, env, route);
+  if (!auth) return null;
+  let payload: Record<string, unknown> = { ...body, model: route.upstreamId };
+  if (opts.messages) payload.messages = opts.messages;
+  if (route.provider === "groq" || route.provider === "orcarouter") delete payload.chat_template_kwargs;
+  if (route.provider === "gemini") payload = prepareGeminiPayload(payload, route.upstreamId);
+  if (route.provider === "orcarouter") {
+    const effort = opts.reasoningEffort || String(payload.reasoning_effort || "low");
+    payload.reasoning_effort = effort === "medium" || effort === "high" ? effort : "low";
+    const requested = Number(payload.max_tokens) || 0;
+    const cap = Number(opts.maxTokensCap) || 0;
+    if (cap > 0) payload.max_tokens = requested > 0 ? Math.min(requested, cap) : cap;
+  }
+  const attempt = await postChatWithRetry(
+    routeBase(env, route),
+    auth,
+    payload,
+    accept,
+    Number(opts.timeoutMs) || 0,
+  );
+  let detail = attempt.detail;
+  if (!attempt.res.ok) {
+    if (!detail) detail = await upstreamDetail(attempt.res);
+    try {
+      await attempt.res.body?.cancel();
+    } catch {
+      /* 本文は捨てるだけ */
+    }
+  }
+  return { res: attempt.res, detail };
+}
+
+/** 停止したモデルをヘッダー用の 1 行にする（model|status|残り秒 をカンマ区切り） */
+function pausedHeaderValue(list: { route: ChatRoute; entry: CooldownEntry }[]): string {
+  const now = Date.now();
+  return list
+    .map(({ route, entry }) => route.modelId + "|" + entry.status + "|" + Math.max(1, Math.ceil((entry.until - now) / 1000)))
+    .filter((v) => v.length > 0 && !/[,\n]/.test(v))
+    .join(",");
+}
+
+interface FailoverState {
+  res: Response | null;
+  served: ChatRoute | null;
+  paused: { route: ChatRoute; entry: CooldownEntry }[];
+  lastRoute: ChatRoute | null;
+  lastStatus: number;
+  lastDetail: string;
+  lastRetryAfter: number;
+  tried: number;
+}
+
+/**
+ * 主モデル → 生きている候補の順に試し、最初に成功した応答を返す。
+ * 429 / 402 はクールダウンとして覚えて次の候補へ、5xx も次の候補へ、
+ * 400 / 401 / 403 / 404 / 422 は内容の問題なので逃がさずに返す。
+ */
+async function runFailover(
+  request: Request,
+  env: Env,
+  body: Record<string, unknown>,
+  accept: string,
+  primary: ChatRoute | null,
+  opts: { messages?: unknown[]; timeoutMs?: number; reasoningEffort?: string; maxTokensCap?: number; chain?: ChatRoute[] } = {},
+): Promise<FailoverState> {
+  const state: FailoverState = {
+    res: null,
+    served: null,
+    paused: [],
+    lastRoute: null,
+    lastStatus: 0,
+    lastDetail: "",
+    lastRetryAfter: 0,
+    tried: 0,
+  };
+
+  const queue: ChatRoute[] = [];
+  if (primary) {
+    const active = activeCooldown(primary);
+    if (active) state.paused.push({ route: primary, entry: active });
+    else if (routeAuth(request, env, primary)) queue.push(primary);
+  }
+  /* 画像つきの入力は gpt-oss（Groq）が受け付けないので、逃がし先からも外す */
+  const vision = hasImagePart((opts.messages || (body.messages as unknown[]) || []) as unknown[]);
+  const chain = (opts.chain || fallbackChain(request, env, primary)).slice(0, FAILOVER_MAX_ATTEMPTS);
+  for (const route of chain) {
+    if (vision && route.provider === "groq") continue;
+    if (queue.some((r) => routeKey(r) === routeKey(route))) continue;
+    queue.push(route);
+  }
+
+  for (const route of queue) {
+    state.tried += 1;
+    const isPrimary = !!primary && routeKey(route) === routeKey(primary);
+    let attempt: ForwardResult | null = null;
+    try {
+      attempt = await forwardChat(request, env, route, body, accept, opts);
+    } catch {
+      attempt = null;
+    }
+    if (!attempt) continue;
+    if (attempt.res.ok) {
+      clearCooldown(route);
+      state.res = attempt.res;
+      state.served = route;
+      return state;
+    }
+    const status = attempt.res.status;
+    state.lastRoute = route;
+    state.lastStatus = status;
+    state.lastDetail = attempt.detail;
+    if (status === 429 || status === 402) {
+      const seconds = cooldownSecondsFor(status, attempt.res.headers, attempt.detail);
+      state.lastRetryAfter = seconds;
+      const entry = markCooldown(route, status, seconds, attempt.detail);
+      state.paused.push({ route, entry });
+      continue;
+    }
+    if (status >= 500) continue;
+    /* 主モデルの 4xx は内容の問題なのでそのまま返す。逃がし先の 4xx は「そのモデルが受け付けない」
+       だけなので、次の候補を試す（画像つきで Groq に当たった場合など）。 */
+    if (!isPrimary && status >= 400 && status < 500) continue;
+    return state;
+  }
+  return state;
+}
+
+/** 成功した応答に、逃がした先・停止中のモデルのヘッダーを付けて流す */
+function relayServed(
+  res: Response,
+  cors: Record<string, string>,
+  outcome: FailoverState,
+  requestedModelId: string,
+  extra: Record<string, string> = {},
+): Response {
+  const headers: Record<string, string> = { ...extra };
+  const served = outcome.served;
+  if (served) {
+    headers["X-QwenFree-Served-Provider"] = served.provider;
+    if (requestedModelId && requestedModelId !== served.modelId) {
+      headers["X-QwenFree-Fallback-Model"] = served.modelId;
+      headers["X-QwenFree-Fallback-From"] = requestedModelId;
+    }
+  }
+  const paused = pausedHeaderValue(outcome.paused);
+  if (paused) headers["X-QwenFree-Paused"] = paused;
+  return relayUpstream(res, cors, headers);
+}
+
+/** 全滅したときの応答（429 / 402 は停止の記録と回復目安も返す） */
+function failoverError(
+  outcome: FailoverState,
+  cors: Record<string, string>,
+  requestedModelId: string,
+  prefix: string = "",
+): Response {
+  const headers: Record<string, string> = {};
+  const paused = pausedHeaderValue(outcome.paused);
+  if (paused) headers["X-QwenFree-Paused"] = paused;
+  const names = outcome.paused.map((p) => p.route.modelId);
+  if (!outcome.tried) {
+    if (!names.length) {
+      return errorJson(503, prefix + "サーバーの API キーが未設定です。", Object.assign(headers, cors));
+    }
+    const wait = Math.max(
+      COOLDOWN_MIN_SECONDS,
+      Math.min(...outcome.paused.map((p) => Math.ceil((p.entry.until - Date.now()) / 1000))),
+    );
+    headers["Retry-After"] = String(wait);
+    return errorJson(
+      outcome.paused[0].entry.status === 402 ? 402 : 429,
+      prefix + "利用上限で一時停止中: " + names.join("・") + "。逃がせる別のモデルもありません。少し待ってからもう一度お試しください。",
+      Object.assign(headers, cors),
+    );
+  }
+  if (outcome.lastStatus === 429 || outcome.lastStatus === 402) {
+    const wait = Math.max(COOLDOWN_MIN_SECONDS, outcome.lastRetryAfter || COOLDOWN_429_DEFAULT_SECONDS);
+    headers["Retry-After"] = String(wait);
+    return errorJson(
+      outcome.lastStatus,
+      prefix +
+        (names.length ? "利用上限で一時停止中: " + names.join("・") + "。" : "") +
+        "生きているほかのモデルも応答できませんでした。少し待つか、設定で別のモデルを選んでください。" +
+        (outcome.lastDetail ? " " + outcome.lastDetail : ""),
+      Object.assign(headers, cors),
+    );
+  }
+  const lastModel = outcome.lastRoute ? outcome.lastRoute.modelId : "";
+  const lastPrefix = outcome.lastRoute && outcome.lastRoute.provider === "gemini"
+    ? "Gemini の API がエラーを返しました。"
+    : outcome.lastRoute && outcome.lastRoute.provider === "groq"
+      ? "Groq の API がエラーを返しました。"
+      : "上流 API がエラーを返しました。";
+  const status = outcome.lastStatus >= 500 ? 502 : outcome.lastStatus || 502;
+  return errorJson(
+    status,
+    prefix + lastPrefix + (lastModel && requestedModelId && lastModel !== requestedModelId
+      ? "（" + requestedModelId + " から " + lastModel + " へ逃がした先の応答です）"
+      : "") +
+      (outcome.lastDetail ? " " + outcome.lastDetail : ""),
+    Object.assign(headers, cors),
+  );
+}
+
 async function handleModels(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
   const rate = await checkRate(env, clientIp(request), "models", RATE_MODELS);
   if (rate.limited) return tooMany("リクエストが多すぎます。しばらく待ってください。", rate.retryAfter, cors);
@@ -801,7 +1279,15 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
   ]);
 
   const models: unknown[] = [];
-  if (token.status === "fulfilled") models.push(...token.value);
+  if (token.status === "fulfilled") {
+    for (const entry of token.value) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const model = entry as Record<string, unknown>;
+      const id = typeof model.id === "string" ? model.id : "";
+      /* 429 / 402 で停止中のモデルには回復予定を付ける（フロントの「一時停止中」表示に使う）。 */
+      models.push(id ? { ...model, ...cooldownFields(tokenharborRoute(id)) } : model);
+    }
+  }
   if (groq.status === "fulfilled") {
     for (const entry of groq.value) {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
@@ -814,6 +1300,7 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
         id: GROQ_MODEL_PREFIX + String(model.id),
         upstream_id: String(model.id),
         provider: "groq",
+        ...cooldownFields(groqRoute(String(model.id))),
       });
     }
   }
@@ -830,6 +1317,7 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
         provider: "gemini",
         upstream_id: m.id,
         description: m.description,
+        ...cooldownFields(geminiRoute(m.id)),
       });
     }
   }
@@ -850,7 +1338,8 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
   }
 
   /* 仮想モデル Lv30 と qwenfree-turbo は先頭に置く（設定画面・コンポーザーの一覧で選びやすい位置）。
-     ID は "groq/" を付けない（付けるとモデル名そのものが Groq の ID として振り分けられるため）。 */
+     ID は "groq/" を付けない（付けるとモデル名そのものが Groq の ID として振り分けられるため）。
+     自分の上流（Groq / OrcaRouter）が 429 / 402 で停止中なら、その回復予定も付ける。 */
   models.unshift({
     id: TURBO_MODEL,
     object: "model",
@@ -858,7 +1347,8 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
     provider: "groq",
     upstream_id: TURBO_GROQ_MODEL,
     fallback_id: TURBO_FALLBACK_MODEL,
-    description: "Groq の爆速モデル＋鉄板骨格ルール（ゲーム生成は骨格を自動注入・上限時は DeepSeek へ）",
+    description: "Groq の爆速モデル＋鉄板骨格ルール（ゲーム生成は骨格を自動注入・上限時は生きているモデルへ自動で逃がす）",
+    ...turboCooldownFields(),
   });
   /* Lv30 は先頭（Turbo より上）。図書館 v2（日常会話・UI・開発・ゲームの棚）を中継で自動適用する。 */
   models.unshift({
@@ -868,6 +1358,7 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
     provider: "orcarouter",
     upstream_id: ORCAROUTER_MODEL,
     description: "AI図書館 v2 の知識層を持つモデル（日常会話は自然な口調・UI/開発/ゲームは出荷前チェックつき）",
+    ...cooldownFields(orcarouterRoute()),
   });
 
   return json({ object: "list", data: models }, 200, cors);
@@ -900,145 +1391,41 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     });
   }
 
-  /* "groq/" で始まるモデルは Groq へ、"gemini/" で始まるモデルは Google AI Studio へ、
-     それ以外は TokenHarbor（UPSTREAM_BASE）へ転送する。 */
-  const isGroq = body.model.startsWith(GROQ_MODEL_PREFIX);
-  const isGemini = body.model.startsWith(GEMINI_MODEL_PREFIX);
-  const targetModel = isGroq
-    ? body.model.slice(GROQ_MODEL_PREFIX.length)
-    : isGemini
-      ? geminiModelId(body.model)
-      : body.model;
-  if (!targetModel || (isGroq && !GROQ_MODEL_ID_PATTERN.test(targetModel))) {
-    return errorJson(400, "モデル名が正しくありません。", cors);
-  }
-
-  if (isGemini) {
-    return await handleGeminiChat(request, env, cors, body as Record<string, unknown>, targetModel);
-  }
-
-  const auth = isGroq
-    ? groqAuthorization(request, env)
-    : clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
-  if (!auth) {
-    return errorJson(503, isGroq ? "サーバーの Groq キーが未設定です。" : "サーバーの API キーが未設定です。", cors);
-  }
-
-  // 上流 URL は固定（入力から URL を受け付けない）
+  /* 仮想モデル auto（フロントは通常 auto を実モデルに解決してから送るが、来ても受け付ける）。 */
   const accept = request.headers.get("Accept") || "text/event-stream";
-  const payload: Record<string, unknown> = { ...(body as Record<string, unknown>), model: targetModel };
-  if (isGroq) {
-    /* chat_template_kwargs は TokenHarbor / NIM 向けの項目で、Groq は 400（property unsupported）を返す。 */
-    delete payload.chat_template_kwargs;
+  if (requestedModel === AUTO_MODEL_ID) {
+    const primary = autoPrimaryRoute(request, env);
+    const outcome = await runFailover(request, env, body as Record<string, unknown>, accept, primary);
+    if (outcome.res) return relayServed(outcome.res, cors, outcome, AUTO_MODEL_ID);
+    return failoverError(outcome, cors, AUTO_MODEL_ID);
   }
 
-  /* パラメータが上流に合わないときの自動再試行は postChatWithRetry が受け持つ
-     （max_tokens の上限超過・未対応パラメータの除去）。 */
-  const attempt = await postChatWithRetry(
-    isGroq ? GROQ_UPSTREAM_BASE : upstreamBase(env),
-    auth,
-    payload,
-    accept,
-  );
-  const upstream = attempt.res;
-  const failureDetail = attempt.detail;
-
-  if (!upstream.ok) {
-    const detail = failureDetail || (await upstreamDetail(upstream));
-    /* Groq: 無料枠はモデルごとの TPM / 回数の上限が低く、しばらく待つと回復する。
-       英語の生メッセージだけだと分かりにくいので日本語で案内する。 */
-    if (isGroq && upstream.status === 429) {
-      const wait = Number(upstream.headers.get("retry-after") || "0");
-      const hint = Number.isFinite(wait) && wait > 0
-        ? Math.ceil(wait) + " 秒ほど待つと回復します。"
-        : "少し待ってからもう一度お試しください。";
+  /* "groq/" で始まるモデルは Groq へ、"gemini/" で始まるモデルは Google AI Studio へ、
+     それ以外は TokenHarbor（UPSTREAM_BASE）へ。ルートが決まったら、429 / 402 のときは
+     生きているモデルへ自動で逃がす（runFailover）。 */
+  const route = resolveChatRoute(body.model);
+  if (!route) {
+    if (body.model.startsWith(GEMINI_MODEL_PREFIX)) {
       return errorJson(
-        429,
-        "Groq の利用上限（1 分あたりのリクエスト数・トークン量）に達しました。" + hint + (detail ? " " + detail : ""),
-        Object.assign({ "Retry-After": String(Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 20) }, cors),
-      );
-    }
-    /* TokenHarbor: プラン／残高のないキーで有料モデルを呼ぶと 402 balance_zero が返る。
-       英語の生メッセージだけだと何を直せばいいか分からないので、
-       無料ルート（:free）があるモデルならその ID も添えて日本語で案内する。 */
-    if (upstream.status === 402) {
-      const free = /use model ["']?([A-Za-z0-9._:-]+:free)/i.exec(detail);
-      const hint = free
-        ? "無料版の「" + free[1] + "」なら使えます。"
-        : "モデルを「:free」付きの無料モデルに変えるか、TokenHarbor で残高を追加してください。";
-      return errorJson(
-        402,
-        "この標準 API キーのアカウントには有効なプラン・残高がありません（TokenHarbor）。" + hint,
+        400,
+        "その Gemini モデルはこの接続では選べません（一覧の gemini/ モデルから選んでください）。",
         cors,
       );
     }
-    const status = upstream.status >= 500 ? 502 : upstream.status;
-    return errorJson(status, "上流 API がエラーを返しました。" + (detail ? " " + detail : ""), cors);
+    return errorJson(400, "モデル名が正しくありません。", cors);
+  }
+  if (!routeAuth(request, env, route)) {
+    if (route.provider === "gemini") return errorJson(503, "サーバーの Gemini キー（GEMINI_API_KEY）が未設定です。", cors);
+    if (route.provider === "groq") return errorJson(503, "サーバーの Groq キーが未設定です。", cors);
+    return errorJson(503, "サーバーの API キーが未設定です。", cors);
   }
 
-  // SSE ストリーミングをそのまま透過
-  return relayUpstream(upstream, cors);
-}
-
-/* ------------------------------------------------------------------------------------------------
- * POST /v1/chat/completions — model が "gemini/…" のときの処理
- * ---------------------------------------------------------------------------------------------- */
-
-/**
- * Google AI Studio の OpenAI 互換 API へ送る。
- * - キーはサーバーの GEMINI_API_KEY だけを使う（クライアントの Bearer は TokenHarbor 用なので渡さない）。
- * - 送れるモデルは一覧に出している 4 件に限る（サーバーのキーで有料の大型モデルを呼ばせないため）。
- * - パラメータは prepareGeminiPayload で Google 向けに整える（chat_template_kwargs 削除・
- *   reasoning_effort の正規化・max_tokens の下限）。
- */
-async function handleGeminiChat(
-  request: Request,
-  env: Env,
-  cors: Record<string, string>,
-  body: Record<string, unknown>,
-  modelId: string,
-): Promise<Response> {
-  const key = geminiApiKey(env);
-  if (!key) return errorJson(503, "サーバーの Gemini キー（GEMINI_API_KEY）が未設定です。", cors);
-  if (!isKnownGeminiModel(modelId)) {
-    return errorJson(
-      400,
-      "その Gemini モデルはこの接続では選べません（一覧の gemini/ モデルから選んでください）。",
-      cors,
-    );
+  const outcome = await runFailover(request, env, body as Record<string, unknown>, accept, route);
+  if (outcome.res) {
+    const extra: Record<string, string> = route.provider === "gemini" ? { "X-QwenFree-Gemini": route.modelId } : {};
+    return relayServed(outcome.res, cors, outcome, route.modelId, extra);
   }
-
-  const accept = request.headers.get("Accept") || "text/event-stream";
-  const payload = prepareGeminiPayload(body, modelId);
-  const attempt = await postChatWithRetry(GEMINI_UPSTREAM_BASE, "Bearer " + key, payload, accept);
-  const upstream = attempt.res;
-  const extra = Object.assign({ "X-QwenFree-Gemini": modelId }, cors);
-
-  if (!upstream.ok) {
-    const detail = attempt.detail || (await upstreamDetail(upstream));
-    /* 無料枠は 1 分あたりの回数・トークン量の上限が低く、しばらく待つと回復する。 */
-    if (upstream.status === 429) {
-      return errorJson(
-        429,
-        "Gemini の無料枠の上限に達しました（1 分あたりの回数・トークン量）。少し待つと回復します。" +
-          (detail ? " " + detail : ""),
-        Object.assign({ "Retry-After": "30" }, extra),
-      );
-    }
-    if (upstream.status === 400 || upstream.status === 404) {
-      return errorJson(
-        upstream.status,
-        "Gemini がこのリクエストを受け付けませんでした（モデルが利用できないか、内容が長すぎる可能性があります）。" +
-          (detail ? " " + detail : ""),
-        extra,
-      );
-    }
-    const status = upstream.status >= 500 ? 502 : upstream.status;
-    return errorJson(status, "Gemini の API がエラーを返しました。" + (detail ? " " + detail : ""), extra);
-  }
-
-  // SSE ストリーミングをそのまま透過
-  return relayUpstream(upstream, cors, { "X-QwenFree-Gemini": modelId });
+  return failoverError(outcome, cors, route.modelId);
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -1144,19 +1531,19 @@ async function postChatWithRetry(
  * qwenfree-turbo 本体
  * ---------------------------------------------------------------------------------------------- */
 
-/** フォールバック（TokenHarbor の無料ルート）へ同じ内容を投げる。キーが無ければ null */
+/** フォールバック（qwenfree-turbo の受け皿）へ同じ内容を流す。生きているモデルを順に試す。 */
 async function requestTurboFallback(
   request: Request,
   env: Env,
   body: Record<string, unknown>,
   messages: unknown[],
   accept: string,
-): Promise<Response | null> {
-  const auth = clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
-  if (!auth) return null;
-  const payload: Record<string, unknown> = { ...body, model: TURBO_FALLBACK_MODEL, messages };
-  const attempt = await postChatWithRetry(upstreamBase(env), auth, payload, accept);
-  return attempt.res;
+  primary: ChatRoute | null,
+): Promise<FailoverState> {
+  return await runFailover(request, env, body, accept, null, {
+    messages,
+    chain: fallbackChain(request, env, primary),
+  });
 }
 
 /** 非ストリーミングの応答を、そのまま JSON として返す */
@@ -1164,12 +1551,14 @@ async function jsonPassthrough(
   upstream: Response,
   cors: Record<string, string>,
   via: string,
+  extra: Record<string, string> = {},
 ): Promise<Response> {
+  const headers = Object.assign({ "X-QwenFree-Turbo": via }, extra, cors);
   const data = await upstream.json().catch(() => null);
   if (!data) {
-    return errorJson(502, "上流の応答を読み取れませんでした。", Object.assign({ "X-QwenFree-Turbo": via }, cors));
+    return errorJson(502, "上流の応答を読み取れませんでした。", headers);
   }
-  return json(data, 200, Object.assign({ "X-QwenFree-Turbo": via }, cors));
+  return json(data, 200, headers);
 }
 
 /**
@@ -1183,6 +1572,7 @@ function relayTurboStream(
   cors: Record<string, string>,
   fallback: () => Promise<Response | null>,
   via: string,
+  extra: Record<string, string> = {},
 ): Response {
   const source = upstream.body;
   const headers = withHeaders(
@@ -1190,7 +1580,7 @@ function relayTurboStream(
       "Content-Type": upstream.headers.get("Content-Type") || "text/event-stream; charset=utf-8",
       "X-Accel-Buffering": "no",
     },
-    Object.assign({ "X-QwenFree-Turbo": via }, cors),
+    Object.assign({ "X-QwenFree-Turbo": via }, extra, cors),
   );
   if (!source) return new Response(null, { status: upstream.status, headers });
 
@@ -1253,9 +1643,11 @@ function relayTurboStream(
  *
  * 1) 意図を見る: ゲーム・パズル・1枚HTML生成なら骨格ルールを System に足す
  * 2) Groq（gpt-oss-120b / 短い入力は 20b・思考は low）で爆速応答
- * 3) Groq が上限（429/413/400/5xx/タイムアウト）や画像つきで使えないときは、
- *    TokenHarbor の deepseek-v4.1-flash:free へ自動フォールバック（ストリーミングも同様）
- * どちらで返したかは X-QwenFree-Turbo ヘッダーに残す（秘密情報は含めない）。
+ * 3) Groq が上限（429/402/413/400/5xx/タイムアウト）や画像つきで使えないときは、
+ *    生きている実用モデルへ自動で逃がす（Groq の別モデル → Gemini → TokenHarbor の無料 → Lv30 の上流）。
+ *    ストリーミングの途中で切れたときも、1 バイトも流していなければ受け皿に差し替える。
+ * どちらで返したかは X-QwenFree-Turbo / X-QwenFree-Fallback-Model に、
+ * 停止したモデルは X-QwenFree-Paused に残す（秘密情報は含めない）。
  */
 async function handleTurboChat(
   request: Request,
@@ -1273,12 +1665,19 @@ async function handleTurboChat(
 
   const groqAuth = groqAuthorization(request, env);
   const groqModel = !gameMode && isLightTurboRequest(userText) ? TURBO_GROQ_LIGHT_MODEL : TURBO_GROQ_MODEL;
+  const primary = groqRoute(groqModel);
+  const paused: FailoverState["paused"] = [];
   let reason = "";
 
+  const active = activeCooldown(primary);
   if (!groqAuth) {
     reason = "Groq のキーが未設定";
   } else if (hasImagePart(messages)) {
     reason = "画像つきの入力（gpt-oss は視覚なし）";
+  } else if (active) {
+    /* 停止中なら上流を無駄に叩かず、そのまま受け皿へ逃がす */
+    paused.push({ route: primary, entry: active });
+    reason = "Groq は一時停止中（" + active.reason + "）";
   } else {
     const payload = buildTurboGroqPayload(body, groqModel, prepared, gameMode);
     try {
@@ -1290,16 +1689,28 @@ async function handleTurboChat(
         TURBO_HEADER_TIMEOUT_MS,
       );
       if (attempt.res.ok) {
+        clearCooldown(primary);
         const via = "groq:" + groqModel;
-        if (!wantsStream) return await jsonPassthrough(attempt.res, cors, via);
+        const extra = { "X-QwenFree-Turbo": via, "X-QwenFree-Served-Provider": "groq" };
+        if (!wantsStream) return await jsonPassthrough(attempt.res, cors, via, extra);
         return relayTurboStream(
           attempt.res,
           cors,
-          () => requestTurboFallback(request, env, body, prepared, accept),
+          async () => {
+            const alt = await requestTurboFallback(request, env, body, prepared, accept, primary);
+            return alt.res;
+          },
           via,
+          extra,
         );
       }
-      reason = "Groq " + attempt.res.status + (attempt.detail ? ": " + attempt.detail : "");
+      const status = attempt.res.status;
+      const detail = attempt.detail || (await upstreamDetail(attempt.res));
+      if (status === 429 || status === 402) {
+        const entry = markCooldown(primary, status, cooldownSecondsFor(status, attempt.res.headers, detail), detail);
+        paused.push({ route: primary, entry });
+      }
+      reason = "Groq " + status + (detail ? ": " + detail : "");
       try {
         await attempt.res.body?.cancel();
       } catch {
@@ -1310,29 +1721,29 @@ async function handleTurboChat(
     }
   }
 
-  /* フォールバック: TokenHarbor の無料ルートで同じ内容（骨格ルール込み）を返す */
-  const fallback = await requestTurboFallback(request, env, body, prepared, accept);
-  if (!fallback) {
-    return errorJson(
-      503,
-      "qwenfree-turbo の受け皿（無料モデル）用の API キーが未設定です。",
-      Object.assign({ "X-QwenFree-Turbo": "fallback:unavailable" }, cors),
-    );
-  }
-  if (!fallback.ok) {
-    const detail = await upstreamDetail(fallback);
-    const status = fallback.status >= 500 ? 502 : fallback.status;
-    return errorJson(
-      status,
-      "qwenfree-turbo: Groq を使えず（" + reason + "）、受け皿の無料モデルも応答しませんでした。" +
-        (detail ? " " + detail : ""),
-      Object.assign({ "X-QwenFree-Turbo": "fallback:" + TURBO_FALLBACK_MODEL }, cors),
+  /* 受け皿: 生きているモデルで同じ内容（骨格ルール込み）を返す */
+  const fallback = await requestTurboFallback(request, env, body, prepared, accept, primary);
+  const allPaused = paused.concat(fallback.paused);
+  if (!fallback.res || !fallback.served) {
+    return failoverError(
+      { ...fallback, paused: allPaused },
+      cors,
+      TURBO_MODEL,
+      "qwenfree-turbo: " + (reason ? "Groq を使えず（" + reason + "）、" : ""),
     );
   }
 
-  const via = "fallback:" + TURBO_FALLBACK_MODEL;
-  if (!wantsStream) return await jsonPassthrough(fallback, cors, via);
-  return relayTurboStream(fallback, cors, async () => null, via);
+  const via = "fallback:" + fallback.served.modelId;
+  const extra: Record<string, string> = {
+    "X-QwenFree-Turbo": via,
+    "X-QwenFree-Served-Provider": fallback.served.provider,
+    "X-QwenFree-Fallback-Model": fallback.served.modelId,
+    "X-QwenFree-Fallback-From": TURBO_MODEL,
+  };
+  const pausedValue = pausedHeaderValue(allPaused);
+  if (pausedValue) extra["X-QwenFree-Paused"] = pausedValue;
+  if (!wantsStream) return await jsonPassthrough(fallback.res, cors, via, extra);
+  return relayTurboStream(fallback.res, cors, async () => null, via, extra);
 }
 
 /**
@@ -1343,6 +1754,8 @@ async function handleTurboChat(
  * 3) OrcaRouter（deepseek/deepseek-v4.1-flash-1214-free）へ転送する
  *     - コードを作る依頼: reasoning_effort medium・max_tokens 32,768（ベンチと同じ条件）
  *     - 日常会話: reasoning_effort low・max_tokens 4,096（速さと自然さ優先）
+ * 4) OrcaRouter が 429 / 402 / 5xx のときは、図書館の層を付けたまま生きているモデルへ逃がす
+ *    （停止した Lv30 は X-QwenFree-Paused に残す）。
  * 使った棚と上流は X-QwenFree-Lv30 / X-QwenFree-Lv30-Shelf に残す（秘密情報は含めない）。
  */
 async function handleLv30Chat(
@@ -1352,80 +1765,46 @@ async function handleLv30Chat(
   body: Record<string, unknown> & { model: string; messages: unknown[] },
 ): Promise<Response> {
   const key = orcarouterApiKey(env);
-  if (!key) {
-    return errorJson(
-      503,
-      "Lv30 の上流キー（ORCAROUTER_API_KEY）が未設定です。",
-      Object.assign({ "X-QwenFree-Lv30": "unavailable" }, cors),
-    );
-  }
-
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const userText = lastUserText(messages);
   const layer = buildLv30Layer(userText, TURBO_GAME_RULES);
   const prepared = injectLv30Layer(messages, layer.text);
   const wantsStream = body.stream === true;
   const accept = wantsStream ? "text/event-stream" : "application/json";
-
   const codeTask = layer.kind !== "daily";
-  const payload: Record<string, unknown> = { ...body, model: ORCAROUTER_MODEL, messages: prepared };
-  /* chat_template_kwargs は TokenHarbor / NIM 向け。OrcaRouter には送らない。 */
-  delete payload.chat_template_kwargs;
-  payload.reasoning_effort = codeTask ? "medium" : "low";
-  const requested = Number(payload.max_tokens) || 0;
-  const cap = codeTask ? LV30_MAX_TOKENS_CODE : LV30_MAX_TOKENS_CHAT;
-  payload.max_tokens = requested > 0 ? Math.min(requested, cap) : cap;
 
-  const via = "orcarouter:" + ORCAROUTER_MODEL;
-
-  let attempt: ChatAttempt;
-  try {
-    attempt = await postChatWithRetry(
-      ORCAROUTER_UPSTREAM_BASE,
-      "Bearer " + key,
-      payload,
-      accept,
-      LV30_HEADER_TIMEOUT_MS,
+  /* 停止中（クールダウン）なら上流を叩かずにそのまま逃がす。キー未設定でも逃がせる。 */
+  const primary = key ? orcarouterRoute() : null;
+  const outcome = await runFailover(request, env, body, accept, primary, {
+    messages: prepared,
+    timeoutMs: LV30_HEADER_TIMEOUT_MS,
+    reasoningEffort: codeTask ? "medium" : "low",
+    maxTokensCap: codeTask ? LV30_MAX_TOKENS_CODE : LV30_MAX_TOKENS_CHAT,
+    chain: fallbackChain(request, env, orcarouterRoute(ORCAROUTER_MODEL)),
+  });
+  if (!outcome.res) {
+    const failure = failoverError(
+      key
+        ? outcome
+        : { ...outcome, lastDetail: "Lv30 の上流キー（ORCAROUTER_API_KEY）が未設定です。" + (outcome.lastDetail ? " " + outcome.lastDetail : "") },
+      cors,
+      LV30_MODEL,
     );
-  } catch {
-    return errorJson(
-      504,
-      "Lv30 の応答が時間内に始まりませんでした。少し待ってからもう一度お試しください。",
-      Object.assign({ "X-QwenFree-Lv30": "timeout" }, cors),
-    );
+    return failure;
   }
 
-  if (!attempt.res.ok) {
-    const detail = attempt.detail || (await upstreamDetail(attempt.res));
-    try {
-      await attempt.res.body?.cancel();
-    } catch {
-      /* 本文は捨てるだけ */
-    }
-    if (attempt.res.status === 429) {
-      const wait = Number(attempt.res.headers.get("retry-after") || "0");
-      const hint = Number.isFinite(wait) && wait > 0
-        ? Math.ceil(wait) + " 秒ほど待つと回復します。"
-        : "少し待ってからもう一度お試しください。";
-      return errorJson(
-        429,
-        "Lv30 は一時的に混み合っています（OrcaRouter の利用上限）。" + hint,
-        Object.assign({ "Retry-After": String(Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 20) }, cors),
-      );
-    }
-    if (attempt.res.status === 401 || attempt.res.status === 402 || attempt.res.status === 403) {
-      return errorJson(
-        502,
-        "Lv30 の上流（OrcaRouter）がこのキーを受け付けませんでした。中継の設定を確認してください。" +
-          (detail ? " " + detail : ""),
-        cors,
-      );
-    }
-    const status = attempt.res.status >= 500 ? 502 : attempt.res.status;
-    return errorJson(status, "Lv30 の上流 API がエラーを返しました。" + (detail ? " " + detail : ""), cors);
+  const served = outcome.served ? outcome.served.modelId : "";
+  const extra: Record<string, string> = {
+    "X-QwenFree-Lv30": "orcarouter:" + ORCAROUTER_MODEL,
+    "X-QwenFree-Lv30-Shelf": layer.kind,
+  };
+  if (served && served !== LV30_MODEL) {
+    extra["X-QwenFree-Fallback-Model"] = served;
+    extra["X-QwenFree-Fallback-From"] = LV30_MODEL;
   }
-
-  return relayUpstream(attempt.res, cors, { "X-QwenFree-Lv30": via, "X-QwenFree-Lv30-Shelf": layer.kind });
+  const pausedValue = pausedHeaderValue(outcome.paused);
+  if (pausedValue) extra["X-QwenFree-Paused"] = pausedValue;
+  return relayUpstream(outcome.res, cors, extra);
 }
 
 /**

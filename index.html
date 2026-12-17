@@ -367,6 +367,14 @@ header .logo .free { color: #93a5e8; }
 .cmp-btn:disabled:hover { background: #1c1c1c; }
 .cmp-btn.adopt:disabled:hover { background: #182136; }
 .adopt-note { margin-top: 4px; font-size: 11px; color: #8a8a8a; }
+/* v6.10: 429/402 で自動逃がししたときの小さな注記（回答の本文の下に添える） */
+.fallback-note {
+  margin-top: 8px; padding-top: 6px; border-top: 1px solid #1f1f1f;
+  font-size: 11.5px; line-height: 1.5; color: #8a8a8a;
+}
+/* v6.10: 429/402 で停止中のモデル（一覧・比較パネル） */
+.op-choice.cooling { color: #7f7f7f; }
+.op-choice.cooling:hover { color: #b5b5b5; }
 .cmp-body .artifact-frame { height: 320px; }
 /* 音声: 36px の完全な円形＋マイク線画。送信ボタンのすぐ左隣に並ぶ */
 #voice-btn {
@@ -3499,6 +3507,173 @@ window.QF_BUILTIN_SKILLS = [
       .slice(0, 240) || "接続に失敗しました";
   }
 
+  /* ---------------------------------------------------------------- 429/402 の一時停止（v6.10） */
+  /* 中継 Worker は 429 / 402 を覚えて生きているモデルへ自動で逃がす。ここでは端末側でも
+     同じ期限を持ち、エッジ再起動や別拠点に当たっても一覧の「一時停止中」と自動選択が崩れないようにする。
+     中継自身の回数制限（X-QwenFree-Limit: relay）はモデルの停止ではないので覚えない。 */
+  const LS_COOLDOWN = "qwenfree-v6-cooldown-v1";
+  const COOLDOWN_429_SECONDS = 60;
+  const COOLDOWN_402_SECONDS = 30 * 60;
+  const COOLDOWN_MAX_SECONDS = 24 * 60 * 60;
+
+  function loadCooldowns() {
+    const out = {};
+    try {
+      const raw = localStorage.getItem(LS_COOLDOWN);
+      const data = raw ? JSON.parse(raw) : null;
+      if (!data || typeof data !== "object") return out;
+      const now = Date.now();
+      for (const [k, v] of Object.entries(data)) {
+        if (!k || !v || typeof v !== "object") continue;
+        const until = Number(v.until);
+        if (!Number.isFinite(until) || until <= now) continue;
+        out[k] = { until, status: Number(v.status) || 429, reason: String(v.reason || "") };
+      }
+    } catch (e) {}
+    return out;
+  }
+
+  let cooldowns = loadCooldowns();
+
+  function saveCooldowns() {
+    try { localStorage.setItem(LS_COOLDOWN, JSON.stringify(cooldowns)); } catch (e) {}
+  }
+
+  /** モデル（proto-type は実モデルと同じ扱い）の停止情報。動いていれば null */
+  function cooldownInfo(model) {
+    const key = protoBase(String(model || ""));
+    if (!key) return null;
+    const entry = cooldowns[key];
+    if (!entry) return null;
+    if (entry.until <= Date.now()) {
+      delete cooldowns[key];
+      saveCooldowns();
+      return null;
+    }
+    return entry;
+  }
+
+  function isCoolingDown(model) {
+    return !!cooldownInfo(model);
+  }
+
+  function setCooldown(model, status, seconds, reason) {
+    const key = protoBase(String(model || ""));
+    if (!key) return;
+    const code = status === 402 ? 402 : 429;
+    const fallbackSeconds = code === 402 ? COOLDOWN_402_SECONDS : COOLDOWN_429_SECONDS;
+    const span = Math.min(COOLDOWN_MAX_SECONDS, Math.max(5, Number(seconds) || fallbackSeconds));
+    const until = Date.now() + span * 1000;
+    const prev = cooldowns[key];
+    /* 長い停止を短い観測で消さない（期限が延びる方向にだけ更新する） */
+    if (prev && prev.until > until) return;
+    cooldowns[key] = {
+      until,
+      status: code,
+      reason: String(reason || (code === 402 ? "残高・プランの上限（402）" : "利用上限（429）")),
+    };
+    saveCooldowns();
+  }
+
+  function clearCooldown(model) {
+    const key = protoBase(String(model || ""));
+    if (!key || !cooldowns[key]) return;
+    delete cooldowns[key];
+    saveCooldowns();
+  }
+
+  /** 「回復目安 20:14」「回復目安 12/18 09:30」 */
+  function cooldownHint(entry) {
+    const left = Math.max(0, entry.until - Date.now());
+    const d = new Date(entry.until);
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    if (left >= 6 * 60 * 60 * 1000) {
+      return "回復目安 " + (d.getMonth() + 1) + "/" + d.getDate() + " " + hh + ":" + mm;
+    }
+    if (left >= 60 * 60 * 1000) return "回復目安 " + hh + ":" + mm;
+    return "回復目安 約" + Math.max(1, Math.ceil(left / 60000)) + "分後";
+  }
+
+  /** 一覧のボタンに添える短い文言（停止していなければ空） */
+  function cooldownSuffix(model) {
+    const entry = cooldownInfo(model);
+    return entry ? "・一時停止中（" + cooldownHint(entry) + "）" : "";
+  }
+
+  /** レスポンスの Retry-After（秒数 or HTTP 日付）を秒にする */
+  function retryAfterSeconds(res) {
+    let raw = "";
+    try { raw = (res.headers.get("retry-after") || "").trim(); } catch (e) { return 0; }
+    if (!raw) return 0;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n;
+    const at = Date.parse(raw);
+    return Number.isFinite(at) ? Math.max(1, Math.round((at - Date.now()) / 1000)) : 0;
+  }
+
+  /** 中継が返した「逃がした先」と「停止したモデル」を読む（読めなければ空） */
+  function readFallbackHeaders(res, requested) {
+    const info = { from: "", model: "", paused: [] };
+    try {
+      const from = res.headers.get("X-QwenFree-Fallback-From") || "";
+      const to = res.headers.get("X-QwenFree-Fallback-Model") || "";
+      if (to) {
+        info.from = from || String(requested || "");
+        info.model = to;
+      }
+      const paused = res.headers.get("X-QwenFree-Paused") || "";
+      for (const part of paused.split(",")) {
+        const bits = part.split("|");
+        if (bits.length < 2) continue;
+        const name = bits[0].trim();
+        const status = Number(bits[1]) || 429;
+        const left = Number(bits[2]) || 0;
+        if (!name) continue;
+        info.paused.push({ model: name, status, seconds: left });
+        setCooldown(name, status, left, status === 402 ? "残高・プランの上限（402）" : "利用上限（429）");
+      }
+    } catch (e) {}
+    return info;
+  }
+
+  /** モデル一覧の cooldown_until / cooldown_reason を端末の記録に取り込む */
+  function mergeModelCooldowns(entries) {
+    let changed = false;
+    for (const m of entries || []) {
+      if (!m || typeof m !== "object" || typeof m.id !== "string") continue;
+      const until = m.cooldown_until ? Date.parse(m.cooldown_until) : 0;
+      if (!Number.isFinite(until) || until <= Date.now()) continue;
+      const status = Number(m.cooldown_status) || 429;
+      const key = protoBase(m.id);
+      const prev = cooldowns[key];
+      if (prev && prev.until >= until) continue;
+      cooldowns[key] = {
+        until,
+        status: status === 402 ? 402 : 429,
+        reason: String(m.cooldown_reason || (status === 402 ? "残高・プランの上限（402）" : "利用上限（429）")),
+      };
+      changed = true;
+    }
+    if (changed) saveCooldowns();
+  }
+
+  /** 回答の下に添える小さな注記（自動逃がしの説明） */
+  function addFallbackNote(bubble, text) {
+    if (!bubble || !text) return;
+    if (bubble.querySelector(".fallback-note")) return;
+    const note = document.createElement("div");
+    note.className = "fallback-note";
+    note.textContent = text;
+    bubble.appendChild(note);
+  }
+
+  /** 「〇〇制限中のため △△ で回答しました」 */
+  function fallbackNoteText(info) {
+    if (!info || !info.model || !info.from || info.model === info.from) return "";
+    return modelDisplayName(info.from) + " が制限中のため " + modelDisplayName(info.model) + " で回答しました";
+  }
+
   /* ---------------------------------------------------------------- モデル一覧の絞り込み */
   /* 標準（Default API）のときは、TokenHarbor の無料ルート（:free）と Groq（groq/）のモデルだけを一覧に出す。
      上流（TokenHarbor）は有料ルートのモデルも返すが、この接続では残高不足（402）で使えないため、
@@ -3564,6 +3739,8 @@ window.QF_BUILTIN_SKILLS = [
       const res = await fetch(openaiBase() + "/models", { headers: requestHeaders(false) });
       if (!res.ok) throw new Error(await errorSummary(res));
       const data = await res.json();
+      /* v6.10: 中継が停止中（429/402）のモデルに付けている回復予定を端末の記録へ取り込む */
+      mergeModelCooldowns(data.data);
       return (data.data || []).map((m) => m.id).filter(Boolean);
     }
     const res = await fetch(baseUrl() + "/api/tags", { headers: requestHeaders(false) });
@@ -3592,7 +3769,8 @@ window.QF_BUILTIN_SKILLS = [
     }
     bump();
     try {
-      await streamChatRaw(Object.assign({}, opts, { signal: ctrl.signal, onProgress: bump }));
+      /* v6.10: どのモデルで答えたか（自動逃がし）を受け取る */
+      return await streamChatRaw(Object.assign({}, opts, { signal: ctrl.signal, onProgress: bump }));
     } catch (e) {
       if (stalled && !(userSignal && userSignal.aborted)) {
         throw new ApiError("応答が途中で止まりました（" + Math.round(STREAM_STALL_MS / 1000) + "秒新しいデータが届きませんでした）", 504);
@@ -3675,8 +3853,22 @@ window.QF_BUILTIN_SKILLS = [
         }),
       });
     }
-    if (!res.ok) throw new ApiError(await errorSummary(res), res.status);
+    if (!res.ok) {
+      const message = await errorSummary(res);
+      /* v6.10: 429 / 402 は端末にも覚える。中継自身の回数制限（X-QwenFree-Limit: relay）は
+         モデルの停止ではないので、ここでは覚えない。 */
+      let relayLimited = false;
+      try { relayLimited = res.headers.get("X-QwenFree-Limit") === "relay"; } catch (e) {}
+      if ((res.status === 429 || res.status === 402) && !relayLimited) {
+        setCooldown(model, res.status, retryAfterSeconds(res), "");
+      }
+      throw new ApiError(message, res.status);
+    }
     if (!res.body) throw new ApiError("応答ストリームを開けませんでした", res.status);
+
+    /* v6.10: 成功したモデルは停止を解除し、停止したまま逃がされたモデルを覚える */
+    clearCooldown(model);
+    const served = readFallbackHeaders(res, model);
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -3719,6 +3911,7 @@ window.QF_BUILTIN_SKILLS = [
       }
     }
     if (buf.trim()) handleLine(buf);
+    return served;
   }
 
   function fillModelSelect(names) {
@@ -3746,13 +3939,14 @@ window.QF_BUILTIN_SKILLS = [
     for (const n of ordered) {
       const o = document.createElement("option");
       o.value = n;
-      o.textContent = modelDisplayName(n);
+      /* v6.10: 停止中（429/402）のモデルは、選ぶ前に分かるよう添える */
+      o.textContent = modelDisplayName(n) + (isCoolingDown(n) ? "（一時停止中）" : "");
       sel.appendChild(o);
       /* Lv30 は中継側に専用の知識層を持つので proto-type 版は出さない（一覧を短く保つ） */
       if (isLv30Model(n)) continue;
       const p = document.createElement("option");
       p.value = protoModelId(n);
-      p.textContent = modelDisplayName(protoModelId(n));
+      p.textContent = modelDisplayName(protoModelId(n)) + (isCoolingDown(n) ? "（一時停止中）" : "");
       p.title = "スキルを有効にして " + n + " を使う";
       sel.appendChild(p);
     }
@@ -3980,19 +4174,39 @@ window.QF_BUILTIN_SKILLS = [
       if (!availableModels.length || availableModels.includes(AUTO_VISION)) return AUTO_VISION;
       return DEFAULT_MODEL;
     }
+    /* v6.10: 既定モデルが停止中（429/402）なら、生きている実用モデルを選ぶ */
+    if (!isCoolingDown(DEFAULT_MODEL)) return DEFAULT_MODEL;
+    for (const m of LIVE_PREFERENCE) {
+      if (isCoolingDown(m)) continue;
+      if (availableModels.length && !availableModels.includes(m)) continue;
+      return m;
+    }
     return DEFAULT_MODEL;
   }
 
-  /** 自動選択のときの候補列（先頭から順に試す）。一覧が取れていれば実在するモデルだけにする */
+  /** 停止中モデルの代わりに自動選択が使う順番（速くて安定しているものから） */
+  const LIVE_PREFERENCE = [
+    DEFAULT_MODEL,
+    "gemini/gemini-3.5-flash-lite",
+    "gemini/gemini-3-flash-preview",
+    "gemini/gemini-4-hydrogen",
+    "qwenfree-turbo",
+    "Lv30",
+  ];
+
+  /** 自動選択のときの候補列（先頭から順に試す）。一覧が取れていれば実在するモデルだけにし、
+      停止中のモデルは最後に回す（無駄打ちを避ける）。 */
   function autoCandidates(primary) {
     const list = [primary].concat(AUTO_FALLBACKS);
     const out = [];
+    const cooling = [];
     for (const m of list) {
-      if (!m || out.includes(m) || AUTO_BLOCKED.includes(m)) continue;
+      if (!m || out.includes(m) || cooling.includes(m) || AUTO_BLOCKED.includes(m)) continue;
       if (availableModels.length && !availableModels.includes(m)) continue;
-      out.push(m);
+      if (isCoolingDown(m)) cooling.push(m);
+      else out.push(m);
     }
-    return out.length ? out : [primary];
+    return out.length ? out : cooling.length ? [cooling[0]] : [primary];
   }
 
   /* ------------------------------------------------ 最適なパフォーマンス（v6.6） */
@@ -5707,6 +5921,7 @@ window.QF_BUILTIN_SKILLS = [
     let contentText = "";
     let rawContent = "";
     let bubble = null;
+    let servedMeta = null;
     const stopHeartbeat = () => {
       if (presenceHeartbeat) { clearInterval(presenceHeartbeat); presenceHeartbeat = null; }
     };
@@ -5727,7 +5942,8 @@ window.QF_BUILTIN_SKILLS = [
           tile.addIcon("model", modelLabel(usedModel) + "（切替）");
         }
         try {
-          await streamChat({
+          /* v6.10: 中継が別モデルへ逃がした場合は、その結果（from / model）を受け取って注記に使う */
+          servedMeta = await streamChat({
             model: usedModel,
             signal: activeController.signal,
             messages,
@@ -5807,6 +6023,8 @@ window.QF_BUILTIN_SKILLS = [
             addRowCopy(row, () => contentText);
             addRowFeedback(row, () => contentText);
           }
+          /* v6.10: 自動逃がしで別モデルが答えたときの小さな注記 */
+          addFallbackNote(bubble, fallbackNoteText(servedMeta));
         }
         lastReply = contentText.slice(0, 600);
         if (roomMode) postRoomMessage("AI", contentText);
@@ -6270,10 +6488,13 @@ window.QF_BUILTIN_SKILLS = [
         try { availableModels = visibleModels(await fetchModels()); } catch (e) {}
       }
       if (availableModels.length && !availableModels.includes(DEFAULT_MODEL)) model = availableModels[0];
+      /* v6.10: 停止中（429/402）のモデルで無駄打ちしない。生きているモデルを順に試す */
+      const queue = [model].concat(LIVE_PREFERENCE).filter((m, i, arr) =>
+        m && arr.indexOf(m) === i &&
+        (!availableModels.length || availableModels.includes(m)) &&
+        !isCoolingDown(m));
+      if (!queue.length) queue.push(model);
       if (!alive()) return;
-      const ctrl = new AbortController();
-      greetingAbort = ctrl;
-      const timer = setTimeout(() => ctrl.abort(), 120000);
       const now = new Date();
       const band = greetingTimeBand(now);
       const hhmm = String(now.getHours()).padStart(2, "0") + ":" + String(now.getMinutes()).padStart(2, "0");
@@ -6282,35 +6503,46 @@ window.QF_BUILTIN_SKILLS = [
         "挨拶にはその時間帯に合ったニュアンスを必ず入れてください（" + GREETING_TIME_HINTS[band] + "）。" +
         "各言語の文にも、その言語でその時間帯に自然な挨拶を入れてください。";
       let text = "";
-      try {
-        await streamChat({
-          model,
-          think: false,
-          disableThinking: true,
-          temperature: 0.9,
-          maxTokens: 800,
-          signal: ctrl.signal,
-          messages: [
-            { role: "system", content: "あなたはQwenFreeというAIです。前置きや説明は書かず、求められた文だけを出力します。" + (tonePrompt() ? tonePrompt() : "") },
-            {
-              role: "user",
-              content: "ユーザーに、今日何を探したいか、何を考えたいかを問いかける短い一文を作り、同じ意味の文を次の言語コードの順に1行ずつ出力してください: " +
-                langs.map((c) => c + "（" + GREETING_LANG_NAMES[c] + "）").join("、") +
-                "。形式は「言語コード: 文」です。" + timeNote +
-                "日本語(ja)の文だけ、上の口調に合わせてください。他の言語は自然で標準的な文にしてください。文は問いかけの形で終え、日本語と中国語は「？」、その他の言語は「?」で結んでください。前置き・説明・引用符・番号は付けないでください。",
+      for (let i = 0; i < Math.min(2, queue.length); i += 1) {
+        if (!alive()) return;
+        text = "";
+        const ctrl = new AbortController();
+        greetingAbort = ctrl;
+        const timer = setTimeout(() => ctrl.abort(), 120000);
+        try {
+          await streamChat({
+            model: queue[i],
+            think: false,
+            disableThinking: true,
+            temperature: 0.9,
+            maxTokens: 800,
+            signal: ctrl.signal,
+            messages: [
+              { role: "system", content: "あなたはQwenFreeというAIです。前置きや説明は書かず、求められた文だけを出力します。" + (tonePrompt() ? tonePrompt() : "") },
+              {
+                role: "user",
+                content: "ユーザーに、今日何を探したいか、何を考えたいかを問いかける短い一文を作り、同じ意味の文を次の言語コードの順に1行ずつ出力してください: " +
+                  langs.map((c) => c + "（" + GREETING_LANG_NAMES[c] + "）").join("、") +
+                  "。形式は「言語コード: 文」です。" + timeNote +
+                  "日本語(ja)の文だけ、上の口調に合わせてください。他の言語は自然で標準的な文にしてください。文は問いかけの形で終え、日本語と中国語は「？」、その他の言語は「?」で結んでください。前置き・説明・引用符・番号は付けないでください。",
+              },
+            ],
+            onContent: (c) => {
+              if (!alive()) return;
+              text += c;
+              greetingEl.classList.remove("greeting-loading");
+              // ストリーミング中は1行目（先頭言語）だけ見せる。行頭の「ja:」は取り除く
+              greetingEl.textContent = (text.split("\n")[0] || "").replace(/^\s*[a-z]{2}\s*[:：]\s*/i, "").trim();
             },
-          ],
-          onContent: (c) => {
-            if (!alive()) return;
-            text += c;
-            greetingEl.classList.remove("greeting-loading");
-            // ストリーミング中は1行目（先頭言語）だけ見せる。行頭の「ja:」は取り除く
-            greetingEl.textContent = (text.split("\n")[0] || "").replace(/^\s*[a-z]{2}\s*[:：]\s*/i, "").trim();
-          },
-        });
-      } finally {
-        clearTimeout(timer);
-        if (greetingAbort === ctrl) greetingAbort = null;
+          });
+        } catch (e) {
+          /* 429/402 で停止にしたモデルは次の候補で作り直す（それ以外の失敗は従来どおり下で fallback） */
+          if (ctrl.signal.aborted && !alive()) return;
+        } finally {
+          clearTimeout(timer);
+          if (greetingAbort === ctrl) greetingAbort = null;
+        }
+        if (text.trim()) break;
       }
       if (!text.trim()) fallback();
       else if (alive()) {
@@ -7820,7 +8052,9 @@ window.QF_BUILTIN_SKILLS = [
   }
 
   function syncOps() {
-    $("op-model-state").textContent = modelLabel();    $("op-model").setAttribute("aria-label", "モデル: " + modelLabel());
+    const cooling = !isAutoModel() && cooldownInfo(S.model);
+    $("op-model-state").textContent = modelLabel() + (cooling ? "（一時停止中）" : "");
+    $("op-model").setAttribute("aria-label", "モデル: " + modelLabel());
     /* v6.8 fix: 設定のセレクトは長いモデル名を切るので、選択中の名前を折り返して全文出す */
     const curModel = $("s-model-current");
     if (curModel) {
@@ -7979,8 +8213,7 @@ window.QF_BUILTIN_SKILLS = [
 
     const addRow = (n) => {
       const row = document.createElement("span");
-      row.className = "op-row";
-      const star = document.createElement("button");
+      row.className = "op-row";      const star = document.createElement("button");
       star.type = "button";
       star.className = "op-star" + (isFavorite(n) ? " on" : "");
       star.innerHTML = isFavorite(n) ? STAR_SVG_ON : STAR_SVG_OFF;
@@ -7993,9 +8226,9 @@ window.QF_BUILTIN_SKILLS = [
       });
       const b = document.createElement("button");
       b.type = "button";
-      b.className = "op-choice" + (n === S.model ? " on" : "");
-      b.textContent = modelDisplayName(n);
-      b.title = n;
+      b.className = "op-choice" + (n === S.model ? " on" : "") + (isCoolingDown(n) ? " cooling" : "");
+      b.textContent = modelDisplayName(n) + cooldownSuffix(n);
+      b.title = n + cooldownSuffix(n);
       b.addEventListener("click", () => pick(n));
       row.appendChild(star);
       row.appendChild(b);
@@ -8153,9 +8386,9 @@ window.QF_BUILTIN_SKILLS = [
       const on = picked.includes(m);
       const b = document.createElement("button");
       b.type = "button";
-      b.className = "op-choice" + (on ? " on" : "");
-      b.textContent = modelDisplayName(m);
-      b.title = m;
+      b.className = "op-choice" + (on ? " on" : "") + (isCoolingDown(m) ? " cooling" : "");
+      b.textContent = modelDisplayName(m) + cooldownSuffix(m);
+      b.title = m + cooldownSuffix(m);
       b.dataset.model = m;
       b.setAttribute("aria-pressed", on ? "true" : "false");
       b.addEventListener("click", () => {
@@ -8294,8 +8527,9 @@ window.QF_BUILTIN_SKILLS = [
       card.time.textContent = ((Date.now() - t0) / 1000).toFixed(1) + "秒";
     }, 200);
     let error = null;
+    let served = null;
     try {
-      await streamChat({
+      served = await streamChat({
         model: card.model,
         signal: ctrl.signal,
         messages,
@@ -8331,6 +8565,7 @@ window.QF_BUILTIN_SKILLS = [
       card.time.textContent = secs.toFixed(1) + "秒 · " + card.text.length + "字";
       card.body.innerHTML = renderMarkdown(card.text);
       wireArtifacts(card.body);
+      addFallbackNote(card.body, fallbackNoteText(served));
       card.adopt.disabled = false;
       card.copy.disabled = false;
       return true;

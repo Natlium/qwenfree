@@ -56,6 +56,25 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   既存の `Lv30`・`qwenfree-turbo`・`:free`・`groq/` はそのまま。
 - `APP_VERSION = "6.10"`、Android `versionCode 60` / `versionName "6.10"`（署名鍵は `CN=QwenFree Local` のまま）。
 
+### v6.10 追加（同日）— 429 / 402 の自動一時停止と、生きているモデルへの自動逃がし
+
+- **中継（`relay/src/index.ts`）**: 上流が 429 / 402 を返したら `Retry-After`（またはエラー文の「try again in 5.5s」など）から
+  回復までの秒数を出し、**プロバイダ＋上流モデル単位**でメモリに覚える（下限 5 秒・上限 24 時間・期限は延びる方向にだけ更新）。
+- **自動逃がし**: `qwenfree-turbo` / `auto` / `Lv30` / 通常モデルのどれでも、主モデルが停止中・または上流が 429 / 402 / 5xx を
+  返した時点で、生きている実用モデルへ自動で切り替えて回答する。
+  優先順は **Groq `gpt-oss-120b` → Gemini `gemini-3.5-flash-lite` / `gemini-4-hydrogen` / `gemini-3-flash-preview` /
+  `gemini-3.1-flash-lite` → TokenHarbor `deepseek-v4.1-flash:free` → OrcaRouter**（最大 3 候補・画像つきは Groq を除外）。
+  Lv30 は図書館 v2 の層、turbo は骨格ルールを付けたまま逃がす。
+- **レスポンス**: 逃がした先は `X-QwenFree-Fallback-Model` / `X-QwenFree-Fallback-From`、停止したモデルは
+  `X-QwenFree-Paused: <ID>|<429\|402>|<残り秒>`。`GET /v1/models` の各モデルにも `cooldown_until`（ISO）/ `cooldown_reason` /
+  `cooldown_seconds_left` / `cooldown_status` が付く（CORS の `Access-Control-Expose-Headers` で公開）。
+- **Web（`web/public/app.js` / `style.css`）**: 429 / 402 の期限を端末の `localStorage`（`qwenfree-v6-cooldown-v1`）にも保存し、
+  エッジ再起動やリロードに左右されず即判定する。モデル一覧・比較パネル・設定のセレクトに
+  **「・一時停止中（回復目安 約52分後 / 12/18 09:00）」** を出し、コンポーザーのモデルタイルにも「（一時停止中）」を添える。
+  自動選択と起動挨拶は停止中モデルを避けて生きているモデルを使い、逃がしで別モデルが答えたときは
+  回答の下に **「〇〇 が制限中のため △△ で回答しました」** の小さな注記を出す。
+  中継自身の回数制限（`X-QwenFree-Limit: relay`）はモデルの停止と区別して覚えない。
+
 ## v6.9 のポイント（2026-12-16）— カテゴリ別メモリ（棚分けルーティング）＋ DeepSeek 自己選別の最小4スキル
 
 ### 1. スキルを6本 → 最小4本に整理（DeepSeek V4.1 の自己選別に沿う）
