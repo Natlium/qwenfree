@@ -1045,7 +1045,7 @@ header .logo .free { color: #93a5e8; }
 /* v6.10: 設定のモデル選択（optgroup）の文字色を暗い背景に揃える */
 .field select optgroup { color: #93a5e8; background: #050505; font-weight: 700; }
 .field select option { color: #f2f2f2; background: #050505; font-weight: 400; }
-/* v6.10: モデル一覧の生存数（利用可能 X/Y）とクールダウン中の回復予定（小さくモノクロ） */
+/* v6.10: モデル一覧のクールダウン制限外数（制限外 X/Y）とクールダウン中の回復予定（小さくモノクロ） */
 .op-alive { padding: 0 8px 4px; font-size: 11.5px; line-height: 1.5; color: #9a9a9a; letter-spacing: .02em; }
 /* v6.8 fix: 1モデル1行。★＋名前を横に並べ、長い名前は名前側で折り返す */
 .op-row { display: flex; align-items: center; gap: 0; width: 100%; max-width: 100%; flex: 0 0 100%; }

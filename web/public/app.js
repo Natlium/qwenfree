@@ -1361,8 +1361,13 @@
     const isSvg = kind === "svg";
     const src = isSvg ? svgWithXmlns(code) : String(code == null ? "" : code);
     artifactCodes.set(id, src);
-    const verNum = o.noHistory ? null : registerArtifactVersion(isSvg ? "svg" : "html", title, src, !!o.truncated);
-    return artifactBoxHtml(id, isSvg ? "svg" : "html", title, src, !!o.truncated, verNum);
+    const truncated = !!o.truncated;
+    /* v6.10 fix: ストリーミング途中版（truncated: true）は版履歴へ登録しない。
+       途中版が最大6件の履歴枠を埋めて過去の完成版を押し出すのを防ぐ（完成版だけを登録する）。 */
+    const verNum = (!o.noHistory && !truncated)
+      ? registerArtifactVersion(isSvg ? "svg" : "html", title, src, false)
+      : null;
+    return artifactBoxHtml(id, isSvg ? "svg" : "html", title, src, truncated, verNum);
   }
 
   /** アーティファクト枠が履歴の何番目を表示しているか（無ければ -1） */
@@ -1390,14 +1395,14 @@
       const canNext = idx < total - 1;
       slot.hidden = false;
       slot.innerHTML =
-        '<button type="button" class="art-nav" data-art="prev" aria-label="前の版へ戻す" title="' +
-          (canPrev ? "前の版へ戻す（v" + artifactHistory[idx - 1].num + "）" : "これより前の版はありません") + '"' + (canPrev ? "" : " disabled") + ">" +
+        '<button type="button" class="art-nav" data-art="prev" aria-label="会話内の直近アーティファクト履歴で前の版へ戻す" title="' +
+          (canPrev ? "会話内の直近アーティファクト履歴: 前の版へ戻す（v" + artifactHistory[idx - 1].num + "）" : "会話内の直近アーティファクト履歴: これより前の版はありません") + '"' + (canPrev ? "" : " disabled") + ">" +
           CHEVRON_LEFT_ICON + "</button>" +
-        '<span class="art-ver" title="現在 v' + cur.num + " / 最新 v" + latest.num + '">v' + cur.num + " / v" + latest.num + "</span>" +
-        '<button type="button" class="art-nav" data-art="next" aria-label="次の版へ進む" title="' +
-          (canNext ? "次の版へ進む（v" + artifactHistory[idx + 1].num + "）" : "最新の版です") + '"' + (canNext ? "" : " disabled") + ">" +
+        '<span class="art-ver" title="会話内の直近アーティファクト履歴: 現在 v' + cur.num + " / 最新 v" + latest.num + '">v' + cur.num + " / v" + latest.num + "</span>" +
+        '<button type="button" class="art-nav" data-art="next" aria-label="会話内の直近アーティファクト履歴で次の版へ進む" title="' +
+          (canNext ? "会話内の直近アーティファクト履歴: 次の版へ進む（v" + artifactHistory[idx + 1].num + "）" : "会話内の直近アーティファクト履歴: 最新の版です") + '"' + (canNext ? "" : " disabled") + ">" +
           CHEVRON_RIGHT_ICON + "</button>" +
-        (canNext ? '<button type="button" class="art-latest" data-art="latest" title="最新の版へ戻す">最新へ</button>' : "");
+        (canNext ? '<button type="button" class="art-latest" data-art="latest" aria-label="会話内の直近アーティファクト履歴の最新の版へ戻す" title="会話内の直近アーティファクト履歴: 最新の版へ戻す">最新へ</button>' : "");
     });
   }
 
@@ -6703,7 +6708,7 @@
   function renderModelPanel(names) {
     const panel = $("op-model-panel");
     panel.replaceChildren();
-    /* 一覧に出す実モデル（重複・自動を除く）。生存数（利用可能 X/Y）の分母に使う */
+    /* 一覧に出す実モデル（重複・自動を除く）。制限外 X/Y の分母に使う */
     const bases = [];
     for (const n of names) {
       const b = protoBase(n);
@@ -6723,13 +6728,14 @@
       head.appendChild(scope);
     }
     panel.appendChild(head);
-    /* v6.10: クールダウン中のモデルを除いた「今すぐ使えるモデル数」を小さくモノクロ表示 */
+    /* v6.10: クールダウン（429/402）中でないモデル数を小さくモノクロ表示。
+       「利用可能」だと実稼働確認に読めるため、クールダウン制限の外にある数であることが一目で分かる表記にする。 */
     if (bases.length) {
       const coolingCount = bases.filter((b) => isCoolingDown(b)).length;
       const avail = document.createElement("div");
       avail.className = "op-alive";
-      avail.textContent = "利用可能 " + (bases.length - coolingCount) + "/" + bases.length;
-      avail.title = "クールダウン（429/402）中でなく、すぐ使えるモデルの数（全 " + bases.length + " モデル中）" +
+      avail.textContent = "制限外 " + (bases.length - coolingCount) + "/" + bases.length;
+      avail.title = "クールダウン（429/402）制限の外にあるモデルの数（全 " + bases.length + " モデル中・実稼働確認ではありません）" +
         (coolingCount ? "・停止中 " + coolingCount : "");
       panel.appendChild(avail);
     }
