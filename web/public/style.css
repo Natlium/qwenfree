@@ -826,9 +826,9 @@ header .logo .free { color: #93a5e8; }
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 4px 4px 6px;
 }
-.op-panel .op-head strong { font-size: 12px; letter-spacing: .06em; color: #93a5e8; }
+.op-panel .op-head strong { font-size: 12px; letter-spacing: .06em; color: #93a5e8; flex: 0 0 auto; white-space: nowrap; }
 .op-panel .op-scope {
-  font-size: 11px; color: #8b94a8; letter-spacing: .02em;
+  font-size: 11px; color: #8b94a8; letter-spacing: .02em; min-width: 0; text-align: right; line-height: 1.45;
   border: 1px solid #2b2b2b; border-radius: 2px; padding: 1px 6px;
 }
 .op-panel .op-note { color: #999999; font-size: 12.5px; line-height: 1.6; padding: 4px 8px; }
@@ -1018,6 +1018,14 @@ header .logo .free { color: #93a5e8; }
 .op-group-label {
   flex: 0 0 100%; padding: 4px 4px 2px; font-size: 11px; letter-spacing: .08em; color: #93a5e8;
 }
+/* v6.10: モデル一覧の開発会社ごとの見出し（絵文字なし。既存のグループ見出しを流用し、薄い罫線で区切る） */
+.op-group-label.op-brand {
+  margin-top: 4px; padding-top: 7px; border-top: 1px solid #1f1f1f;
+  color: #b9c2d9; letter-spacing: .1em;
+}
+/* v6.10: 設定のモデル選択（optgroup）の文字色を暗い背景に揃える */
+.field select optgroup { color: #93a5e8; background: #050505; font-weight: 700; }
+.field select option { color: #f2f2f2; background: #050505; font-weight: 400; }
 /* v6.8 fix: 1モデル1行。★＋名前を横に並べ、長い名前は名前側で折り返す */
 .op-row { display: flex; align-items: center; gap: 0; width: 100%; max-width: 100%; flex: 0 0 100%; }
 .op-star {

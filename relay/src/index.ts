@@ -18,6 +18,8 @@ export { RelayRoom, FeedbackBox, PairBox, RateBox };
  * - Groq（2026-12-15 に標準へ統合）: モデル ID の "groq/" 接頭辞で振り分け、Groq の OpenAI 互換 API へ転送
  * - Gemini（2026-12-17 に標準へ統合）: モデル ID の "gemini/" 接頭辞で振り分け、Google AI Studio の
  *   OpenAI 互換 API へ転送（無料枠で日本語応答を確認した 4 モデルだけを一覧に出す）
+ * - OpenRouter（2026-12-18 に標準へ統合）: モデル ID の "openrouter/" 接頭辞で振り分け、OpenRouter の
+ *   OpenAI 互換 API へ転送（無料チャットモデルだけ。同じモデルは他プロバイダと 1 件に統合する）
  * - Web 検索: GET /search?q=... （上流は固定。タイトル・URL・スニペットの JSON を返す）
  * - 天気: GET /weather?q=... （Open-Meteo の地名検索＋予報。API キー不要・上流固定）
  * - ニュース: GET /news?q=... （Google News RSS → NHK / Yahoo の順。上流固定）
@@ -253,6 +255,39 @@ function prepareGeminiPayload(body: Record<string, unknown>, model: string): Rec
   return payload;
 }
 
+/* ------------------------------------------------------------------------------------------------
+ * OpenRouter（2026-12-18・ユーザーの指示「組み込んで、同じモデルがあったらそれらを一つにもまとめてほしい」）
+ *
+ * 標準（Default API）の一覧に "openrouter/" 接頭辞つきで無料チャットモデルを並べ、この接頭辞が
+ * 付いたモデルだけを OpenRouter の OpenAI 互換 API へ振り分ける。上流 URL はこの定数だけ（SSRF 防止）。
+ * API キーは secret: wrangler secret put OPENROUTER_API_KEY（値はコード・ログ・報告に書かない）。
+ * - 一覧は OpenRouter /models から無料（pricing.prompt == 0 && pricing.completion == 0 または :free）の
+ *   チャットモデルだけを抜く。google/lyria-*（音楽生成）や音声・画像生成、ツール呼び出し専用は外す。
+ * - 有料モデルは呼ばせない（チャット時に上流の無料判定を満たす ID だけ許可する）。
+ * - 同じモデルの統合: ~ エイリアス（~z-ai/glm-latest:free → z-ai/glm-5.3:free）と、他プロバイダ
+ *   （TokenHarbor / Groq / Gemini / OrcaRouter）と正規化したベース名が同じモデルは 1 件にまとめる。
+ *   裏では routes に生きているルートを並べ、429 / 402 / 5xx のとき runFailover で別ルートへ逃がす。
+ * ---------------------------------------------------------------------------------------------- */
+const OPENROUTER_UPSTREAM_BASE = "https://openrouter.ai/api/v1";
+const OPENROUTER_MODEL_PREFIX = "openrouter/";
+const OPENROUTER_MODEL_ID_PATTERN = /^[A-Za-z0-9._:/~+-]{1,140}$/;
+const OPENROUTER_APP_REFERER = "https://room-chat.natlium0000.workers.dev";
+const OPENROUTER_APP_TITLE = "QwenFree";
+const OPENROUTER_MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
+/** チャットではないもの（音楽生成 lyria、音声・画像生成、埋め込み、ツール呼び出し専用）を外す目印 */
+const OPENROUTER_NON_CHAT_PATTERN =
+  /(lyria|music|audio|tts|speech|whisper|transcri|image[-_]?gen|embed|rerank|moderation|guard|safeguard|(^|\/)toolcall(-fast)?(:|$))/i;
+
+function openrouterApiKey(env: Env): string {
+  return (env.OPENROUTER_API_KEY || "").trim();
+}
+function openrouterModelId(model: string): string {
+  return model.slice(OPENROUTER_MODEL_PREFIX.length);
+}
+function openrouterRequestHeaders(): Record<string, string> {
+  return { "HTTP-Referer": OPENROUTER_APP_REFERER, "X-Title": OPENROUTER_APP_TITLE };
+}
+
 /** proto-type の接頭辞を落としたモデル ID */
 function stripTurboPrefix(model: string): string {
   return model.startsWith(TURBO_PROTO_PREFIX) ? model.slice(TURBO_PROTO_PREFIX.length) : model;
@@ -428,6 +463,87 @@ async function fetchUpstreamModels(base: string, auth: string): Promise<unknown[
   return data.data;
 }
 
+/* ------------------------------------------------------------------------------------------------
+ * OpenRouter の無料チャットモデル一覧と、プロバイダをまたぐ同名モデルの統合（2026-12-18）
+ * ---------------------------------------------------------------------------------------------- */
+
+type OpenRouterModelEntry = Record<string, unknown>;
+
+let openRouterModelsCache: { at: number; raw: OpenRouterModelEntry[] } | null = null;
+
+/** モデル ID を「実質同じモデル」の判定キーにする（接頭辞・ベンダー・:free・日付つき -free を除く） */
+function normalizeModelKey(id: string): string {
+  let s = String(id || "").toLowerCase().trim();
+  s = s.replace(/^openrouter\//, "");
+  if (s === "openrouter/free") return s;
+  s = s.replace(/^~/, "");
+  const datedFree = /-free$/.test(s);
+  s = s.replace(/:free$/, "").replace(/-free$/, "");
+  const slash = s.lastIndexOf("/");
+  if (slash >= 0) s = s.slice(slash + 1);
+  /* deepseek/deepseek-v4.1-flash-1214-free のような日付つき無料 ID は日付を落として基本名に揃える */
+  if (datedFree) s = s.replace(/-\d{4}(?:-[a-z0-9]+)?$/, "");
+  return s.replace(/[^a-z0-9.+_-]/g, "");
+}
+
+function isOpenRouterFreeChatModel(entry: OpenRouterModelEntry): boolean {
+  const id = typeof entry.id === "string" ? entry.id : "";
+  if (!id || OPENROUTER_NON_CHAT_PATTERN.test(id)) return false;
+  const pricing = entry.pricing as Record<string, unknown> | undefined;
+  const zero = (v: unknown) => v !== null && v !== undefined && String(v).trim() !== "" && Number(v) === 0;
+  const freePrice = !!pricing && zero(pricing.prompt) && zero(pricing.completion);
+  if (!freePrice && !/:free$/.test(id)) return false;
+  const arch = entry.architecture as Record<string, unknown> | undefined;
+  const outs = arch && Array.isArray(arch.output_modalities)
+    ? arch.output_modalities.map((v) => String(v).toLowerCase())
+    : [];
+  if (outs.length) {
+    if (!outs.includes("text")) return false;
+    if (outs.includes("audio") || outs.includes("image")) return false; /* 音楽・音声・画像生成はチャットではない */
+  }
+  return true;
+}
+
+/** ~ エイリアスの実体（alias_target.slug）を :free 付きの上流 ID にする（無ければ空） */
+function openRouterAliasTarget(entry: OpenRouterModelEntry): string {
+  const target = entry.alias_target as Record<string, unknown> | undefined;
+  const slug = target && typeof target.slug === "string" ? target.slug.trim() : "";
+  if (!slug) return "";
+  return /:free$/.test(slug) ? slug : slug + ":free";
+}
+
+async function getOpenRouterModels(env: Env): Promise<{ raw: OpenRouterModelEntry[]; free: OpenRouterModelEntry[] }> {
+  const now = Date.now();
+  if (openRouterModelsCache && now - openRouterModelsCache.at < OPENROUTER_MODELS_CACHE_TTL_MS) {
+    return { raw: openRouterModelsCache.raw, free: openRouterModelsCache.raw.filter(isOpenRouterFreeChatModel) };
+  }
+  const key = openrouterApiKey(env);
+  const headers: Record<string, string> = { Accept: "application/json", ...openrouterRequestHeaders() };
+  if (key) headers.Authorization = "Bearer " + key;
+  const res = await fetch(OPENROUTER_UPSTREAM_BASE + "/models", { method: "GET", headers });
+  if (!res.ok) throw new UpstreamModelsError(res.status, await upstreamDetail(res));
+  const data = (await res.json().catch(() => null)) as { data?: unknown } | null;
+  if (!data || !Array.isArray(data.data)) throw new UpstreamModelsError(502, "OpenRouter のモデル一覧の形式が想定と違います。");
+  const raw = data.data.filter(
+    (m): m is OpenRouterModelEntry =>
+      !!m && typeof m === "object" && !Array.isArray(m) && typeof (m as OpenRouterModelEntry).id === "string",
+  );
+  openRouterModelsCache = { at: now, raw };
+  return { raw, free: raw.filter(isOpenRouterFreeChatModel) };
+}
+
+/** チャットで呼んでよい OpenRouter モデルか（無料判定を満たすものだけ。有料モデルを呼ばせない） */
+async function isAllowedOpenRouterModel(env: Env, id: string): Promise<boolean> {
+  try {
+    const { raw } = await getOpenRouterModels(env);
+    const hit = raw.find((m) => m.id === id);
+    return !!hit && isOpenRouterFreeChatModel(hit);
+  } catch {
+    /* 一覧が取れないときは、無料を示す ID だけ通す（有料 ID は通さない） */
+    return /:free$/.test(id) || id === "openrouter/free";
+  }
+}
+
 /** サーバー側の API キー（新しい DEFAULT_API_KEY を優先し、旧 NVIDIA_API_KEY はフォールバック） */
 function serverApiKey(env: Env): string {
   return env.DEFAULT_API_KEY || env.NVIDIA_API_KEY || "";
@@ -520,6 +636,8 @@ interface Env {
   ORCAROUTER_API_KEY?: string;
   /** Gemini の無料モデル用の API キー（Google AI Studio。wrangler secret put GEMINI_API_KEY） */
   GEMINI_API_KEY?: string;
+  /** OpenRouter の無料モデル用の API キー（wrangler secret put OPENROUTER_API_KEY） */
+  OPENROUTER_API_KEY?: string;
   /** v6.7: GET /feedback/list を開ける管理者トークン（wrangler secret） */
   FEEDBACK_ADMIN_TOKEN?: string;
 }
@@ -822,7 +940,7 @@ export default {
  * 3) GET /v1/models は停止中のモデルに cooldown_until / cooldown_reason / cooldown_seconds_left を付ける。
  * ---------------------------------------------------------------------------------------------- */
 
-type ChatProvider = "tokenharbor" | "groq" | "gemini" | "orcarouter";
+type ChatProvider = "tokenharbor" | "groq" | "gemini" | "orcarouter" | "openrouter";
 
 interface ChatRoute {
   provider: ChatProvider;
@@ -866,6 +984,9 @@ function geminiRoute(id: string): ChatRoute {
 function orcarouterRoute(modelId = LV30_MODEL): ChatRoute {
   return { provider: "orcarouter", upstreamId: ORCAROUTER_MODEL, modelId };
 }
+function openrouterRoute(id: string, modelId?: string): ChatRoute {
+  return { provider: "openrouter", upstreamId: id, modelId: modelId || OPENROUTER_MODEL_PREFIX + id };
+}
 function routeKey(route: ChatRoute): string {
   return route.provider + ":" + route.upstreamId;
 }
@@ -873,6 +994,7 @@ function routeBase(env: Env, route: ChatRoute): string {
   if (route.provider === "groq") return GROQ_UPSTREAM_BASE;
   if (route.provider === "gemini") return GEMINI_UPSTREAM_BASE;
   if (route.provider === "orcarouter") return ORCAROUTER_UPSTREAM_BASE;
+  if (route.provider === "openrouter") return OPENROUTER_UPSTREAM_BASE;
   return upstreamBase(env);
 }
 
@@ -885,6 +1007,10 @@ function routeAuth(request: Request, env: Env, route: ChatRoute): string {
   }
   if (route.provider === "orcarouter") {
     const key = orcarouterApiKey(env);
+    return key ? "Bearer " + key : "";
+  }
+  if (route.provider === "openrouter") {
+    const key = openrouterApiKey(env);
     return key ? "Bearer " + key : "";
   }
   return clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
@@ -900,6 +1026,10 @@ function resolveChatRoute(model: string): ChatRoute | null {
   if (m.startsWith(GEMINI_MODEL_PREFIX)) {
     const id = geminiModelId(m);
     return isKnownGeminiModel(id) ? geminiRoute(id) : null;
+  }
+  if (m.startsWith(OPENROUTER_MODEL_PREFIX)) {
+    const id = openrouterModelId(m);
+    return OPENROUTER_MODEL_ID_PATTERN.test(id) ? openrouterRoute(id) : null;
   }
   if (!/^[A-Za-z0-9._:/@+-]{1,120}$/.test(m)) return null;
   return tokenharborRoute(m);
@@ -982,15 +1112,29 @@ function clearCooldown(route: ChatRoute): void {
 }
 
 /** /v1/models の 1 件に付ける停止の注記（停止していなければ空） */
-function cooldownFields(route: ChatRoute): Record<string, unknown> {
-  const entry = activeCooldown(route);
-  if (!entry) return {};
+function cooldownFieldsFromEntry(entry: CooldownEntry): Record<string, unknown> {
   return {
     cooldown_until: new Date(entry.until).toISOString(),
     cooldown_reason: entry.reason,
     cooldown_seconds_left: Math.max(1, Math.ceil((entry.until - Date.now()) / 1000)),
     cooldown_status: entry.status,
   };
+}
+function cooldownFields(route: ChatRoute): Record<string, unknown> {
+  const entry = activeCooldown(route);
+  return entry ? cooldownFieldsFromEntry(entry) : {};
+}
+/** 統合モデルの停止注記: 生きているルートが 1 つでもあれば停止ではない。全部止まったときだけ出す */
+function mergedCooldownFields(routes: ChatRoute[]): Record<string, unknown> {
+  if (!routes.length) return {};
+  const paused: { route: ChatRoute; entry: CooldownEntry }[] = [];
+  for (const route of routes) {
+    const entry = activeCooldown(route);
+    if (entry) paused.push({ route, entry });
+  }
+  if (paused.length < routes.length) return {};
+  const soonest = paused.reduce((a, b) => (a.entry.until <= b.entry.until ? a : b));
+  return cooldownFieldsFromEntry(soonest.entry);
 }
 
 /**
@@ -1018,6 +1162,7 @@ function fallbackChain(request: Request, env: Env, primary: ChatRoute | null): C
     geminiRoute("gemini-3.1-flash-lite"),
     tokenharborRoute(TURBO_FALLBACK_MODEL),
     orcarouterRoute(ORCAROUTER_MODEL),
+    openrouterRoute("nvidia/nemotron-3-ultra-550b-a55b:free"),
   ];
   const out: ChatRoute[] = [];
   for (const route of order) {
@@ -1038,6 +1183,7 @@ function autoPrimaryRoute(request: Request, env: Env): ChatRoute | null {
     geminiRoute("gemini-3-flash-preview"),
     groqRoute(TURBO_GROQ_MODEL),
     orcarouterRoute(ORCAROUTER_MODEL),
+    openrouterRoute("nvidia/nemotron-3-ultra-550b-a55b:free"),
   ];
   for (const route of order) {
     if (activeCooldown(route)) continue;
@@ -1069,7 +1215,9 @@ async function forwardChat(
   if (!auth) return null;
   let payload: Record<string, unknown> = { ...body, model: route.upstreamId };
   if (opts.messages) payload.messages = opts.messages;
-  if (route.provider === "groq" || route.provider === "orcarouter") delete payload.chat_template_kwargs;
+  if (route.provider === "groq" || route.provider === "orcarouter" || route.provider === "openrouter") {
+    delete payload.chat_template_kwargs;
+  }
   if (route.provider === "gemini") payload = prepareGeminiPayload(payload, route.upstreamId);
   if (route.provider === "orcarouter") {
     const effort = opts.reasoningEffort || String(payload.reasoning_effort || "low");
@@ -1084,6 +1232,7 @@ async function forwardChat(
     payload,
     accept,
     Number(opts.timeoutMs) || 0,
+    route.provider === "openrouter" ? openrouterRequestHeaders() : undefined,
   );
   let detail = attempt.detail;
   if (!attempt.res.ok) {
@@ -1097,11 +1246,17 @@ async function forwardChat(
   return { res: attempt.res, detail };
 }
 
-/** 停止したモデルをヘッダー用の 1 行にする（model|status|残り秒 をカンマ区切り） */
+/** 停止したモデルをヘッダー用の 1 行にする（model|status|残り秒 をカンマ区切り。同じ表示名は長い方を残す） */
 function pausedHeaderValue(list: { route: ChatRoute; entry: CooldownEntry }[]): string {
   const now = Date.now();
-  return list
-    .map(({ route, entry }) => route.modelId + "|" + entry.status + "|" + Math.max(1, Math.ceil((entry.until - now) / 1000)))
+  const byModel = new Map<string, { status: number; seconds: number }>();
+  for (const { route, entry } of list) {
+    const seconds = Math.max(1, Math.ceil((entry.until - now) / 1000));
+    const prev = byModel.get(route.modelId);
+    if (!prev || seconds > prev.seconds) byModel.set(route.modelId, { status: entry.status, seconds });
+  }
+  return [...byModel.entries()]
+    .map(([modelId, v]) => modelId + "|" + v.status + "|" + v.seconds)
     .filter((v) => v.length > 0 && !/[,\n]/.test(v))
     .join(",");
 }
@@ -1257,7 +1412,9 @@ function failoverError(
     ? "Gemini の API がエラーを返しました。"
     : outcome.lastRoute && outcome.lastRoute.provider === "groq"
       ? "Groq の API がエラーを返しました。"
-      : "上流 API がエラーを返しました。";
+      : outcome.lastRoute && outcome.lastRoute.provider === "openrouter"
+        ? "OpenRouter の API がエラーを返しました。"
+        : "上流 API がエラーを返しました。";
   const status = outcome.lastStatus >= 500 ? 502 : outcome.lastStatus || 502;
   return errorJson(
     status,
@@ -1269,29 +1426,112 @@ function failoverError(
   );
 }
 
+/* ------------------------------------------------------------------------------------------------
+ * /v1/models の統合と重複まとめ（2026-12-18・OpenRouter 無料モデル追加に伴う）
+ *
+ * 1) TokenHarbor / Groq / Gemini / OpenRouter の候補を、正規化したベース名（normalizeModelKey）で
+ *    グループ化し、同じモデルは 1 件だけ返す。
+ * 2) 代表は「無料・標準で使えるもの」を優先する（TokenHarbor :free → OpenRouter 無料 → Groq → Gemini
+ *    の順。TokenHarbor の有料ルートは代表にも逃がし先にも使わない）。
+ * 3) 代表の entry.routes に裏のルート（生きているプロバイダ）を並べ、チャット時は
+ *    sameModelAlternatives で 429 / 402 / 5xx の逃がし先に使う。
+ * ---------------------------------------------------------------------------------------------- */
+
+interface ModelCandidate {
+  /* 一覧に出すときの元オブジェクト（cooldown は後で付ける） */
+  entry: Record<string, unknown>;
+  route: ChatRoute;
+  provider: ChatProvider;
+  /* 優先度（小さいほど優先）: TH無料1 / OR直1.5 / OR無料2 / ORエイリアス2.5 / Groq3 / Gemini4 / TH有料5 */
+  rank: number;
+  order: number;
+  key: string;
+  /* 単独では一覧に出さない（他プロバイダとの統合用に裏で持つルート） */
+  hidden: boolean;
+  /* OpenRouter の ~ エイリアス（実体にまとめ、代表にはしない） */
+  alias: boolean;
+}
+
+const MERGED_ROUTES_CACHE_TTL_MS = 5 * 60 * 1000;
+let mergedRoutesCache: { at: number; byRoute: Map<string, ChatRoute[]> } | null = null;
+
+/** 他プロバイダと同名になる既知の無料ルート（isolate をまたいでも効く最低限の保険） */
+function builtinEquivalentRoutes(route: ChatRoute): ChatRoute[] {
+  if (normalizeModelKey(route.upstreamId) !== "deepseek-v4.1-flash") return [];
+  if (route.provider === "tokenharbor" && route.upstreamId === "deepseek-v4.1-flash:free") {
+    /* TokenHarbor の無料 deepseek-v4.1-flash と、Lv30/Lv50 でも使う OrcaRouter の同じモデル */
+    return [{ provider: "orcarouter", upstreamId: ORCAROUTER_MODEL, modelId: route.modelId }];
+  }
+  if (route.provider === "orcarouter" && route.upstreamId === ORCAROUTER_MODEL) {
+    return [{ provider: "tokenharbor", upstreamId: "deepseek-v4.1-flash:free", modelId: route.modelId }];
+  }
+  return [];
+}
+
+/** 統合されたモデルの「別ルート」（生きていて・キーがあり・冷却中でない順） */
+function sameModelAlternatives(request: Request, env: Env, route: ChatRoute): ChatRoute[] {
+  if (route.provider === "orcarouter") return [];
+  const cached = mergedRoutesCache && Date.now() - mergedRoutesCache.at < MERGED_ROUTES_CACHE_TTL_MS
+    ? mergedRoutesCache.byRoute.get(routeKey(route)) || []
+    : [];
+  let list = cached.length ? cached.slice() : [route];
+  if (list.length <= 1) {
+    const built = builtinEquivalentRoutes(route);
+    if (built.length) list = list.concat(built);
+  }
+  const out: ChatRoute[] = [];
+  for (const r of list) {
+    if (routeKey(r) === routeKey(route)) continue;
+    if (activeCooldown(r)) continue;
+    if (!routeAuth(request, env, r)) continue;
+    if (out.some((x) => routeKey(x) === routeKey(r))) continue;
+    out.push(r);
+  }
+  return out;
+}
+
 async function handleModels(request: Request, env: Env, cors: Record<string, string>): Promise<Response> {
   const rate = await checkRate(env, clientIp(request), "models", RATE_MODELS);
   if (rate.limited) return tooMany("リクエストが多すぎます。しばらく待ってください。", rate.retryAfter, cors);
 
   const tokenAuth = clientAuthorization(request) || (serverApiKey(env) ? "Bearer " + serverApiKey(env) : "");
   const groqAuth = groqAuthorization(request, env);
-  if (!tokenAuth && !groqAuth) return errorJson(503, "サーバーの API キーが未設定です。", cors);
+  const openrouterKey = openrouterApiKey(env);
+  const geminiKey = geminiApiKey(env);
+  if (!tokenAuth && !groqAuth && !openrouterKey && !geminiKey) {
+    return errorJson(503, "サーバーの API キーが未設定です。", cors);
+  }
 
   /* 2026-12-15: 標準（Default API）の一覧は TokenHarbor（:free）と Groq の統合。
-     Promise.allSettled で並列に取り、片方が一時エラーでももう片方は返す。 */
-  const [token, groq] = await Promise.allSettled([
+     2026-12-17 に Gemini、2026-12-18 に OpenRouter の無料モデルを加えた。
+     Promise.allSettled で並列に取り、どれかが一時エラーでも残りは返す。 */
+  const [token, groq, openrouter] = await Promise.allSettled([
     tokenAuth ? fetchUpstreamModels(upstreamBase(env), tokenAuth) : Promise.reject(new UpstreamModelsError(503, "")),
     groqAuth ? fetchUpstreamModels(GROQ_UPSTREAM_BASE, groqAuth) : Promise.reject(new UpstreamModelsError(503, "")),
+    openrouterKey ? getOpenRouterModels(env).then((r) => r.free) : Promise.reject(new UpstreamModelsError(503, "")),
   ]);
 
-  const models: unknown[] = [];
+  const candidates: ModelCandidate[] = [];
+  const addCandidate = (c: Omit<ModelCandidate, "order">) => {
+    candidates.push({ ...c, order: candidates.length });
+  };
+
   if (token.status === "fulfilled") {
     for (const entry of token.value) {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const model = entry as Record<string, unknown>;
       const id = typeof model.id === "string" ? model.id : "";
-      /* 429 / 402 で停止中のモデルには回復予定を付ける（フロントの「一時停止中」表示に使う）。 */
-      models.push(id ? { ...model, ...cooldownFields(tokenharborRoute(id)) } : model);
+      if (!id) continue;
+      const free = /:free$/.test(id);
+      addCandidate({
+        entry: { ...model },
+        route: tokenharborRoute(id),
+        provider: "tokenharbor",
+        rank: free ? 1 : 5,
+        key: normalizeModelKey(id),
+        hidden: false,
+        alias: false,
+      });
     }
   }
   if (groq.status === "fulfilled") {
@@ -1301,12 +1541,20 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
       if (!isGroqChatModel(model)) continue;
       /* ID は groq/ 接頭辞付きで返す（TokenHarbor 側の ID と衝突させず、チャット時の振り分けに使う）。
          owned_by・context_window などの元の項目はそのまま残す。 */
-      models.push({
-        ...model,
-        id: GROQ_MODEL_PREFIX + String(model.id),
-        upstream_id: String(model.id),
+      const upstreamId = String(model.id);
+      addCandidate({
+        entry: {
+          ...model,
+          id: GROQ_MODEL_PREFIX + upstreamId,
+          upstream_id: upstreamId,
+          provider: "groq",
+        },
+        route: groqRoute(upstreamId),
         provider: "groq",
-        ...cooldownFields(groqRoute(String(model.id))),
+        rank: 3,
+        key: normalizeModelKey(upstreamId),
+        hidden: false,
+        alias: false,
       });
     }
   }
@@ -1314,23 +1562,114 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
   /* Gemini（Google AI Studio）の無料モデルは "gemini/" 接頭辞で返す（チャット時の振り分けに使う）。
      上流の一覧（73 件）には画像・音声・embedding・利用終了モデルも混ざるので、実測で日本語応答が
      安定した 4 件だけを載せる。キーが未設定のときは一覧に出さない。 */
-  if (geminiApiKey(env)) {
+  if (geminiKey) {
     for (const m of GEMINI_MODELS) {
-      models.push({
-        id: GEMINI_MODEL_PREFIX + m.id,
-        object: "model",
-        owned_by: "google",
+      addCandidate({
+        entry: {
+          id: GEMINI_MODEL_PREFIX + m.id,
+          object: "model",
+          owned_by: "google",
+          provider: "gemini",
+          upstream_id: m.id,
+          description: m.description,
+        },
+        route: geminiRoute(m.id),
         provider: "gemini",
-        upstream_id: m.id,
-        description: m.description,
-        ...cooldownFields(geminiRoute(m.id)),
+        rank: 4,
+        key: normalizeModelKey(m.id),
+        hidden: false,
+        alias: false,
       });
     }
   }
 
+  /* OpenRouter の無料チャットモデルは "openrouter/" 接頭辞で返す。~ エイリアスは実体と同じキーに
+     入れて統合し（代表は実体側）、alias_target があればその実体名で正規化する。 */
+  if (openrouter.status === "fulfilled") {
+    for (const model of openrouter.value) {
+      const id = String(model.id || "");
+      if (!id) continue;
+      const alias = id.startsWith("~");
+      const target = openRouterAliasTarget(model);
+      const vendor = id.includes("/") ? id.slice(0, id.indexOf("/")) : "openrouter";
+      addCandidate({
+        entry: {
+          id: OPENROUTER_MODEL_PREFIX + id,
+          object: "model",
+          owned_by: vendor,
+          provider: "openrouter",
+          upstream_id: id,
+          name: typeof model.name === "string" ? model.name : id,
+          context_length: model.context_length,
+        },
+        route: openrouterRoute(id),
+        provider: "openrouter",
+        rank: alias ? 2.5 : 2,
+        key: normalizeModelKey(target || id),
+        hidden: false,
+        alias,
+      });
+    }
+  }
+
+  /* OrcaRouter の無料ルート（Lv30/Lv50 の上流）は単独では一覧に出さず、同じモデル
+     （TokenHarbor の deepseek-v4.1-flash:free）があるときの逃がし先として裏で持つ。 */
+  if (orcarouterApiKey(env)) {
+    addCandidate({
+      entry: {},
+      route: { provider: "orcarouter", upstreamId: ORCAROUTER_MODEL, modelId: LV30_MODEL },
+      provider: "orcarouter",
+      rank: 1.5,
+      key: normalizeModelKey(ORCAROUTER_MODEL),
+      hidden: true,
+      alias: false,
+    });
+  }
+
+  /* 正規化したベース名でグループ化し、同じモデルは 1 件にまとめる */
+  const groups = new Map<string, ModelCandidate[]>();
+  for (const c of candidates) {
+    const list = groups.get(c.key);
+    if (list) list.push(c);
+    else groups.set(c.key, [c]);
+  }
+
+  const models: unknown[] = [];
+  const byRoute = new Map<string, ChatRoute[]>();
+  const emitted = new Set<string>();
+  for (const c of candidates) {
+    if (emitted.has(c.key)) continue;
+    emitted.add(c.key);
+    const members = groups.get(c.key) || [c];
+    const real = members.filter((m) => !m.hidden);
+    if (!real.length) continue;
+    /* 代表: 優先度が最も高いもの（同点は先に出たもの）。エイリアスは実体に負ける */
+    const primary = real.slice().sort((a, b) => a.rank - b.rank || a.order - b.order)[0];
+    /* 逃がしに使うルート: 代表のほかは無料・標準で使えるプロバイダだけ（TokenHarbor の有料ルートは外す）。
+       OrcaRouter の直ルート（hidden）は代表が見えているときだけ逃がし先として使う。 */
+    const usable = members
+      .filter((m) => m === primary || (m.rank <= 4 && !m.alias))
+      .sort((a, b) => a.rank - b.rank || a.order - b.order);
+    const routes: ChatRoute[] = [];
+    for (const m of usable) {
+      if (routes.some((r) => routeKey(r) === routeKey(m.route))) continue;
+      routes.push({ ...m.route, modelId: primary.route.modelId });
+    }
+    if (!routes.length) routes.push({ ...primary.route, modelId: primary.route.modelId });
+    for (const m of members) byRoute.set(routeKey(m.route), routes);
+
+    const entry: Record<string, unknown> = { ...primary.entry, ...mergedCooldownFields(routes) };
+    if (routes.length > 1) {
+      entry.routes = routes.map((r) => ({ provider: r.provider, upstream_id: r.upstreamId }));
+      entry.merged = true;
+    }
+    models.push(entry);
+  }
+  mergedRoutesCache = { at: Date.now(), byRoute };
+
   if (!models.length) {
-    /* どちらからも取れなかったときだけエラー。TokenHarbor（主）のエラーを優先して返す。 */
-    const failure = [token, groq].find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
+    /* どれからも取れなかったときだけエラー。TokenHarbor（主）のエラーを優先して返す。 */
+    const failure = [token, groq, openrouter].find((r) => r.status === "rejected") as PromiseRejectedResult | undefined;
     const reason = failure ? failure.reason : null;
     if (reason instanceof UpstreamModelsError && reason.status !== 503) {
       const status = reason.status >= 500 ? 502 : reason.status;
@@ -1426,8 +1765,8 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
   }
 
   /* "groq/" で始まるモデルは Groq へ、"gemini/" で始まるモデルは Google AI Studio へ、
-     それ以外は TokenHarbor（UPSTREAM_BASE）へ。ルートが決まったら、429 / 402 のときは
-     生きているモデルへ自動で逃がす（runFailover）。 */
+     "openrouter/" で始まるモデルは OpenRouter へ、それ以外は TokenHarbor（UPSTREAM_BASE）へ。
+     ルートが決まったら、429 / 402 / 5xx のときは生きているモデルへ自動で逃がす（runFailover）。 */
   const route = resolveChatRoute(body.model);
   if (!route) {
     if (body.model.startsWith(GEMINI_MODEL_PREFIX)) {
@@ -1437,15 +1776,30 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
         cors,
       );
     }
+    if (body.model.startsWith(OPENROUTER_MODEL_PREFIX)) {
+      return errorJson(400, "その OpenRouter モデルは選べません（一覧の openrouter/ モデルから選んでください）。", cors);
+    }
     return errorJson(400, "モデル名が正しくありません。", cors);
+  }
+  if (route.provider === "openrouter" && !(await isAllowedOpenRouterModel(env, route.upstreamId))) {
+    return errorJson(
+      400,
+      "その OpenRouter モデルはこの接続では選べません（一覧の openrouter/ の無料モデルから選んでください）。",
+      cors,
+    );
   }
   if (!routeAuth(request, env, route)) {
     if (route.provider === "gemini") return errorJson(503, "サーバーの Gemini キー（GEMINI_API_KEY）が未設定です。", cors);
     if (route.provider === "groq") return errorJson(503, "サーバーの Groq キーが未設定です。", cors);
+    if (route.provider === "openrouter") {
+      return errorJson(503, "サーバーの OpenRouter キー（OPENROUTER_API_KEY）が未設定です。", cors);
+    }
     return errorJson(503, "サーバーの API キーが未設定です。", cors);
   }
 
-  const outcome = await runFailover(request, env, body as Record<string, unknown>, accept, route);
+  /* 同名モデルが別プロバイダにもあるときは、そちらを先の逃がし先にしてから通常の逃がしチェーンへ。 */
+  const chain = sameModelAlternatives(request, env, route).concat(fallbackChain(request, env, route));
+  const outcome = await runFailover(request, env, body as Record<string, unknown>, accept, route, { chain });
   if (outcome.res) {
     const extra: Record<string, string> = route.provider === "gemini" ? { "X-QwenFree-Gemini": route.modelId } : {};
     return relayServed(outcome.res, cors, outcome, route.modelId, extra);
@@ -1468,6 +1822,7 @@ async function postChatFetch(
   payload: unknown,
   accept: string,
   timeoutMs = 0,
+  extraHeaders: Record<string, string> = {},
 ): Promise<Response> {
   const init: RequestInit = {
     method: "POST",
@@ -1475,6 +1830,7 @@ async function postChatFetch(
       Authorization: auth,
       "Content-Type": "application/json",
       Accept: accept,
+      ...extraHeaders,
     },
     body: JSON.stringify(payload),
   };
@@ -1507,11 +1863,12 @@ async function postChatWithRetry(
   initial: Record<string, unknown>,
   accept: string,
   timeoutMs = 0,
+  extraHeaders: Record<string, string> = {},
 ): Promise<ChatAttempt> {
   let payload = initial;
   /* エラー本文は 1 度読むと消えるので、再試行のたびに覚えておき、最後の応答に添える */
   let failureDetail = "";
-  let upstream = await postChatFetch(baseUrl, auth, payload, accept, timeoutMs);
+  let upstream = await postChatFetch(baseUrl, auth, payload, accept, timeoutMs, extraHeaders);
 
   for (let retry = 0; !upstream.ok && retry < MAX_PARAM_RETRIES; retry += 1) {
     if (upstream.status !== 400 && upstream.status !== 422) break;
@@ -1525,7 +1882,7 @@ async function postChatWithRetry(
       const key = unsupported[1];
       if (key !== "model" && key !== "messages" && key in payload) {
         delete payload[key];
-        upstream = await postChatFetch(baseUrl, auth, payload, accept, timeoutMs);
+        upstream = await postChatFetch(baseUrl, auth, payload, accept, timeoutMs, extraHeaders);
         failureDetail = "";
         continue;
       }
@@ -1540,7 +1897,7 @@ async function postChatWithRetry(
         : MAX_TOKEN_FALLBACKS.find((v) => v < requested) || 0;
       if (next > 0) {
         payload = { ...payload, max_tokens: next };
-        upstream = await postChatFetch(baseUrl, auth, payload, accept, timeoutMs);
+        upstream = await postChatFetch(baseUrl, auth, payload, accept, timeoutMs, extraHeaders);
         failureDetail = "";
         continue;
       }
