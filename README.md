@@ -60,7 +60,7 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 
 - **中継（`relay/src/index.ts`）**: 上流が 429 / 402 を返したら `Retry-After`（またはエラー文の「try again in 5.5s」など）から
   回復までの秒数を出し、**プロバイダ＋上流モデル単位**でメモリに覚える（下限 5 秒・上限 24 時間・期限は延びる方向にだけ更新）。
-- **自動逃がし**: `qwenfree-turbo` / `auto` / `Lv50` / `Lv30` / 通常モデルのどれでも、主モデルが停止中・または上流が 429 / 402 / 5xx を
+- **自動逃がし**: `qwenfree-turbo` / `auto` / `Lv50+α` / `Lv50` / `Lv30` / 通常モデルのどれでも、主モデルが停止中・または上流が 429 / 402 / 5xx を
   返した時点で、生きている実用モデルへ自動で切り替えて回答する。
   優先順は **Groq `gpt-oss-120b` → Gemini `gemini-3.5-flash-lite` / `gemini-4-hydrogen` / `gemini-3-flash-preview` /
   `gemini-3.1-flash-lite` → TokenHarbor `deepseek-v4.1-flash:free` → OrcaRouter**（最大 3 候補・画像つきは Groq を除外）。
@@ -86,6 +86,30 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   （`Lv30` もそのまま残している）。
 - 429 / 402 の自動一時停止と自動逃がしは `Lv50` でもそのまま動く（OrcaRouter のクールダウンは `Lv30` と共有）。
   応答ヘッダーは `X-QwenFree-Lv50` / `X-QwenFree-Lv50-Shelf`。
+
+### v6.10 追加（2026-12-18）— 仮想モデル `Lv50+α`（思考内コードの複写・連結）
+
+- `Lv50` をそのまま残したうえで、上位モデル **`Lv50+α`**（ID `lv50-alpha`、表示名 `Lv50+α`）を追加した。
+  基盤は `Lv50` と同じ「AI図書館 v2 ＋ チャンク思考」で、上流も同じ OrcaRouter の
+  `deepseek/deepseek-v4.1-flash-1214-free`（無料。クールダウンは `Lv30` / `Lv50` と共有）。
+- **思考内コードの複写・連結**（`relay/src/lv50alpha.ts`）: 思考（reasoning）の中で書いたコードや
+  HTML / JS / CSS のブロックを `[[S1]]...[[/S1]]`、`[[S2]]...[[/S2]]` のように番号付きタグで保存し、
+  本文（content）では同じコードを書き直さず `[[1]]`、`[[2]]` のように参照タグを置くだけで、中継が
+  思考のスニペットへ即時展開する。`[[1]][[2]][[3]]` のように並べれば連結され、同じ番号の再利用もできる。
+  HTML の色コード `#fff` や Markdown の見出し `#` と衝突しない専用タグ。日常会話などコード不要なときは
+  タグを使わず普通に短く返す。
+- **ストリーム変換**（`relay/src/index.ts` の `relayLv50Alpha`）: SSE の `reasoning_content` / `reasoning` から
+  `[[S(\d+)]]...[[/S\1]]` を抽出して保持し、`content` の `[[(\d+)]]` を対応スニペットへ置換して流す。
+  ネットワークのチャンク境界・SSE 行境界・タグの途中（`[[` / `[[S1` / `[[1]` など）で切れても判定できるよう
+  バッファリングし、未知番号・未閉じタグはそのまま流す安全フォールバックを備える。非ストリーム JSON も同様に展開する。
+  展開は文字列置換のみで、既存の `esc()`・`sandbox="allow-scripts"`（`allow-same-origin` なし）・厳格 CSP は変更していない。
+  応答ヘッダーは `X-QwenFree-Lv50Alpha` / `X-QwenFree-Lv50Alpha-Shelf`。
+- **フロント**（`web/public/app.js`）: 標準（Default API）の一覧・コンポーザーのモデルパネル・比較パネルに
+  **`Lv50+α` を先頭（`Lv50` の上）、次に `Lv50`、`Lv30`…** の順で並べる（ID は `lv50-alpha`、`proto-type` 版は出さない）。
+  429 / 402 の一時停止表示・自動逃がしの注記・自動選択の回避は `Lv50` と共通。
+- **テスト**: `relay/test/lv50alpha.test.mjs`（チャンク境界・複数連結 `[[1]][[2]][[3]]`・未知番号フォールバック・
+  未閉じタグ・非ストリーム JSON など 19 件）と `relay/test/relay-integration.test.mjs`（Worker の fetch を通した
+  層注入・展開・429 自動逃がしなど 5 件）。実行は `cd relay && node --test test/`（要 Node と esbuild）。
 
 ## v6.9 のポイント（2026-12-16）— カテゴリ別メモリ（棚分けルーティング）＋ DeepSeek 自己選別の最小4スキル
 

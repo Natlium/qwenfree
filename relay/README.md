@@ -11,7 +11,7 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
 | メソッド | パス | 内容 |
 | --- | --- | --- |
 | GET | `/v1/models` | TokenHarbor `<UPSTREAM_BASE>/models`（既定 `https://tokenharbor.ai/v1/models`）と Groq `https://api.groq.com/openai/v1/models` の一覧を統合して返す（`Promise.allSettled`。Groq はチャット可能なモデルだけを `groq/<ID>` で付加）。`GEMINI_API_KEY` があれば Gemini の無料 4 モデルを `gemini/<ID>` で付加 |
-| POST | `/v1/chat/completions` | `model` が `Lv50` なら図書館 v2＋チャンク思考処理、`Lv30` なら図書館 v2 処理（後述）、`qwenfree-turbo` なら turbo 処理、`groq/` で始まる場合は Groq へ、`gemini/` で始まる場合は Google AI Studio へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
+| POST | `/v1/chat/completions` | `model` が `lv50-alpha`（表示名 `Lv50+α`）なら図書館 v2＋チャンク思考＋思考内コードの複写・連結（`[[S1]]…[[/S1]]` → `[[1]]` 即時展開）、`Lv50` なら図書館 v2＋チャンク思考、`Lv30` なら図書館 v2 処理（後述）、`qwenfree-turbo` なら turbo 処理、`groq/` で始まる場合は Groq へ、`gemini/` で始まる場合は Google AI Studio へ、それ以外は `<UPSTREAM_BASE>/chat/completions` へ中継（SSE `stream:true` 透過） |
 | GET | `/search?q=...`（POST `{ q }` も可） | Web 検索。`{ query, source, count, results: [{ title, url, snippet, source }] }` |
 | GET | `/weather?q=地名` | 天気（Open-Meteo 固定上流）。`{ query, place, current, hourly, daily }`。見つからないときは 404 |
 | GET | `/news?q=検索語` | ニュース見出し。`{ query, source, count, matched, items: [{ title, url, source, published }] }` |
@@ -56,7 +56,7 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
   **プロバイダ＋上流モデル単位**（`tokenharbor:<ID>` / `groq:<ID>` / `gemini:<ID>` / `orcarouter:<ID>`）で
   メモリに覚える。下限 5 秒・上限 24 時間。期限は延びる方向にだけ更新する（短い再試行で長い停止を消さない）。
   メモリは isolate ごとなので、端末側（`localStorage`）にも同じ期限を持たせて表示と自動選択を支える。
-- **自動逃がし**: `qwenfree-turbo` / `auto` / `Lv50` / `Lv30` / 通常モデルのどれでも、主モデルが停止中なら上流を叩かず、
+- **自動逃がし**: `qwenfree-turbo` / `auto` / `Lv50+α` / `Lv50` / `Lv30` / 通常モデルのどれでも、主モデルが停止中なら上流を叩かず、
   生きている実用モデルへ順に逃がして回答する。優先順は
   **Groq `openai/gpt-oss-120b` → `gemini/gemini-3.5-flash-lite` → `gemini/gemini-4-hydrogen` →
   `gemini/gemini-3-flash-preview` → `gemini/gemini-3.1-flash-lite` → TokenHarbor `deepseek-v4.1-flash:free` →
@@ -69,6 +69,23 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
   `cooldown_status` を付ける。`qwenfree-turbo` は gpt-oss-120b と 20b の両方が止まっているときだけ停止扱い。
 - **CORS**: ブラウザから読めるよう `Access-Control-Expose-Headers` に上記のヘッダーと `Retry-After` を追加。
   中継自身の回数制限（IP 単位）の 429 には `X-QwenFree-Limit: relay` を付け、モデルの停止と区別する。
+
+## v6.10 の変更（2026-12-18）— 仮想モデル `Lv50+α`（思考内コードの複写・連結）
+
+`Lv50` を残したまま追加した上位モデル。ID は `lv50-alpha`、表示名は `Lv50+α`。
+
+- `GET /v1/models` の**先頭**に `lv50-alpha`（`name` / `display_name`: `Lv50+α`、`provider: "orcarouter"`、`upstream_id` 付き）を足す。
+  次に `Lv50`、`Lv30`、`qwenfree-turbo` の順。
+- `POST /v1/chat/completions` で `model === "lv50-alpha"`（表示名 `Lv50+α` も受理）のとき（`src/lv50alpha.ts`）:
+  1. 層は `Lv50` の図書館 v2 の棚＋チャンク思考に、**思考内コードの複写・連結ルール**を足したもの。
+     思考で `[[S1]]...[[/S1]]`、`[[S2]]...[[/S2]]` のように保存し、本文では `[[1]]`、`[[2]]` の参照タグで展開される。
+  2. 上流・パラメータ・タイムアウト・429 自動逃がしは `Lv30` / `Lv50` と同じ（OrcaRouter、クールダウン共有）。
+  3. **ストリーム展開**（`relayLv50Alpha`）: `reasoning_content` / `reasoning` のチャンクから
+     `[[S(\d+)]]...[[/S\1]]` を抽出して `Map` に保持し、`content` の `[[(\d+)]]` を対応スニペットへ置換して流す。
+     チャンク境界・SSE 行境界・タグ途中の分割をバッファリングで処理し、未知番号はそのまま出力、未閉じタグでも止まらない。
+     非ストリーム JSON（`message.content`）も同じ規則で展開する。
+  4. ヘッダーは `X-QwenFree-Lv50Alpha` / `X-QwenFree-Lv50Alpha-Shelf`（CORS の Expose-Headers にも追加）。
+- テスト: `test/lv50alpha.test.mjs`（19 件）と `test/relay-integration.test.mjs`（5 件）。`node --test test/` で実行。
 
 ## v6.10 の変更（2026-12-18）— 仮想モデル `Lv50`（図書館 v2 ＋ チャンク思考）
 

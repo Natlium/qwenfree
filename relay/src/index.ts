@@ -8,6 +8,13 @@ import { RateBox } from "./rate";
 import { ReadUrlError, readUrl } from "./readurl";
 import { buildLv30Layer, injectLv30Layer } from "./lv30";
 import { buildLv50Layer } from "./lv50";
+import {
+  LV50_ALPHA_MODEL,
+  LV50_ALPHA_DISPLAY_NAME,
+  buildLv50AlphaLayer,
+  Lv50AlphaSseTransform,
+  expandLv50AlphaJsonText,
+} from "./lv50alpha";
 
 export { RelayRoom, FeedbackBox, PairBox, RateBox };
 
@@ -162,6 +169,11 @@ const LV30_MODEL = "Lv30";
 /** 仮想モデル Lv50（2026-12-18・ユーザーの指示）。Lv30 の図書館 v2 にチャンク思考を重ねた上位モデル。
  * 上流は Lv30 と同じ OrcaRouter（クールダウンは provider+model 単位で共有される）。 */
 const LV50_MODEL = "Lv50";
+/** 仮想モデル Lv50+α（2026-12-18・ユーザーの指示）。Lv50 の図書館 v2 ＋ チャンク思考に、
+ * 思考内コードの複写・連結（[[S1]]...[[/S1]] → [[1]] 展開）を足した上位モデル。
+ * ID は ASCII の lv50-alpha（フロント・中継で統一）、表示名は Lv50+α。
+ * 上流は Lv30 / Lv50 と同じ OrcaRouter（クールダウンは provider+model 単位で共有される）。 */
+const LV50_ALPHA_ALIAS = LV50_ALPHA_DISPLAY_NAME;
 /** Lv30 の上流（OpenAI 互換）。URL はクライアントから受け付けず、この定数だけ（SSRF 防止） */
 const ORCAROUTER_UPSTREAM_BASE = "https://api.orcarouter.ai/v1";
 /** Lv30 の本体（2026-12-17 に無料で動作を確認したモデル ID） */
@@ -668,6 +680,8 @@ function corsHeaders(origin: string): Record<string, string> {
       "X-QwenFree-Lv30-Shelf",
       "X-QwenFree-Lv50",
       "X-QwenFree-Lv50-Shelf",
+      "X-QwenFree-Lv50Alpha",
+      "X-QwenFree-Lv50Alpha-Shelf",
       "X-QwenFree-Limit",
     ].join(", "),
   };
@@ -1716,6 +1730,19 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
     description: "図書館 v2 ＋ チャンク思考のモデル（思考は短縮ラベルだけで照合し、本文には記号を出さない）",
     ...cooldownFields(orcarouterRoute(LV50_MODEL)),
   });
+  /* Lv50+α はその上（一覧の先頭）。Lv50 に思考内コードの複写・連結（[[S1]]…[[/S1]] → [[1]] 展開）を足した上位モデル。
+     ID は lv50-alpha、表示名は Lv50+α。上流は Lv30 / Lv50 と同じ OrcaRouter（クールダウンを共有）。 */
+  models.unshift({
+    id: LV50_ALPHA_MODEL,
+    name: LV50_ALPHA_DISPLAY_NAME,
+    display_name: LV50_ALPHA_DISPLAY_NAME,
+    object: "model",
+    owned_by: "qwenfree",
+    provider: "orcarouter",
+    upstream_id: ORCAROUTER_MODEL,
+    description: "Lv50+α: 図書館 v2 ＋ チャンク思考 ＋ 思考内コードの複写・連結（[[S1]]…[[/S1]] を [[1]] で即時展開）",
+    ...cooldownFields(orcarouterRoute(LV50_ALPHA_MODEL)),
+  });
 
   return json({ object: "list", data: models }, 200, cors);
 }
@@ -1729,8 +1756,16 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     return errorJson(400, "model と messages が必要です。", cors);
   }
 
-  /* 仮想モデル Lv50 は専用の処理へ（OrcaRouter ＋ 図書館 v2 ＋ チャンク思考の層）。 */
+  /* 仮想モデル Lv50+α は専用の処理へ（OrcaRouter ＋ 図書館 v2 ＋ チャンク思考 ＋ 複写・連結の展開）。 */
   const requestedModel = stripTurboPrefix(body.model);
+  if (requestedModel === LV50_ALPHA_MODEL || requestedModel === LV50_ALPHA_ALIAS) {
+    return await handleLv50AlphaChat(request, env, cors, {
+      ...(body as Record<string, unknown>),
+      model: LV50_ALPHA_MODEL,
+    });
+  }
+
+  /* 仮想モデル Lv50 は専用の処理へ（OrcaRouter ＋ 図書館 v2 ＋ チャンク思考の層）。 */
   if (requestedModel === LV50_MODEL) {
     return await handleLv50Chat(request, env, cors, {
       ...(body as Record<string, unknown>),
@@ -2249,6 +2284,135 @@ async function handleLv50Chat(
   const pausedValue = pausedHeaderValue(outcome.paused);
   if (pausedValue) extra["X-QwenFree-Paused"] = pausedValue;
   return relayUpstream(outcome.res, cors, extra);
+}
+
+/**
+ * Lv50+α の応答をクライアントへ返す。
+ * - SSE（stream:true）なら content の [[<n>]] を、思考から抽出済みの [[S<n>]]…[[/S<n>]] の中身へ即時展開する
+ * - JSON（stream:false）なら message.content の [[<n>]] を同じ規則で展開する
+ * - エラー応答・解析できないデータはそのまま通す（ストリームを止めない）
+ * ヘッダー・CORS・セキュリティヘッダーは relayUpstream と同じものを使う。
+ */
+async function relayLv50Alpha(
+  upstream: Response,
+  cors: Record<string, string>,
+  extra: Record<string, string> = {},
+  wantsStream = true,
+): Promise<Response> {
+  const contentType = upstream.headers.get("Content-Type") || (wantsStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8");
+  const headers = withHeaders(
+    { "Content-Type": contentType, "X-Accel-Buffering": "no" },
+    Object.assign({}, cors, extra),
+  );
+  const lower = contentType.toLowerCase();
+  if (!upstream.ok || lower.includes("text/event-stream")) {
+    const source = upstream.body;
+    if (!upstream.ok || !source) return new Response(source, { status: upstream.status, headers });
+    const transform = new Lv50AlphaSseTransform();
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const reader = source.getReader();
+        const send = (text: string) => {
+          if (text) controller.enqueue(encoder.encode(text));
+        };
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength) send(transform.push(decoder.decode(value, { stream: true })));
+          }
+          const tail = decoder.decode();
+          if (tail) send(transform.push(tail));
+          send(transform.finish());
+        } catch {
+          /* 上流が途中で切れた: 手元のバッファを吐き出して、終了の合図だけ送って閉じる */
+          try {
+            send(transform.finish());
+            send('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+          } catch {
+            /* すでに閉じている */
+          }
+        } finally {
+          try {
+            controller.close();
+          } catch {
+            /* すでに閉じている */
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            /* 解放済み */
+          }
+        }
+      },
+    });
+    return new Response(stream, { status: upstream.status, headers });
+  }
+  /* JSON 応答（stream:false や上流が JSON を返したとき） */
+  const text = await upstream.text().catch(() => "");
+  if (!text) return new Response(text, { status: upstream.status, headers });
+  return new Response(expandLv50AlphaJsonText(text), { status: upstream.status, headers });
+}
+
+/**
+ * POST /v1/chat/completions — model が Lv50+α（lv50-alpha）のときの処理。
+ *
+ * Lv50 の図書館 v2 の棚分け＋チャンク思考に、思考内コードの複写・連結ルールを足す。
+ * 1) 最後の発話から棚を選ぶ（daily / ui / dev / game）
+ * 2) 図書館 v2 ＋ チャンク思考 ＋ 複写・連結ルールをアプリの System の末尾に足す
+ * 3) OrcaRouter へ転送し、応答の reasoning_content / reasoning から [[S1]]…[[/S1]] を抽出、
+ *    content の [[1]] を対応するスニペットへ即時展開して流す（relayLv50Alpha）
+ * 4) 429 / 402 / 5xx のときは、層を付けたまま生きているモデルへ自動で逃がす
+ * 使った棚と上流は X-QwenFree-Lv50Alpha / X-QwenFree-Lv50Alpha-Shelf に残す（秘密情報は含めない）。
+ */
+async function handleLv50AlphaChat(
+  request: Request,
+  env: Env,
+  cors: Record<string, string>,
+  body: Record<string, unknown> & { model: string; messages: unknown[] },
+): Promise<Response> {
+  const key = orcarouterApiKey(env);
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const userText = lastUserText(messages);
+  const layer = buildLv50AlphaLayer(userText, TURBO_GAME_RULES);
+  const prepared = injectLv30Layer(messages, layer.text);
+  const wantsStream = body.stream === true;
+  const accept = wantsStream ? "text/event-stream" : "application/json";
+  const codeTask = layer.kind !== "daily";
+
+  const primary = key ? orcarouterRoute(LV50_ALPHA_MODEL) : null;
+  const outcome = await runFailover(request, env, body, accept, primary, {
+    messages: prepared,
+    timeoutMs: LV30_HEADER_TIMEOUT_MS,
+    reasoningEffort: codeTask ? "medium" : "low",
+    maxTokensCap: codeTask ? LV30_MAX_TOKENS_CODE : LV30_MAX_TOKENS_CHAT,
+    chain: fallbackChain(request, env, orcarouterRoute(ORCAROUTER_MODEL)),
+  });
+  if (!outcome.res) {
+    const failure = failoverError(
+      key
+        ? outcome
+        : { ...outcome, lastDetail: "Lv50+α の上流キー（ORCAROUTER_API_KEY）が未設定です。" + (outcome.lastDetail ? " " + outcome.lastDetail : "") },
+      cors,
+      LV50_ALPHA_MODEL,
+    );
+    return failure;
+  }
+
+  const served = outcome.served ? outcome.served.modelId : "";
+  const extra: Record<string, string> = {
+    "X-QwenFree-Lv50Alpha": "orcarouter:" + ORCAROUTER_MODEL,
+    "X-QwenFree-Lv50Alpha-Shelf": layer.kind,
+  };
+  if (served && served !== LV50_ALPHA_MODEL) {
+    extra["X-QwenFree-Fallback-Model"] = served;
+    extra["X-QwenFree-Fallback-From"] = LV50_ALPHA_MODEL;
+  }
+  const pausedValue = pausedHeaderValue(outcome.paused);
+  if (pausedValue) extra["X-QwenFree-Paused"] = pausedValue;
+  return await relayLv50Alpha(outcome.res, cors, extra, wantsStream);
 }
 
 /**

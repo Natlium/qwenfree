@@ -6,7 +6,8 @@
   "type": "module",
   "scripts": {
     "deploy": "wrangler deploy",
-    "types": "wrangler types"
+    "types": "wrangler types",
+    "test": "node --test test/lv50alpha.test.mjs test/relay-integration.test.mjs"
   },
   "devDependencies": {
     "wrangler": "^4.173.1"
