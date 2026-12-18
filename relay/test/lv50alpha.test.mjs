@@ -131,14 +131,14 @@ function parseSseByChoice(text) {
 }
 
 /**
- * SSE テキストを choice の状態キー（明示 index なら `i:<index>`、無ければ配列添字で `pos:<添字>`）ごとに
+ * SSE テキストを choice の状態キー（明示 index が非負整数なら `i:<index>`、それ以外は配列添字で `pos:<添字>`）ごとに
  * 分けて reasoning / content を組み立て直す（変換器の名前空間分離と同じ規則）。
  */
 function parseSseByKey(text) {
   const out = { byKey: new Map(), sawDone: false, badLines: [], events: [] };
   const entryFor = (choice, arrayIndex) => {
     const key =
-      typeof choice.index === "number" && Number.isFinite(choice.index)
+      typeof choice.index === "number" && Number.isInteger(choice.index) && choice.index >= 0
         ? `i:${choice.index}`
         : `pos:${arrayIndex}`;
     if (!out.byKey.has(key)) out.byKey.set(key, { reasoning: "", content: "" });
@@ -759,6 +759,100 @@ test("キー分離（JSON）: 明示 index:1 と index なし（配列添字 1�
   const out = JSON.parse(expandLv50AlphaJsonText(JSON.stringify(body)));
   assert.equal(out.choices[0].message.content, "A:EXPLICIT");
   assert.equal(out.choices[1].message.content, "B:IMPLICIT");
+});
+
+/* ---------- 9b. 入力検証: 非負整数の index だけを i: キーにする ---------- */
+
+test("入力検証（SSE）: 負数・小数・非数値の index は i: にせず pos: へフォールバックする", () => {
+  const t = new Lv50AlphaSseTransform();
+  const input =
+    sseChoices([
+      { index: -1, delta: { reasoning_content: "[[S1]]NEG[[/S1]]" } },
+      { index: 1.5, delta: { reasoning_content: "[[S1]]FRAC[[/S1]]" } },
+      { index: "0", delta: { reasoning_content: "[[S1]]STR[[/S1]]" } },
+    ]) +
+    sseChoices([
+      { index: -1, delta: { content: "A:[[1]]" } },
+      { index: 1.5, delta: { content: "B:[[1]]" } },
+      { index: "0", delta: { content: "C:[[1]]" } },
+    ]) +
+    "data: [DONE]\n\n";
+  const output = transformInChunks(t, input, 5);
+  const parsed = parseSseByKey(output);
+  assert.equal(parsed.badLines.length, 0);
+  assert.equal(parsed.sawDone, true);
+  assert.deepEqual([...t.states().keys()].sort(), ["pos:0", "pos:1", "pos:2"]);
+  for (const k of t.states().keys()) {
+    assert.equal(k.startsWith("i:"), false, `非負整数でない index は i: キーを作らない（${k}）`);
+  }
+  assert.equal(t.states().has("i:-1"), false);
+  assert.equal(t.states().has("i:1.5"), false);
+  assert.equal(parsed.byKey.get("pos:0").content, "A:NEG");
+  assert.equal(parsed.byKey.get("pos:1").content, "B:FRAC");
+  assert.equal(parsed.byKey.get("pos:2").content, "C:STR");
+});
+
+test("入力検証: 同じ不正 index（-1）でも配列位置が違えば pos: で別状態になり、互いに混ざらない", () => {
+  const t = new Lv50AlphaSseTransform();
+  const input =
+    sseChoices([
+      { index: -1, delta: { reasoning_content: "[[S1]]ONE[[/S1]]" } },
+      { index: -1, delta: { reasoning_content: "[[S1]]TWO[[/S1]]" } },
+    ]) +
+    sseChoices([
+      { index: -1, delta: { content: "A:[[1]]" } },
+      { index: -1, delta: { content: "B:[[1]]" } },
+    ]) +
+    "data: [DONE]\n\n";
+  const output = transformInChunks(t, input, 7);
+  const parsed = parseSseByKey(output);
+  assert.equal(parsed.badLines.length, 0);
+  assert.equal(parsed.sawDone, true);
+  assert.deepEqual([...t.states().keys()].sort(), ["pos:0", "pos:1"]);
+  assert.equal(parsed.byKey.get("pos:0").content, "A:ONE");
+  assert.equal(parsed.byKey.get("pos:1").content, "B:TWO");
+});
+
+test("入力検証（JSON）: 負数・小数・同じ不正 index は pos: で分離して展開する", () => {
+  const body = {
+    choices: [
+      { index: -1, message: { reasoning_content: "[[S1]]NEG1[[/S1]]", content: "A:[[1]]" } },
+      { index: -1, message: { reasoning_content: "[[S1]]NEG2[[/S1]]", content: "B:[[1]]" } },
+      { index: 1.5, message: { reasoning_content: "[[S1]]FRAC[[/S1]]", content: "C:[[1]]" } },
+      { index: "0", message: { reasoning_content: "[[S1]]STR[[/S1]]", content: "D:[[1]]" } },
+    ],
+  };
+  const out = JSON.parse(expandLv50AlphaJsonText(JSON.stringify(body)));
+  assert.equal(out.choices[0].message.content, "A:NEG1");
+  assert.equal(out.choices[1].message.content, "B:NEG2");
+  assert.equal(out.choices[2].message.content, "C:FRAC");
+  assert.equal(out.choices[3].message.content, "D:STR");
+});
+
+test("入力検証: flush の index は i: キーの非負整数だけ（負数・小数・空の i: キーは index を付けない）", () => {
+  const t = new Lv50AlphaSseTransform();
+  /* 途中の参照タグを残して flush させる（残りバッファを一意にするため数字付き） */
+  t.stateFor("i:-2").pushContent("neg[[12");
+  t.stateFor("i:2.5").pushContent("frac[[13");
+  t.stateFor("i:").pushContent("empty[[14");
+  t.stateFor("i:0").pushContent("zero[[15");
+  t.stateFor("i:3").pushContent("three[[16");
+  const out = t.finish();
+  const events = [];
+  for (const raw of out.split("\n")) {
+    if (!raw.startsWith("data:")) continue;
+    events.push(JSON.parse(raw.slice(5).trim()));
+  }
+  assert.equal(events.length, 5);
+  const byContent = new Map(events.map((ev) => [ev.choices[0].delta.content, ev.choices[0]]));
+  assert.equal("index" in byContent.get("[[12"), false, "i:-2 は index を付けない");
+  assert.equal("index" in byContent.get("[[13"), false, "i:2.5 は index を付けない");
+  assert.equal("index" in byContent.get("[[14"), false, "i: は index を付けない");
+  assert.equal(byContent.get("[[15").index, 0);
+  assert.equal(byContent.get("[[16").index, 3);
+  const indexed = events.filter((ev) => "index" in ev.choices[0]);
+  assert.equal(indexed.length, 2, "i: のうち非負整数は 0 と 3 の 2 件だけ");
+  for (const ev of indexed) assert.ok(Number.isInteger(ev.choices[0].index) && ev.choices[0].index >= 0);
 });
 
 /* ---------- 10. 保持 choice 状態数の上限（MAX_CHOICE_STATES） ---------- */

@@ -11,8 +11,9 @@
  *                マップに保持し、content のストリームに [[<n>]] が現れたら即時に中身へ展開する
  *                （チャンク境界を跨いでも正しく判定。未知番号・未閉じタグはそのまま流す安全フォールバック）
  *   4. 日常会話などコード不要なときはタグを使わず、Lv50 と同じ短い会話文だけで返す
- *   5. スニペット状態は choice ごとに分離し、別 choice のスニペットを参照展開しない。キーは明示 index なら
- *      `i:<index>`、無ければ配列添字で `pos:<添字>`（明示 index と代替添字が絶対に衝突しない）。保持する
+ *   5. スニペット状態は choice ごとに分離し、別 choice のスニペットを参照展開しない。キーは明示 index が
+ *      非負整数なら `i:<index>`、無ければ（負数・小数・非数値も含む）配列添字で `pos:<添字>`（明示 index と
+ *      代替添字が絶対に衝突しない）。保持する
  *      choice 状態は MAX_CHOICE_STATES 個までで、超えた新規 choice は状態を作らず素通しする。展開は
  *      1 choice 状態あたり MAX_EXPANSIONS 回・MAX_EXPANDED_CHARS 文字まで、さらに応答全体（全 choice 合計）でも
  *      MAX_TOTAL_EXPANSIONS 回・MAX_TOTAL_EXPANDED_CHARS 文字までで、上限を超えた参照タグは展開せず
@@ -309,20 +310,23 @@ interface SsePayloadLike {
 }
 
 /**
- * SSE choice の状態キー。明示 index（有限の数値）は `i:<index>`、無ければ配列添字で `pos:<添字>`。
+ * SSE choice の状態キー。明示 index が非負整数（`Number.isInteger(raw) && raw >= 0`）のときだけ `i:<index>`、
+ * それ以外（未指定・負数・小数・非数値）は配列添字で `pos:<添字>`。
  * 名前空間を分けることで、明示 index と代替の配列添字が絶対に衝突しない。
  */
 function choiceStateKey(choice: SseChoiceLike, arrayIndex: number): string {
   const raw = choice?.index;
-  if (typeof raw === "number" && Number.isFinite(raw)) return `i:${raw}`;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) return `i:${raw}`;
   return `pos:${arrayIndex}`;
 }
 
-/** flush イベント用: `i:<index>` キーから index の数値を取り出す（`pos:` キーは元々 index が無いので undefined） */
+/** flush イベント用: `i:<index>` キーから index の数値を取り出す（`pos:` キー・非負整数でない値は undefined） */
 function choiceIndexFromKey(key: string): number | undefined {
   if (!key.startsWith("i:")) return undefined;
-  const num = Number(key.slice(2));
-  return Number.isFinite(num) ? num : undefined;
+  const raw = key.slice(2);
+  if (!raw) return undefined;
+  const num = Number(raw);
+  return Number.isInteger(num) && num >= 0 ? num : undefined;
 }
 
 /** delta / message に入っている思考テキストを取り出す（DeepSeek は reasoning_content、Groq は reasoning） */
@@ -486,7 +490,7 @@ export class Lv50AlphaSseTransform {
         const choice = obj.choices[arrayIndex];
         if (!choice || typeof choice !== "object") continue;
         /* スニペット状態は choice ごとに分離（別 choice のスニペットを参照展開しない）。
-           キーは明示 index なら `i:<index>`、無ければ配列添字で `pos:<添字>`。
+           キーは明示 index が非負整数なら `i:<index>`、それ以外は配列添字で `pos:<添字>`。
            MAX_CHOICE_STATES 個を超える新規 choice は状態を作らず、スニペット保存・展開もせず素通しする */
         const state = this.stateFor(choiceStateKey(choice, arrayIndex));
         if (!state) continue;
@@ -533,7 +537,7 @@ function appendContentText(msg: Record<string, unknown>, text: string): void {
 /**
  * 非ストリーミング（JSON 応答）の本文を展開する。
  * message.reasoning_content / reasoning からスニペットを取り出し、message.content の参照タグを展開する。
- * スニペット状態は choice ごとに分離する（キーは明示 index なら `i:<index>`、無ければ配列添字で `pos:<添字>`）。
+ * スニペット状態は choice ごとに分離する（キーは明示 index が非負整数なら `i:<index>`、それ以外は配列添字で `pos:<添字>`）。
  * 保持する choice 状態は MAX_CHOICE_STATES 個まで、展開は choice 単位・応答全体（全 choice 合計）の両方の予算で制限する。
  * 解析できない・変化が無いときは元の文字列をそのまま返す。
  */

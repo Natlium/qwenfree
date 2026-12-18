@@ -97,6 +97,25 @@ header .logo .free { color: #93a5e8; }
 .bubble .artifact-actions button { font-family: inherit; margin-left: 6px; padding: 4px 10px; border-radius: 999px; border: 1px solid #3a3a3a; background: #1f1f1f; color: #e5e5e5; font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px; }
 .bubble .artifact-actions button.art-play { border-color: #4a5678; color: #cdd9ff; }
 .bubble .artifact-actions button.art-play:hover { background: #1a2133; }
+/* v6.10: ヘッダーは狭い画面で折り返す（はみ出し防止）。版切替はモノクロ線画の矢印＋「v1 / v2」＋「最新へ」 */
+.bubble .artifact-head { flex-wrap: wrap; row-gap: 6px; }
+.bubble .artifact-actions { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 0; min-width: 0; }
+.artifact-hist { display: inline-flex; align-items: center; gap: 2px; flex: none; font-weight: 400; }
+.artifact-hist[hidden] { display: none; }
+.artifact-hist .art-nav {
+  font-family: inherit; display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; padding: 0; border-radius: 999px;
+  border: 1px solid #3a3a3a; background: #1f1f1f; color: #d6d6d6; cursor: pointer;
+}
+.artifact-hist .art-nav:hover:not(:disabled) { background: #2a2a2a; color: #ffffff; }
+.artifact-hist .art-nav:disabled { opacity: .35; cursor: default; }
+.artifact-hist .art-nav svg { display: block; }
+.artifact-hist .art-ver { font-size: 11px; color: #a3a3a3; font-variant-numeric: tabular-nums; white-space: nowrap; padding: 0 2px; }
+.artifact-hist .art-latest {
+  font-family: inherit; margin-left: 4px; padding: 3px 8px; border-radius: 999px;
+  border: 1px solid #3a3a3a; background: #1f1f1f; color: #e5e5e5; font-size: 11px; font-weight: 400; cursor: pointer; white-space: nowrap;
+}
+.artifact-hist .art-latest:hover { background: #2a2a2a; }
 .bubble .artifact-frame { width: 100%; height: 380px; border: none; background: #ffffff; display: block; }
 .bubble .artifact-body { padding: 10px; }
 .bubble .artifact-note { font-weight: 400; font-size: 11.5px; color: #e0a35c; margin-left: 6px; }
@@ -1026,6 +1045,8 @@ header .logo .free { color: #93a5e8; }
 /* v6.10: 設定のモデル選択（optgroup）の文字色を暗い背景に揃える */
 .field select optgroup { color: #93a5e8; background: #050505; font-weight: 700; }
 .field select option { color: #f2f2f2; background: #050505; font-weight: 400; }
+/* v6.10: モデル一覧の生存数（利用可能 X/Y）とクールダウン中の回復予定（小さくモノクロ） */
+.op-alive { padding: 0 8px 4px; font-size: 11.5px; line-height: 1.5; color: #9a9a9a; letter-spacing: .02em; }
 /* v6.8 fix: 1モデル1行。★＋名前を横に並べ、長い名前は名前側で折り返す */
 .op-row { display: flex; align-items: center; gap: 0; width: 100%; max-width: 100%; flex: 0 0 100%; }
 .op-star {
@@ -1035,7 +1056,9 @@ header .logo .free { color: #93a5e8; }
 .op-star.on { color: #f2d06b; }
 .op-star:hover { color: #f2d06b; }
 .op-star svg { display: block; }
-.op-row .op-choice { flex: 1; min-width: 0; max-width: none; }
+.op-row .op-choice { flex: 1; min-width: 0; max-width: none; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; }
+.op-choice .op-choice-name { min-width: 0; overflow-wrap: anywhere; }
+.op-choice .op-cool { font-size: 10.5px; font-weight: 400; color: #8a8a8a; letter-spacing: .01em; white-space: nowrap; }
 
 /* ---------- 生成カード（画像・動画） ---------- */
 .media-card {

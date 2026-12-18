@@ -886,6 +886,7 @@
 
   function resetChatView() {
     releasePin();
+    resetArtifactHistory();
     chatEl.replaceChildren(heroEl);
     heroEl.hidden = false;
     follow = true;
@@ -895,6 +896,8 @@
 
   function renderThread(t) {
     releasePin();
+    /* スレッドを開き直したら、その会話のメッセージから版履歴を作り直す */
+    resetArtifactHistory();
     chatEl.replaceChildren(heroEl);
     heroEl.hidden = true;
     if (!t.messages.length) {
@@ -1011,7 +1014,8 @@
     row.className = "row user";
     const b = document.createElement("div");
     b.className = "bubble";
-    b.innerHTML = renderMarkdown(text || "（添付のみ）");
+    /* ユーザー発言に混ざったアーティファクトは AI の版履歴に入れない */
+    b.innerHTML = renderMarkdown(text || "（添付のみ）", false, { noHistory: true });
     row.appendChild(b);
     appendToChat(row);
     return b;
@@ -1276,6 +1280,36 @@
   let artifactSeq = 0;
   const artifactCodes = new Map();
 
+  /* v6.10: アーティファクトの版履歴（会話内の直近版）。「前の版へ戻す」でプレビューを即時切替える。
+     生成・更新されるたびに1版ずつ増えていき、直近 ARTIFACT_HISTORY_MAX 版を保持する。 */
+  const ARTIFACT_HISTORY_MAX = 6;
+  let artifactHistory = [];      // [{ num, kind, title, code, truncated }]  ※code は表示用に正規化済み
+  let artifactVersionSeq = 0;    // 会話内の通し番号（v1, v2, …）
+
+  function resetArtifactHistory() {
+    artifactHistory = [];
+    artifactVersionSeq = 0;
+  }
+
+  /** 生成・更新されたアーティファクトを履歴へ登録する（最新のものと同一なら同じ版として扱う） */
+  function registerArtifactVersion(kind, title, code, truncated) {
+    const name = String(title || "アーティファクト");
+    const last = artifactHistory[artifactHistory.length - 1];
+    if (last && last.kind === kind && last.code === code && last.title === name) return last.num;
+    if (artifactHistory.length >= ARTIFACT_HISTORY_MAX) artifactHistory.shift();
+    artifactVersionSeq += 1;
+    artifactHistory.push({ num: artifactVersionSeq, kind, title: name, code, truncated: !!truncated });
+    return artifactVersionSeq;
+  }
+
+  /* 版を前後へ移動するアイコン（モノクロ線画SVG。絵文字は使わない） */
+  const CHEVRON_LEFT_ICON =
+    '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" ' +
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 6l-6 6 6 6"/></svg>';
+  const CHEVRON_RIGHT_ICON =
+    '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" ' +
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 6l6 6-6 6"/></svg>';
+
   /* ルームで遊ぶボタンのアイコン（モノクロ線画SVG。絵文字は使わない） */
   const GAME_ICON =
     '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" ' +
@@ -1299,25 +1333,107 @@
     return code.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"');
   }
 
-  /* opts.truncated: モデルの出力が閉じフェンスの前で切れた（見た目が崩れる原因を画面に出す） */
+  /** アーティファクトの外枠HTML（版切替でも同じ枠の中身だけを描き直す） */
+  function artifactBoxHtml(id, kind, title, src, truncated, verNum) {
+    const isSvg = kind === "svg";
+    const name = esc(title || "アーティファクト");
+    const note = truncated ? '<span class="artifact-note">（出力が途中で切れています）</span>' : "";
+    const verAttr = verNum != null ? ' data-art-ver="' + verNum + '"' : "";
+    /* 版の切替ボタンは syncArtifactHistoryUi() が埋める（履歴が2版以上あるときだけ表示） */
+    const hist = verNum != null ? '<span class="artifact-hist" hidden></span>' : "";
+    if (isSvg) {
+      const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(src);
+      return '<div class="artifact" data-art-key="' + id + '" data-art-kind="svg" data-art-title="' + name + '"' + verAttr + '>' +
+        '<div class="artifact-head"><span class="artifact-title">' + name + note + "</span>" + hist + artifactButtons(false) + "</div>" +
+        '<div class="artifact-body"><img class="svg-art" alt="' + name + '" src="' + uri + '"/></div></div>';
+    }
+    return '<div class="artifact" data-art-key="' + id + '" data-art-kind="html" data-art-title="' + name + '"' + verAttr + '>' +
+      '<div class="artifact-head"><span class="artifact-title">' + name + note + "</span>" + hist + artifactButtons(true) + "</div>" +
+      '<iframe class="artifact-frame" data-art-key="' + id + '" title="' + name + '" src="' + SANDBOX_PAGE + '" sandbox="allow-scripts"></iframe>' +
+      "</div>";
+  }
+
+  /* opts.truncated: モデルの出力が閉じフェンスの前で切れた（見た目が崩れる原因を画面に出す）
+     opts.noHistory: 比較カードの下書きなど、会話の版履歴に入れないアーティファクト */
   function renderArtifact(kind, title, code, opts) {
     const o = opts || {};
     const id = "artifact-" + (++artifactSeq);
     const isSvg = kind === "svg";
     const src = isSvg ? svgWithXmlns(code) : String(code == null ? "" : code);
     artifactCodes.set(id, src);
-    const name = esc(title || "アーティファクト");
-    const note = o.truncated ? '<span class="artifact-note">（出力が途中で切れています）</span>' : "";
-    if (isSvg) {
-      const uri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(src);
-      return '<div class="artifact" data-art-key="' + id + '" data-art-kind="svg" data-art-title="' + name + '">' +
-        '<div class="artifact-head"><span class="artifact-title">' + name + note + "</span>" + artifactButtons(false) + "</div>" +
-        '<div class="artifact-body"><img class="svg-art" alt="' + name + '" src="' + uri + '"/></div></div>';
+    const verNum = o.noHistory ? null : registerArtifactVersion(isSvg ? "svg" : "html", title, src, !!o.truncated);
+    return artifactBoxHtml(id, isSvg ? "svg" : "html", title, src, !!o.truncated, verNum);
+  }
+
+  /** アーティファクト枠が履歴の何番目を表示しているか（無ければ -1） */
+  function artifactHistoryPos(box) {
+    const num = Number(box.dataset.artVer);
+    if (!num) return -1;
+    return artifactHistory.findIndex((v) => v.num === num);
+  }
+
+  /** 全アーティファクト枠のヘッダーにある履歴切替（‹ v1 / v2 › 最新へ）を今の履歴へ合わせる */
+  function syncArtifactHistoryUi() {
+    const total = artifactHistory.length;
+    document.querySelectorAll(".artifact[data-art-key]").forEach((box) => {
+      const slot = box.querySelector(".artifact-hist");
+      if (!slot) return;
+      const idx = artifactHistoryPos(box);
+      if (total < 2 || idx < 0) {
+        slot.hidden = true;
+        slot.replaceChildren();
+        return;
+      }
+      const cur = artifactHistory[idx];
+      const latest = artifactHistory[total - 1];
+      const canPrev = idx > 0;
+      const canNext = idx < total - 1;
+      slot.hidden = false;
+      slot.innerHTML =
+        '<button type="button" class="art-nav" data-art="prev" aria-label="前の版へ戻す" title="' +
+          (canPrev ? "前の版へ戻す（v" + artifactHistory[idx - 1].num + "）" : "これより前の版はありません") + '"' + (canPrev ? "" : " disabled") + ">" +
+          CHEVRON_LEFT_ICON + "</button>" +
+        '<span class="art-ver" title="現在 v' + cur.num + " / 最新 v" + latest.num + '">v' + cur.num + " / v" + latest.num + "</span>" +
+        '<button type="button" class="art-nav" data-art="next" aria-label="次の版へ進む" title="' +
+          (canNext ? "次の版へ進む（v" + artifactHistory[idx + 1].num + "）" : "最新の版です") + '"' + (canNext ? "" : " disabled") + ">" +
+          CHEVRON_RIGHT_ICON + "</button>" +
+        (canNext ? '<button type="button" class="art-latest" data-art="latest" title="最新の版へ戻す">最新へ</button>' : "");
+    });
+  }
+
+  /** アーティファクト枠のプレビューを指定の版へ即座に切り替える */
+  function showArtifactVersion(box, idx) {
+    const ver = artifactHistory[idx];
+    if (!ver) return;
+    const id = box.dataset.artKey;
+    const wasExpanded = box.classList.contains("expanded");
+    artifactCodes.set(id, ver.code);
+    const tmp = document.createElement("div");
+    tmp.innerHTML = artifactBoxHtml(id, ver.kind, ver.title, ver.code, !!ver.truncated, ver.num);
+    const fresh = tmp.firstElementChild;
+    if (!fresh) return;
+    box.dataset.artKind = fresh.dataset.artKind;
+    box.dataset.artTitle = fresh.dataset.artTitle;
+    box.dataset.artVer = fresh.dataset.artVer;
+    box.innerHTML = fresh.innerHTML;
+    if (wasExpanded) {
+      const eb = box.querySelector('[data-art="expand"]');
+      if (eb) eb.textContent = "閉じる";
     }
-    return '<div class="artifact" data-art-key="' + id + '" data-art-kind="html" data-art-title="' + name + '">' +
-      '<div class="artifact-head"><span class="artifact-title">' + name + note + "</span>" + artifactButtons(true) + "</div>" +
-      '<iframe class="artifact-frame" data-art-key="' + id + '" title="' + name + '" src="' + SANDBOX_PAGE + '" sandbox="allow-scripts"></iframe>' +
-      "</div>";
+    wireArtifacts(box);
+    syncArtifactHistoryUi();
+  }
+
+  /** 履歴ボタン（prev / next / latest）の動作 */
+  function switchArtifactVersion(box, act) {
+    const idx = artifactHistoryPos(box);
+    if (idx < 0) return;
+    let next = idx;
+    if (act === "prev") next = Math.max(0, idx - 1);
+    else if (act === "next") next = Math.min(artifactHistory.length - 1, idx + 1);
+    else if (act === "latest") next = artifactHistory.length - 1;
+    if (next === idx) return;
+    showArtifactVersion(box, next);
   }
 
   function sendArtifactTo(frame) {
@@ -1335,6 +1451,8 @@
       frame.dataset.wired = "1";
       frame.addEventListener("load", () => sendArtifactTo(frame));
     });
+    /* v6.10: 版の切替ボタンを今の履歴へ合わせる（古い枠にも後から出る） */
+    syncArtifactHistoryUi();
     /* v6.4: 生成カード（画像・動画）とタイマーの配線 */
     wireMedia(root);
   }
@@ -1354,6 +1472,10 @@
     const id = box.dataset.artKey;
     const code = artifactCodes.get(id) || "";
     const act = btn.dataset.art;
+    if (act === "prev" || act === "next" || act === "latest") {
+      switchArtifactVersion(box, act);
+      return;
+    }
     if (act === "play") {
       const title = box.dataset.artTitle || (box.querySelector(".artifact-title") || {}).textContent || "ルームゲーム";
       shareGameToRoom(id, title.trim(), code);
@@ -1491,8 +1613,10 @@
   }
 
   function renderMarkdown(src, streaming, opts) {
-    /* opts.asCode: 思考の過程のような「下書き」を描くとき、アーティファクトは作らずコードとして見せる */
+    /* opts.asCode: 思考の過程のような「下書き」を描くとき、アーティファクトは作らずコードとして見せる
+       opts.noHistory: 会話のアーティファクト版履歴に登録しない（比較カードの下書きなど） */
     const asCode = !!(opts && opts.asCode);
+    const noHistory = !!(opts && opts.noHistory);
     const blocks = [];
     const hold = (html) => { blocks.push(html); return "\n\u0003" + (blocks.length - 1) + "\u0004\n"; };
     let text = "";
@@ -1524,18 +1648,18 @@
           if (t) { title = t.title; body = t.rest; }
         }
         if (!title && cls.artifactKind === "html") title = titleFromHtml(body);
-        text += hold(renderArtifact(cls.artifactKind, title, body, { truncated: !part.closed }));
+        text += hold(renderArtifact(cls.artifactKind, title, body, { truncated: !part.closed, noHistory }));
         continue;
       }
       /* 通常のコードブロック。ただしモデルが ```html / ```svg で完全なファイルを出したときは、
          アプリの指示（```artifact:html）を守らなかった場合の保険としてアーティファクトにする。 */
       const lang = cls.lang || "";
       if (!asCode && !streaming && /^(html?|xhtml)$/i.test(lang) && looksLikeHtmlDoc(code)) {
-        text += hold(renderArtifact("html", titleFromHtml(code), code, { truncated: !part.closed }));
+        text += hold(renderArtifact("html", titleFromHtml(code), code, { truncated: !part.closed, noHistory }));
         continue;
       }
       if (!asCode && !streaming && /^svg$/i.test(lang) && looksLikeSvg(code)) {
-        text += hold(renderArtifact("svg", titleFromHtml(code), code, { truncated: !part.closed }));
+        text += hold(renderArtifact("svg", titleFromHtml(code), code, { truncated: !part.closed, noHistory }));
         continue;
       }
       const head = '<div class="code-head"><span class="code-lang">' + esc(lang || "code") +
@@ -1915,6 +2039,20 @@
     }
     if (left >= 60 * 60 * 1000) return "回復目安 " + hh + ":" + mm;
     return "回復目安 約" + Math.max(1, Math.ceil(left / 60000)) + "分後";
+  }
+
+  /** モデル一覧の横に小さく添える回復予定（例「09:00 回復予定」「12/19 09:00 回復予定」「残り 約45分」） */
+  function cooldownRecoveryText(entry) {
+    const left = Math.max(0, entry.until - Date.now());
+    const d = new Date(entry.until);
+    const pad = (n) => String(n).padStart(2, "0");
+    const hh = pad(d.getHours());
+    const mm = pad(d.getMinutes());
+    if (left < 60 * 60 * 1000) return "残り 約" + Math.max(1, Math.ceil(left / 60000)) + "分";
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    if (sameDay) return hh + ":" + mm + " 回復予定";
+    return (d.getMonth() + 1) + "/" + d.getDate() + " " + hh + ":" + mm + " 回復予定";
   }
 
   /** 一覧のボタンに添える短い文言（停止していなければ空） */
@@ -6565,6 +6703,12 @@
   function renderModelPanel(names) {
     const panel = $("op-model-panel");
     panel.replaceChildren();
+    /* 一覧に出す実モデル（重複・自動を除く）。生存数（利用可能 X/Y）の分母に使う */
+    const bases = [];
+    for (const n of names) {
+      const b = protoBase(n);
+      if (b && b !== AUTO_MODEL && !bases.includes(b)) bases.push(b);
+    }
     const head = document.createElement("div");
     head.className = "op-head";
     const title = document.createElement("strong");
@@ -6579,6 +6723,16 @@
       head.appendChild(scope);
     }
     panel.appendChild(head);
+    /* v6.10: クールダウン中のモデルを除いた「今すぐ使えるモデル数」を小さくモノクロ表示 */
+    if (bases.length) {
+      const coolingCount = bases.filter((b) => isCoolingDown(b)).length;
+      const avail = document.createElement("div");
+      avail.className = "op-alive";
+      avail.textContent = "利用可能 " + (bases.length - coolingCount) + "/" + bases.length;
+      avail.title = "クールダウン（429/402）中でなく、すぐ使えるモデルの数（全 " + bases.length + " モデル中）" +
+        (coolingCount ? "・停止中 " + coolingCount : "");
+      panel.appendChild(avail);
+    }
     const box = document.createElement("div");
     box.className = "op-choices";
 
@@ -6624,7 +6778,20 @@
       const b = document.createElement("button");
       b.type = "button";
       b.className = "op-choice" + (n === S.model ? " on" : "") + (isCoolingDown(n) ? " cooling" : "");
-      b.textContent = modelDisplayName(n) + cooldownSuffix(n);
+      const nameEl = document.createElement("span");
+      nameEl.className = "op-choice-name";
+      nameEl.textContent = modelDisplayName(n);
+      b.appendChild(nameEl);
+      /* v6.10: 停止中モデルの横に回復予定（または残り時間）を小さくモノクロで添える */
+      const cool = cooldownInfo(n);
+      if (cool) {
+        b.appendChild(document.createTextNode(" "));
+        const coolEl = document.createElement("span");
+        coolEl.className = "op-cool";
+        coolEl.textContent = cooldownRecoveryText(cool);
+        coolEl.title = cool.reason || "";
+        b.appendChild(coolEl);
+      }
       b.title = n + cooldownSuffix(n);
       b.addEventListener("click", () => pick(n));
       row.appendChild(star);
@@ -6651,11 +6818,6 @@
       for (const n of favs) addOnce(n);
     }
     /* v6.8: どのモデルにも無印と proto-type の2行を出す（お気に入りでも穴が開かないように、出した ID を覚える） */
-    const bases = [];
-    for (const n of names) {
-      const b = protoBase(n);
-      if (b && b !== AUTO_MODEL && !bases.includes(b)) bases.push(b);
-    }
     /* v6.10: モデル数が増えたので開発会社ごとに見出しを付けてまとめる（既存のグループ見出しを流用・絵文字なし） */
     let anyRest = false;
     for (const g of groupModelsByBrand(bases)) {
@@ -6956,7 +7118,7 @@
         onContent: (c) => {
           card.raw += c;
           card.text = card.raw.replace(/\[\[memory:[^\]]*\]\]/g, "").trim();
-          card.body.innerHTML = renderMarkdown(card.text, true);
+          card.body.innerHTML = renderMarkdown(card.text, true, { noHistory: true });
           wireArtifacts(card.body);
           card.time.textContent = ((Date.now() - t0) / 1000).toFixed(1) + "秒";
           maybeScroll(false);
@@ -6976,7 +7138,7 @@
     if (!error) {
       card.done = true;
       card.time.textContent = secs.toFixed(1) + "秒 · " + card.text.length + "字";
-      card.body.innerHTML = renderMarkdown(card.text);
+      card.body.innerHTML = renderMarkdown(card.text, false, { noHistory: true });
       wireArtifacts(card.body);
       addFallbackNote(card.body, fallbackNoteText(served));
       card.adopt.disabled = false;
@@ -6985,7 +7147,7 @@
     }
     card.el.classList.add("err");
     card.time.textContent = aborted ? "停止" : "失敗（" + secs.toFixed(1) + "秒）";
-    card.body.innerHTML = card.text ? renderMarkdown(card.text) : "";
+    card.body.innerHTML = card.text ? renderMarkdown(card.text, false, { noHistory: true }) : "";
     const p = document.createElement("p");
     p.className = "cmp-error";
     p.textContent = aborted ? "停止しました。" : "エラー: " + humanApiError(error);
