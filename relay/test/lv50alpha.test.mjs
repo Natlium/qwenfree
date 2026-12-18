@@ -31,6 +31,9 @@ const {
   expandLv50AlphaJsonText,
   MAX_EXPANSIONS,
   MAX_EXPANDED_CHARS,
+  MAX_CHOICE_STATES,
+  MAX_TOTAL_EXPANSIONS,
+  MAX_TOTAL_EXPANDED_CHARS,
 } = mod;
 test.after(() => rmSync(outDir, { recursive: true, force: true }));
 
@@ -114,6 +117,51 @@ function parseSseByChoice(text) {
       continue;
     }
     out.events.push(obj);
+    const choices = obj.choices || [];
+    for (let ci = 0; ci < choices.length; ci++) {
+      const choice = choices[ci];
+      const entry = entryFor(choice, ci);
+      const d = choice.delta || {};
+      if (typeof d.reasoning_content === "string") entry.reasoning += d.reasoning_content;
+      if (typeof d.reasoning === "string") entry.reasoning += d.reasoning;
+      if (typeof d.content === "string") entry.content += d.content;
+    }
+  }
+  return out;
+}
+
+/**
+ * SSE テキストを choice の状態キー（明示 index なら `i:<index>`、無ければ配列添字で `pos:<添字>`）ごとに
+ * 分けて reasoning / content を組み立て直す（変換器の名前空間分離と同じ規則）。
+ */
+function parseSseByKey(text) {
+  const out = { byKey: new Map(), sawDone: false, badLines: [], events: [] };
+  const entryFor = (choice, arrayIndex) => {
+    const key =
+      typeof choice.index === "number" && Number.isFinite(choice.index)
+        ? `i:${choice.index}`
+        : `pos:${arrayIndex}`;
+    if (!out.byKey.has(key)) out.byKey.set(key, { reasoning: "", content: "" });
+    return out.byKey.get(key);
+  };
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (payload === "[DONE]") {
+      out.sawDone = true;
+      continue;
+    }
+    let obj;
+    try {
+      obj = JSON.parse(payload);
+    } catch {
+      out.badLines.push(payload);
+      continue;
+    }
+    out.events.push(obj);
+    /* flush イベントは choice が 1 件ずつ独立した配列になるため、通常イベントの集計からは除く */
+    if (obj.id === "qwenfree-lv50alpha-flush") continue;
     const choices = obj.choices || [];
     for (let ci = 0; ci < choices.length; ci++) {
       const choice = choices[ci];
@@ -466,7 +514,7 @@ test("choice 分離（SSE）: choice.index ごとにスニペット状態を持�
   assert.equal(t.stateFor(1).snippetMap().has(2), false);
 });
 
-test("choice 分離（SSE）: index が無い choice は配列添字で分かれ、finish() の残りも choice ごとに flush される", () => {
+test("choice 分離（SSE）: index が無い choice は配列添字で分かれ、finish() の残りも choice ごとに flush される（index は付けない）", () => {
   const t = new Lv50AlphaSseTransform();
   const input =
     sseChoices([
@@ -480,15 +528,44 @@ test("choice 分離（SSE）: index が無い choice は配列添字で分かれ
   let output = "";
   for (let i = 0; i < input.length; i += 7) output += t.push(input.slice(i, i + 7));
   output += t.finish();
-  const parsed = parseSseByChoice(output);
-  assert.equal(parsed.badLines.length, 0);
-  assert.equal(parsed.byIndex.get(0).content, "zero:ARR-0 tail[[");
-  assert.equal(parsed.byIndex.get(1).content, "one:ARR-1 tail[[1");
+
+  /* flush イベントは index を持たないため、通常イベント（配列添字ごと）と flush を分けて検証する */
+  const contentByPos = new Map();
+  const flushEvents = [];
+  const badLines = [];
+  for (const raw of output.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    if (!line.startsWith("data:")) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") continue;
+    let obj;
+    try {
+      obj = JSON.parse(payload);
+    } catch {
+      badLines.push(payload);
+      continue;
+    }
+    if (obj.id === "qwenfree-lv50alpha-flush") {
+      flushEvents.push(obj);
+      continue;
+    }
+    const choices = obj.choices || [];
+    for (let ci = 0; ci < choices.length; ci++) {
+      const d = choices[ci].delta || {};
+      if (typeof d.content === "string") contentByPos.set(ci, (contentByPos.get(ci) || "") + d.content);
+    }
+  }
+  assert.equal(badLines.length, 0);
+  assert.equal(contentByPos.get(0), "zero:ARR-0 tail");
+  assert.equal(contentByPos.get(1), "one:ARR-1 tail");
   assert.equal(t.states().size, 2);
-  const flushEvents = parsed.events.filter((ev) => ev.id === "qwenfree-lv50alpha-flush");
+  assert.deepEqual([...t.states().keys()].sort(), ["pos:0", "pos:1"]);
   assert.equal(flushEvents.length, 2);
-  assert.deepEqual(flushEvents.map((ev) => ev.choices[0].index).sort(), [0, 1]);
-  assert.equal(flushEvents.find((ev) => ev.choices[0].index === 1).choices[0].delta.content, "[[1");
+  for (const ev of flushEvents) {
+    assert.equal(ev.choices.length, 1);
+    assert.equal("index" in ev.choices[0], false, "元の choice に index が無い pos: キーは index を付けない");
+  }
+  assert.deepEqual(flushEvents.map((ev) => ev.choices[0].delta.content).sort(), ["[[", "[[1"].sort());
 });
 
 test("choice 分離（JSON）: choices ごとに別々のスニペット状態で展開する", () => {
@@ -594,5 +671,283 @@ test("増幅ガード（JSON）: 上限を超えた参照タグは展開せず�
   assert.equal(
     out.choices[0].message.content,
     "AA".repeat(MAX_EXPANSIONS) + "[[1]]".repeat(3),
+  );
+});
+
+/* ---------- 9. キーの名前空間分離（i: / pos:） ---------- */
+
+test("キー分離（SSE）: 明示 index:1 の i:1 と index なし（配列添字 1）の pos:1 が衝突しない", () => {
+  const t = new Lv50AlphaSseTransform();
+  /* 配列位置 0 に明示 index:1 の choice、配列位置 1 に index なしの choice。
+     旧来の「index が無ければ配列添字」方式だと両方 1 になり衝突していたケース。 */
+  const input =
+    sseChoices([
+      { index: 1, delta: { reasoning_content: "[[S1]]EXPLICIT-ONE[[/S1]]" } },
+      { delta: { reasoning_content: "[[S1]]IMPLICIT-POS-ONE[[/S1]]" } },
+    ]) +
+    sseChoices([
+      { index: 1, delta: { content: "A:[[1]]" } },
+      { delta: { content: "B:[[1]]" } },
+    ]) +
+    "data: [DONE]\n\n";
+  const output = transformInChunks(t, input, 5);
+  const parsed = parseSseByKey(output);
+  assert.equal(parsed.badLines.length, 0);
+  assert.equal(parsed.sawDone, true);
+  assert.equal(parsed.byKey.get("i:1").content, "A:EXPLICIT-ONE");
+  assert.equal(parsed.byKey.get("pos:1").content, "B:IMPLICIT-POS-ONE");
+  assert.equal(t.states().size, 2);
+  assert.deepEqual([...t.states().keys()].sort(), ["i:1", "pos:1"]);
+  assert.equal(t.stateFor("i:1").stats.expansions, 1);
+  assert.equal(t.stateFor("pos:1").stats.expansions, 1);
+});
+
+test("キー分離（SSE）: 明示 index:0 の i:0 と index なし（配列添字 0）の pos:0 が衝突しない", () => {
+  const t = new Lv50AlphaSseTransform();
+  /* 別イベントで同じ配列位置 0 に、明示 index:0 の choice と index なしの choice が来ても別状態 */
+  const input =
+    sseChoices([{ delta: { reasoning_content: "[[S1]]IMPLICIT-ZERO[[/S1]]" } }]) +
+    sseChoices([{ index: 0, delta: { reasoning_content: "[[S1]]EXPLICIT-ZERO[[/S1]]" } }]) +
+    sseChoices([{ delta: { content: "P:[[1]]" } }]) +
+    sseChoices([{ index: 0, delta: { content: "E:[[1]]" } }]) +
+    "data: [DONE]\n\n";
+  const output = transformInChunks(t, input, 7);
+  const parsed = parseSseByKey(output);
+  assert.equal(parsed.badLines.length, 0);
+  assert.equal(parsed.sawDone, true);
+  assert.equal(parsed.byKey.get("pos:0").content, "P:IMPLICIT-ZERO");
+  assert.equal(parsed.byKey.get("i:0").content, "E:EXPLICIT-ZERO");
+  assert.deepEqual([...t.states().keys()].sort(), ["i:0", "pos:0"]);
+});
+
+test("キー分離: flush イベントは i: キーなら数値 index を付け、pos: キーなら index を付けない", () => {
+  const t = new Lv50AlphaSseTransform();
+  const input =
+    sseChoices([
+      { index: 3, delta: { reasoning_content: "[[S1]]THREE[[/S1]]" } },
+      { delta: { reasoning_content: "[[S1]]POS-ONE[[/S1]]" } },
+    ]) +
+    sseChoices([
+      { index: 3, delta: { content: "E:[[1]] tail[[" } },
+      { delta: { content: "P:[[1]] tail[[1" } },
+    ]) +
+    "data: [DONE]\n\n";
+  const output = transformInChunks(t, input, 6);
+  const parsed = parseSseByKey(output);
+  assert.equal(parsed.badLines.length, 0);
+  assert.equal(parsed.sawDone, true);
+  assert.equal(parsed.byKey.get("i:3").content, "E:THREE tail");
+  assert.equal(parsed.byKey.get("pos:1").content, "P:POS-ONE tail");
+  const flushEvents = parsed.events.filter((ev) => ev.id === "qwenfree-lv50alpha-flush");
+  assert.equal(flushEvents.length, 2);
+  const withIndex = flushEvents.find((ev) => "index" in ev.choices[0]);
+  const withoutIndex = flushEvents.find((ev) => !("index" in ev.choices[0]));
+  assert.ok(withIndex, "i: キーの flush には index が付く");
+  assert.ok(withoutIndex, "pos: キーの flush には index が付かない");
+  assert.equal(withIndex.choices[0].index, 3);
+  assert.equal(withIndex.choices[0].delta.content, "[[");
+  assert.equal(withoutIndex.choices[0].delta.content, "[[1");
+});
+
+test("キー分離（JSON）: 明示 index:1 と index なし（配列添字 1）の choice が別状態で展開される", () => {
+  const body = {
+    choices: [
+      { index: 1, message: { reasoning_content: "[[S1]]EXPLICIT[[/S1]]", content: "A:[[1]]" } },
+      { message: { reasoning_content: "[[S1]]IMPLICIT[[/S1]]", content: "B:[[1]]" } },
+    ],
+  };
+  const out = JSON.parse(expandLv50AlphaJsonText(JSON.stringify(body)));
+  assert.equal(out.choices[0].message.content, "A:EXPLICIT");
+  assert.equal(out.choices[1].message.content, "B:IMPLICIT");
+});
+
+/* ---------- 10. 保持 choice 状態数の上限（MAX_CHOICE_STATES） ---------- */
+
+test("状態数上限: MAX_CHOICE_STATES 個を超える新規 choice は状態を作らず素通しする（ストリームは止めない）", () => {
+  assert.equal(MAX_CHOICE_STATES, 8);
+  const t = new Lv50AlphaSseTransform();
+  const over = MAX_CHOICE_STATES; /* 9 個目（index 8）が上限超過 */
+  let input = "";
+  for (let n = 0; n <= over; n++) {
+    input += sseChoices([{ index: n, delta: { reasoning_content: `[[S1]]C${n}[[/S1]]` } }]);
+  }
+  for (let n = 0; n <= over; n++) {
+    input += sseChoices([{ index: n, delta: { content: `[[1]]` } }]);
+  }
+  /* 上限超過した choice にも後続チャンクが届く（素通しでストリームが続くこと） */
+  input += sseChoices([{ index: over, delta: { content: "-tail" } }]);
+  input += sseChoices([{ index: 0, delta: { content: "-again:[[1]]" } }]);
+  input += "data: [DONE]\n\n";
+
+  const output = transformInChunks(t, input, 11);
+  const parsed = parseSseByKey(output);
+  assert.equal(parsed.badLines.length, 0);
+  assert.equal(parsed.sawDone, true);
+  assert.equal(t.states().size, MAX_CHOICE_STATES);
+  for (let n = 0; n < over; n++) {
+    assert.equal(t.states().has(`i:${n}`), true, `i:${n} は保持される`);
+    assert.equal(parsed.byKey.get(`i:${n}`).content.startsWith(`C${n}`), true, `i:${n} は展開される`);
+  }
+  assert.equal(t.states().has(`i:${over}`), false, "9 個目の choice は状態を作らない");
+  assert.equal(parsed.byKey.get(`i:${over}`).content, "[[1]]-tail", "上限超過の choice は展開せず素通し");
+  assert.equal(t.stateFor("i:0").stats.expansions, 2, "既存 choice の展開は続行する");
+  assert.equal(parsed.byKey.get("i:0").content, "C0-again:C0");
+});
+
+test("状態数上限: 新規キーが pos: でも上限を超えたら状態を作らず素通しする", () => {
+  const t = new Lv50AlphaSseTransform();
+  let input = "";
+  /* 先に i:0..i:7 の 8 個で埋める */
+  for (let n = 0; n < MAX_CHOICE_STATES; n++) {
+    input += sseChoices([{ index: n, delta: { reasoning_content: `[[S1]]E${n}[[/S1]]` } }]);
+  }
+  /* 9 個目は index なし（pos:0 キー） */
+  input += sseChoices([{ delta: { reasoning_content: "[[S1]]POS[[/S1]]" } }]);
+  input += sseChoices([{ delta: { content: "[[1]]-ok" } }]);
+  input += "data: [DONE]\n\n";
+  const output = transformInChunks(t, input, 9);
+  const parsed = parseSseByKey(output);
+  assert.equal(parsed.badLines.length, 0);
+  assert.equal(parsed.sawDone, true);
+  assert.equal(t.states().size, MAX_CHOICE_STATES);
+  assert.equal(t.states().has("pos:0"), false);
+  assert.equal(parsed.byKey.get("pos:0").content, "[[1]]-ok");
+});
+
+test("状態数上限（JSON）: 9 個目の choice は状態を作らずタグのまま残す", () => {
+  const choices = [];
+  for (let n = 0; n <= MAX_CHOICE_STATES; n++) {
+    choices.push({
+      index: n,
+      message: { reasoning_content: `[[S1]]J${n}[[/S1]]`, content: "[[1]]" },
+    });
+  }
+  const out = JSON.parse(expandLv50AlphaJsonText(JSON.stringify({ choices })));
+  for (let n = 0; n < MAX_CHOICE_STATES; n++) {
+    assert.equal(out.choices[n].message.content, `J${n}`);
+  }
+  assert.equal(out.choices[MAX_CHOICE_STATES].message.content, "[[1]]");
+});
+
+/* ---------- 11. 全 choice 合計の展開予算（MAX_TOTAL_*） ---------- */
+
+test("全体予算: 定数は choice 単位の上限と同じか少し広めの値を持つ", () => {
+  assert.equal(MAX_TOTAL_EXPANSIONS, 512);
+  assert.equal(MAX_TOTAL_EXPANDED_CHARS, 1_000_000);
+  assert.ok(MAX_TOTAL_EXPANSIONS >= MAX_EXPANSIONS);
+  assert.ok(MAX_TOTAL_EXPANDED_CHARS >= MAX_EXPANDED_CHARS);
+});
+
+test("全体予算: 全 choice 合計の展開回数が MAX_TOTAL_EXPANSIONS を超えたら以降の参照タグを展開しない", () => {
+  const t = new Lv50AlphaSseTransform();
+  const perChoiceRefs = 250; /* 1 choice あたりの上限 256 には届かない */
+  assert.ok(perChoiceRefs < MAX_EXPANSIONS);
+  const snippets = ["A", "B", "C"];
+  let input = sseChoices(
+    snippets.map((s, n) => ({ index: n, delta: { reasoning_content: `[[S1]]${s}[[/S1]]` } })),
+  );
+  input += sseChoices(
+    snippets.map((_, n) => ({ index: n, delta: { content: "[[1]]".repeat(perChoiceRefs) } })),
+  );
+  input += "data: [DONE]\n\n";
+
+  const output = transformInChunks(t, input, 64);
+  const parsed = parseSseByKey(output);
+  assert.equal(parsed.badLines.length, 0);
+  assert.equal(parsed.sawDone, true);
+  /* 合計 750 回の参照のうち、全体予算 512 回だけ展開し残りはタグのまま */
+  const totalExpansions =
+    t.stateFor(0).stats.expansions + t.stateFor(1).stats.expansions + t.stateFor(2).stats.expansions;
+  assert.equal(totalExpansions, MAX_TOTAL_EXPANSIONS);
+  assert.equal(t.totalExpansionBudget().expansions, MAX_TOTAL_EXPANSIONS);
+  const suppressed = [0, 1, 2].map((n) => t.stateFor(n).stats.suppressedRefs);
+  assert.equal(suppressed[0], 0);
+  assert.equal(suppressed[1], 0);
+  assert.equal(suppressed[2], perChoiceRefs - (MAX_TOTAL_EXPANSIONS - 2 * perChoiceRefs));
+  assert.equal(parsed.byKey.get("i:0").content, "A".repeat(perChoiceRefs));
+  assert.equal(parsed.byKey.get("i:1").content, "B".repeat(perChoiceRefs));
+  const remaining = MAX_TOTAL_EXPANSIONS - 2 * perChoiceRefs; /* 12 回 */
+  assert.equal(parsed.byKey.get("i:2").content, "C".repeat(remaining) + "[[1]]".repeat(perChoiceRefs - remaining));
+});
+
+test("全体予算: 全 choice 合計の展開総文字数が MAX_TOTAL_EXPANDED_CHARS を超えたら以降の参照タグを展開しない", () => {
+  const t = new Lv50AlphaSseTransform();
+  const snippet = "x".repeat(120_000);
+  const perChoiceAllowed = Math.floor(MAX_EXPANDED_CHARS / snippet.length);
+  assert.equal(perChoiceAllowed, 4);
+  assert.equal(2 * perChoiceAllowed * snippet.length, 960_000);
+  assert.ok(960_000 < MAX_TOTAL_EXPANDED_CHARS);
+  assert.ok(960_000 + snippet.length > MAX_TOTAL_EXPANDED_CHARS);
+  const refs = 4;
+  let input = sseChoices([
+    { index: 0, delta: { reasoning_content: `[[S1]]${snippet}[[/S1]]` } },
+    { index: 1, delta: { reasoning_content: `[[S1]]${snippet}[[/S1]]` } },
+    { index: 2, delta: { reasoning_content: `[[S1]]${snippet}[[/S1]]` } },
+  ]);
+  input += sseChoices([
+    { index: 0, delta: { content: "[[1]]".repeat(refs) } },
+    { index: 1, delta: { content: "[[1]]".repeat(refs) } },
+    { index: 2, delta: { content: "[[1]]".repeat(refs) } },
+  ]);
+  input += "data: [DONE]\n\n";
+
+  const output = transformInChunks(t, input, 4096);
+  const parsed = parseSseByKey(output);
+  assert.equal(parsed.badLines.length, 0);
+  assert.equal(parsed.sawDone, true);
+  /* choice 0・1 が各 4 回（480,000 文字）で合計 960,000 文字。choice 2 は全体予算を超えるので 0 回 */
+  assert.equal(t.stateFor(0).stats.expansions, perChoiceAllowed);
+  assert.equal(t.stateFor(1).stats.expansions, perChoiceAllowed);
+  assert.equal(t.stateFor(2).stats.expansions, 0);
+  assert.equal(t.stateFor(2).stats.suppressedRefs, refs);
+  assert.equal(t.totalExpansionBudget().expandedChars, 960_000);
+  assert.equal(parsed.byKey.get("i:2").content, "[[1]]".repeat(refs));
+  assert.equal(parsed.byKey.get("i:0").content.length, 480_000);
+  assert.equal(parsed.byKey.get("i:1").content.length, 480_000);
+});
+
+test("全体予算: Lv50AlphaSnippetState に共有予算オブジェクトを渡すと全 choice 合計で抑止される", () => {
+  const sharedCount = { expansions: MAX_TOTAL_EXPANSIONS, expandedChars: 0 };
+  const s1 = new Lv50AlphaSnippetState(sharedCount);
+  s1.ingestReasoning("[[S1]]OK[[/S1]]");
+  assert.equal(s1.pushContent("[[1]]"), "[[1]]");
+  assert.equal(s1.stats.suppressedRefs, 1);
+  assert.equal(s1.stats.expansions, 0);
+  assert.equal(s1.sharedBudget(), sharedCount);
+
+  const sharedChars = { expansions: 0, expandedChars: MAX_TOTAL_EXPANDED_CHARS };
+  const s2 = new Lv50AlphaSnippetState(sharedChars);
+  s2.ingestReasoning("[[S1]]OK[[/S1]]");
+  assert.equal(s2.pushContent("[[1]]"), "[[1]]");
+  assert.equal(s2.stats.suppressedRefs, 1);
+
+  /* 予算オブジェクトを共有する 2 状態は、片方の展開がもう片方の残り予算を減らす */
+  const budget = { expansions: MAX_TOTAL_EXPANSIONS - 1, expandedChars: 0 };
+  const a = new Lv50AlphaSnippetState(budget);
+  const b = new Lv50AlphaSnippetState(budget);
+  a.ingestReasoning("[[S1]]A[[/S1]]");
+  b.ingestReasoning("[[S1]]B[[/S1]]");
+  assert.equal(a.pushContent("[[1]]"), "A");
+  assert.equal(budget.expansions, MAX_TOTAL_EXPANSIONS);
+  assert.equal(b.pushContent("[[1]]"), "[[1]]");
+  assert.equal(b.stats.suppressedRefs, 1);
+});
+
+test("全体予算（JSON）: 全 choice 合計の展開回数が上限を超えたら残りをタグのままにする", () => {
+  const perChoiceRefs = 250;
+  const choices = [0, 1, 2].map((n) => ({
+    index: n,
+    message: {
+      reasoning_content: `[[S1]]${String.fromCharCode(65 + n)}[[/S1]]`,
+      content: "[[1]]".repeat(perChoiceRefs),
+    },
+  }));
+  const out = JSON.parse(expandLv50AlphaJsonText(JSON.stringify({ choices })));
+  assert.equal(out.choices[0].message.content, "A".repeat(perChoiceRefs));
+  assert.equal(out.choices[1].message.content, "B".repeat(perChoiceRefs));
+  const remaining = MAX_TOTAL_EXPANSIONS - 2 * perChoiceRefs;
+  assert.equal(
+    out.choices[2].message.content,
+    "C".repeat(remaining) + "[[1]]".repeat(perChoiceRefs - remaining),
   );
 });

@@ -84,11 +84,14 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
      `[[S(\d+)]]...[[/S\1]]` を抽出して `Map` に保持し、`content` の `[[(\d+)]]` を対応スニペットへ置換して流す。
      チャンク境界・SSE 行境界・タグ途中の分割をバッファリングで処理し、未知番号はそのまま出力、未閉じタグでも止まらない。
      非ストリーム JSON（`message.content`）も同じ規則で展開する。
-     スニペット状態は `choice.index`（無い場合は配列添字）ごとに分離し、`finish()` / 残りバッファの flush も choice ごとに行う。
-     展開は 1 choice 状態あたり `MAX_EXPANSIONS`（256 回）・`MAX_EXPANDED_CHARS`（500,000 文字）まで。
+     スニペット状態は choice ごとに分離する。キーは明示 `index` なら `i:<index>`、無ければ配列添字で `pos:<添字>`（衝突しない）。
+     保持する choice 状態は `MAX_CHOICE_STATES`（8 個）までで、超えた新規 choice は状態を作らずスニペット保存・展開もせず素通しする。
+     `finish()` / 残りバッファの flush も choice ごと（`i:` キーは数値 `index` を付け、`pos:` キーは `index` を付けない）。
+     展開は 1 choice 状態あたり `MAX_EXPANSIONS`（256 回）・`MAX_EXPANDED_CHARS`（500,000 文字）まで、
+     さらに応答全体（全 choice 合計）でも共有予算 `MAX_TOTAL_EXPANSIONS`（512 回）・`MAX_TOTAL_EXPANDED_CHARS`（1,000,000 文字）まで。
      上限を超えた参照タグは展開せずタグのまま流し（ストリームは止めない）、`stats.suppressedRefs` に数える。
   4. ヘッダーは `X-QwenFree-Lv50Alpha` / `X-QwenFree-Lv50Alpha-Shelf`（CORS の Expose-Headers にも追加）。
-- テスト: `test/lv50alpha.test.mjs`（26 件）と `test/relay-integration.test.mjs`（5 件）。`node --test test/` で実行。
+- テスト: `test/lv50alpha.test.mjs`（38 件）と `test/relay-integration.test.mjs`（5 件）。`node --test test/` で実行。
 
 ## v6.10 の変更（2026-12-18）— 仮想モデル `Lv50`（図書館 v2 ＋ チャンク思考）
 

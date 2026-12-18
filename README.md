@@ -102,8 +102,12 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `[[S(\d+)]]...[[/S\1]]` を抽出して保持し、`content` の `[[(\d+)]]` を対応スニペットへ置換して流す。
   ネットワークのチャンク境界・SSE 行境界・タグの途中（`[[` / `[[S1` / `[[1]` など）で切れても判定できるよう
   バッファリングし、未知番号・未閉じタグはそのまま流す安全フォールバックを備える。非ストリーム JSON も同様に展開する。
-  スニペット状態は `choice.index`（無い場合は配列添字）ごとに分離し、flush も choice ごと。
-  展開は 1 choice 状態あたり `MAX_EXPANSIONS`（256 回）・`MAX_EXPANDED_CHARS`（500,000 文字）までで、
+  スニペット状態は choice ごとに分離し、キーは明示 `index` なら `i:<index>`、無ければ配列添字で `pos:<添字>`
+  （明示 index と代替添字が絶対に衝突しない）。保持する choice 状態は `MAX_CHOICE_STATES`（8 個）までで、
+  超えた新規 choice は状態を作らずスニペット保存・展開もせずそのまま素通しする（ストリームは止めない）。
+  flush も choice ごと（`i:` キーは数値 `index` を付け、`pos:` キーは `index` を付けない）。
+  展開は 1 choice 状態あたり `MAX_EXPANSIONS`（256 回）・`MAX_EXPANDED_CHARS`（500,000 文字）まで、
+  さらに応答全体（全 choice 合計）でも `MAX_TOTAL_EXPANSIONS`（512 回）・`MAX_TOTAL_EXPANDED_CHARS`（1,000,000 文字）までで、
   上限を超えた参照タグは展開せずタグのまま流す（ストリームは止めない）。
   展開は文字列置換のみで、既存の `esc()`・`sandbox="allow-scripts"`（`allow-same-origin` なし）・厳格 CSP は変更していない。
   応答ヘッダーは `X-QwenFree-Lv50Alpha` / `X-QwenFree-Lv50Alpha-Shelf`。
@@ -111,7 +115,8 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   **`Lv50+α` を先頭（`Lv50` の上）、次に `Lv50`、`Lv30`…** の順で並べる（ID は `lv50-alpha`、`proto-type` 版は出さない）。
   429 / 402 の一時停止表示・自動逃がしの注記・自動選択の回避は `Lv50` と共通。
 - **テスト**: `relay/test/lv50alpha.test.mjs`（チャンク境界・複数連結 `[[1]][[2]][[3]]`・未知番号フォールバック・
-  未閉じタグ・choice ごとの状態分離・展開回数/総文字数の上限ガード・非ストリーム JSON など 26 件）と
+  未閉じタグ・choice ごとの状態分離・`i:`/`pos:` キー分離・choice 状態数上限・展開回数/総文字数の上限ガード
+  （choice 単位・全 choice 合計）・非ストリーム JSON など 38 件）と
   `relay/test/relay-integration.test.mjs`（Worker の fetch を通した層注入・展開・429 自動逃がしなど 5 件）。
   実行は `cd relay && node --test test/`（要 Node と esbuild）。
 
