@@ -11,6 +11,9 @@
  *                マップに保持し、content のストリームに [[<n>]] が現れたら即時に中身へ展開する
  *                （チャンク境界を跨いでも正しく判定。未知番号・未閉じタグはそのまま流す安全フォールバック）
  *   4. 日常会話などコード不要なときはタグを使わず、Lv50 と同じ短い会話文だけで返す
+ *   5. スニペット状態は choice.index（無い場合は配列添字）ごとに分離し、別 choice のスニペットを
+ *      参照展開しない。展開は 1 choice 状態あたり MAX_EXPANSIONS 回・MAX_EXPANDED_CHARS 文字までで、
+ *      上限を超えた参照タグは展開せずタグのまま流す（応答サイズの増幅を防ぐ）
  *
  * 上流は Lv30 / Lv50 と同じ OrcaRouter の deepseek/deepseek-v4.1-flash-1214-free（無料）。
  * 展開は文字列置換だけで DOM を解釈しない（XSS 判定はクライアントの既存 esc() / sandbox のまま）。
@@ -61,14 +64,22 @@ export const MAX_SNIPPET_CHARS = 200_000;
 export const MAX_SNIPPETS = 64;
 /** 未閉じの開始タグを待つバッファの上限（超えたら先頭を捨てて溢れを防ぐ） */
 const MAX_REASON_BUFFER = 240_000;
+/** 1 ストリーム（1 choice 状態）あたりに展開できる最大回数（超えた参照タグは展開せずタグのまま流す） */
+export const MAX_EXPANSIONS = 256;
+/** 1 ストリーム（1 choice 状態）あたりに展開で出力できる最大総文字数（超えた参照タグは展開せずタグのまま流す） */
+export const MAX_EXPANDED_CHARS = 500_000;
 
 export interface SnippetStats {
   /** 抽出できたスニペットの件数 */
   snippets: number;
   /** 本文で展開した参照タグの回数（連結 [[1]][[2]][[3]] は 3 回） */
   expansions: number;
+  /** 展開で本文へ出力した総文字数（上限 MAX_EXPANDED_CHARS の判定に使う） */
+  expandedChars: number;
   /** 対応するスニペットが無く、そのまま流した参照タグの回数 */
   missingRefs: number;
+  /** 上限（MAX_EXPANSIONS / MAX_EXPANDED_CHARS）に達したため展開せずタグのまま流した参照タグの回数 */
+  suppressedRefs: number;
 }
 
 /**
@@ -82,7 +93,7 @@ export class Lv50AlphaSnippetState {
   private readonly snippets = new Map<number, string>();
   private reasonBuf = "";
   private contentBuf = "";
-  readonly stats: SnippetStats = { snippets: 0, expansions: 0, missingRefs: 0 };
+  readonly stats: SnippetStats = { snippets: 0, expansions: 0, expandedChars: 0, missingRefs: 0, suppressedRefs: 0 };
 
   /** スニペット番号 → 中身（テスト・デバッグ用の読み取り専用ビュー） */
   snippetMap(): ReadonlyMap<number, string> {
@@ -194,8 +205,15 @@ export class Lv50AlphaSnippetState {
         const num = Number(match[1]);
         const snippet = this.snippets.get(num);
         if (snippet !== undefined) {
-          out += snippet;
-          this.stats.expansions += 1;
+          if (this.stats.expansions >= MAX_EXPANSIONS || this.stats.expandedChars + snippet.length > MAX_EXPANDED_CHARS) {
+            /* 増幅ガード: 展開回数・展開総文字数の上限を超えるので、タグのまま流す（ストリームは止めない） */
+            out += match[0];
+            this.stats.suppressedRefs += 1;
+          } else {
+            out += snippet;
+            this.stats.expansions += 1;
+            this.stats.expandedChars += snippet.length;
+          }
         } else {
           /* 未知番号: タグをそのまま流す（ストリームを止めない） */
           out += match[0];
@@ -246,6 +264,13 @@ interface SsePayloadLike {
   [key: string]: unknown;
 }
 
+/** SSE choice の状態キー。choice.index が 0 以上の整数ならその値、無ければ配列添字を使う */
+function choiceStateKey(choice: SseChoiceLike, arrayIndex: number): number {
+  const raw = choice.index;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) return raw;
+  return arrayIndex;
+}
+
 /** delta / message に入っている思考テキストを取り出す（DeepSeek は reasoning_content、Groq は reasoning） */
 function reasoningParts(obj: Record<string, unknown>): string[] {
   const out: string[] = [];
@@ -290,7 +315,27 @@ function expandContentValue(value: unknown, state: Lv50AlphaSnippetState): { val
 export class Lv50AlphaSseTransform {
   private lineBuf = "";
   private doneFlushed = false;
-  readonly state = new Lv50AlphaSnippetState();
+  private readonly choiceStates = new Map<number, Lv50AlphaSnippetState>();
+
+  /** choice index 0（単一 choice の通常ストリーム）の状態。従来の t.state 互換 */
+  get state(): Lv50AlphaSnippetState {
+    return this.stateFor(0);
+  }
+
+  /** choice.index（無い場合は配列添字）ごとのスニペット状態を取得する（無ければ作る） */
+  stateFor(index: number): Lv50AlphaSnippetState {
+    let state = this.choiceStates.get(index);
+    if (!state) {
+      state = new Lv50AlphaSnippetState();
+      this.choiceStates.set(index, state);
+    }
+    return state;
+  }
+
+  /** 現在保持している choice 状態の読み取りビュー（テスト・デバッグ用） */
+  states(): ReadonlyMap<number, Lv50AlphaSnippetState> {
+    return this.choiceStates;
+  }
 
   /** 上流から届いた（デコード済みの）テキストを渡すと、クライアントへ送るテキストを返す */
   push(chunk: string): string {
@@ -319,17 +364,23 @@ export class Lv50AlphaSseTransform {
     return out;
   }
 
+  /** 各 choice の本文バッファに残った未出力分を、choice.index ごとのイベントとして吐き出す */
   private flushPendingEvent(): string {
-    const left = this.state.flushContent();
-    if (!left) return "";
-    const payload = {
-      id: "qwenfree-lv50alpha-flush",
-      object: "chat.completion.chunk",
-      created: Math.floor(Date.now() / 1000),
-      model: LV50_ALPHA_MODEL,
-      choices: [{ index: 0, delta: { content: left }, finish_reason: null }],
-    };
-    return "data: " + JSON.stringify(payload) + "\n\n";
+    let out = "";
+    const created = Math.floor(Date.now() / 1000);
+    for (const [index, state] of this.choiceStates) {
+      const left = state.flushContent();
+      if (!left) continue;
+      const payload = {
+        id: "qwenfree-lv50alpha-flush",
+        object: "chat.completion.chunk",
+        created,
+        model: LV50_ALPHA_MODEL,
+        choices: [{ index, delta: { content: left }, finish_reason: null }],
+      };
+      out += "data: " + JSON.stringify(payload) + "\n\n";
+    }
+    return out;
   }
 
   private processLine(rawLine: string): string {
@@ -352,13 +403,16 @@ export class Lv50AlphaSseTransform {
     if (!obj || typeof obj !== "object" || obj.error) return rawLine + "\n";
     let changed = false;
     if (Array.isArray(obj.choices)) {
-      for (const choice of obj.choices) {
+      for (let arrayIndex = 0; arrayIndex < obj.choices.length; arrayIndex++) {
+        const choice = obj.choices[arrayIndex];
         if (!choice || typeof choice !== "object") continue;
+        /* スニペット状態は choice ごとに分離（別 choice のスニペットを参照展開しない） */
+        const state = this.stateFor(choiceStateKey(choice, arrayIndex));
         for (const holder of [choice.delta, choice.message]) {
           if (!holder || typeof holder !== "object") continue;
-          for (const reasoning of reasoningParts(holder)) this.state.ingestReasoning(reasoning);
+          for (const reasoning of reasoningParts(holder)) state.ingestReasoning(reasoning);
           if ("content" in holder) {
-            const res = expandContentValue(holder.content, this.state);
+            const res = expandContentValue(holder.content, state);
             if (res.changed) {
               holder.content = res.value;
               changed = true;
@@ -372,9 +426,32 @@ export class Lv50AlphaSseTransform {
   }
 }
 
+/** 非ストリーム JSON の message.content 末尾に未出力分を足す（文字列 / テキストパーツ配列の両対応） */
+function appendContentText(msg: Record<string, unknown>, text: string): void {
+  const content = msg.content;
+  if (typeof content === "string") {
+    msg.content = content + text;
+    return;
+  }
+  if (Array.isArray(content)) {
+    for (let i = content.length - 1; i >= 0; i--) {
+      const part = content[i];
+      if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+        const p = part as Record<string, unknown>;
+        content[i] = { ...p, text: (p.text as string) + text };
+        return;
+      }
+    }
+    content.push({ type: "text", text });
+    return;
+  }
+  msg.content = text;
+}
+
 /**
  * 非ストリーミング（JSON 応答）の本文を展開する。
  * message.reasoning_content / reasoning からスニペットを取り出し、message.content の参照タグを展開する。
+ * スニペット状態は choice.index（無い場合は配列添字）ごとに分離する。
  * 解析できない・変化が無いときは元の文字列をそのまま返す。
  */
 export function expandLv50AlphaJsonText(text: string): string {
@@ -385,13 +462,23 @@ export function expandLv50AlphaJsonText(text: string): string {
     return text;
   }
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return text;
-  const state = new Lv50AlphaSnippetState();
+  const states = new Map<number, Lv50AlphaSnippetState>();
+  const stateFor = (index: number): Lv50AlphaSnippetState => {
+    let state = states.get(index);
+    if (!state) {
+      state = new Lv50AlphaSnippetState();
+      states.set(index, state);
+    }
+    return state;
+  };
   let changed = false;
   if (Array.isArray(obj.choices)) {
-    for (const choice of obj.choices) {
+    for (let arrayIndex = 0; arrayIndex < obj.choices.length; arrayIndex++) {
+      const choice = obj.choices[arrayIndex];
       if (!choice || typeof choice !== "object") continue;
       const msg = (choice.message || choice.delta) as Record<string, unknown> | undefined;
       if (!msg || typeof msg !== "object") continue;
+      const state = stateFor(choiceStateKey(choice, arrayIndex));
       for (const reasoning of reasoningParts(msg)) state.ingestReasoning(reasoning);
       if ("content" in msg) {
         const res = expandContentValue(msg.content, state);
@@ -400,15 +487,12 @@ export function expandLv50AlphaJsonText(text: string): string {
           changed = true;
         }
       }
-    }
-  }
-  const left = state.flushContent();
-  if (left) {
-    /* 通常は pushContent の中で全部返るので残らないが、念のため末尾に足す */
-    changed = true;
-    const firstMsg = obj.choices && obj.choices[0] && (obj.choices[0].message || obj.choices[0].delta);
-    if (firstMsg && typeof firstMsg === "object" && typeof (firstMsg as Record<string, unknown>).content === "string") {
-      (firstMsg as Record<string, unknown>).content = ((firstMsg as Record<string, unknown>).content as string) + left;
+      const left = state.flushContent();
+      if (left) {
+        /* 通常は pushContent の中で全部返るので残らないが、念のため末尾に足す */
+        changed = true;
+        appendContentText(msg, left);
+      }
     }
   }
   return changed ? JSON.stringify(obj) : text;
