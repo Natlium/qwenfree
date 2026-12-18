@@ -60,7 +60,7 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
 
 - **中継（`relay/src/index.ts`）**: 上流が 429 / 402 を返したら `Retry-After`（またはエラー文の「try again in 5.5s」など）から
   回復までの秒数を出し、**プロバイダ＋上流モデル単位**でメモリに覚える（下限 5 秒・上限 24 時間・期限は延びる方向にだけ更新）。
-- **自動逃がし**: `qwenfree-turbo` / `auto` / `Lv30` / 通常モデルのどれでも、主モデルが停止中・または上流が 429 / 402 / 5xx を
+- **自動逃がし**: `qwenfree-turbo` / `auto` / `Lv50` / `Lv30` / 通常モデルのどれでも、主モデルが停止中・または上流が 429 / 402 / 5xx を
   返した時点で、生きている実用モデルへ自動で切り替えて回答する。
   優先順は **Groq `gpt-oss-120b` → Gemini `gemini-3.5-flash-lite` / `gemini-4-hydrogen` / `gemini-3-flash-preview` /
   `gemini-3.1-flash-lite` → TokenHarbor `deepseek-v4.1-flash:free` → OrcaRouter**（最大 3 候補・画像つきは Groq を除外）。
@@ -74,6 +74,18 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   自動選択と起動挨拶は停止中モデルを避けて生きているモデルを使い、逃がしで別モデルが答えたときは
   回答の下に **「〇〇 が制限中のため △△ で回答しました」** の小さな注記を出す。
   中継自身の回数制限（`X-QwenFree-Limit: relay`）はモデルの停止と区別して覚えない。
+
+### v6.10 追加（2026-12-18）— 仮想モデル `Lv50`（図書館 v2 ＋ チャンク思考）
+
+- 2026-12-17 に計測した**チャンク思考（あ行方式）**を `Lv30` の図書館 v2 基盤に重ねた上位モデル `Lv50` を追加。
+  上流は `Lv30` と同じ OrcaRouter の `deepseek/deepseek-v4.1-flash-1214-free`（無料）。
+  標準（Default API）の一覧・入力欄のモデル選択の**先頭**に並び、マルチ比較パネルからも選べる（`proto-type` 版は出さない）。
+- **チャンク思考**（`relay/src/lv50.ts`）: 実装・回答前の確認は思考の中だけで短縮ラベル（`[API-SIG] OK` など）を並べて行い、
+  文に拡張しない。**短縮ラベル・メタラベル・チェックリストは最終出力（本文・コード・HTML・コメント）に一切出さない。**
+- `daily` の口調追従・「結論。」などの見出し語／笘書き禁止と、`ui` / `dev` / `game` の棚は `Lv30` のまま維持
+  （`Lv30` もそのまま残している）。
+- 429 / 402 の自動一時停止と自動逃がしは `Lv50` でもそのまま動く（OrcaRouter のクールダウンは `Lv30` と共有）。
+  応答ヘッダーは `X-QwenFree-Lv50` / `X-QwenFree-Lv50-Shelf`。
 
 ## v6.9 のポイント（2026-12-16）— カテゴリ別メモリ（棚分けルーティング）＋ DeepSeek 自己選別の最小4スキル
 

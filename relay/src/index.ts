@@ -7,6 +7,7 @@ import { PairBox } from "./pair";
 import { RateBox } from "./rate";
 import { ReadUrlError, readUrl } from "./readurl";
 import { buildLv30Layer, injectLv30Layer } from "./lv30";
+import { buildLv50Layer } from "./lv50";
 
 export { RelayRoom, FeedbackBox, PairBox, RateBox };
 
@@ -156,6 +157,9 @@ const TURBO_GAME_RULES = [
  * API キーは secret: wrangler secret put ORCAROUTER_API_KEY（値はコード・ログに書かない）。
  * ---------------------------------------------------------------------------------------------- */
 const LV30_MODEL = "Lv30";
+/** 仮想モデル Lv50（2026-12-18・ユーザーの指示）。Lv30 の図書館 v2 にチャンク思考を重ねた上位モデル。
+ * 上流は Lv30 と同じ OrcaRouter（クールダウンは provider+model 単位で共有される）。 */
+const LV50_MODEL = "Lv50";
 /** Lv30 の上流（OpenAI 互換）。URL はクライアントから受け付けず、この定数だけ（SSRF 防止） */
 const ORCAROUTER_UPSTREAM_BASE = "https://api.orcarouter.ai/v1";
 /** Lv30 の本体（2026-12-17 に無料で動作を確認したモデル ID） */
@@ -544,6 +548,8 @@ function corsHeaders(origin: string): Record<string, string> {
       "X-QwenFree-Gemini",
       "X-QwenFree-Lv30",
       "X-QwenFree-Lv30-Shelf",
+      "X-QwenFree-Lv50",
+      "X-QwenFree-Lv50-Shelf",
       "X-QwenFree-Limit",
     ].join(", "),
   };
@@ -1360,6 +1366,17 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
     description: "AI図書館 v2 の知識層を持つモデル（日常会話は自然な口調・UI/開発/ゲームは出荷前チェックつき）",
     ...cooldownFields(orcarouterRoute()),
   });
+  /* Lv50 はその上（一覧の先頭）。図書館 v2 にチャンク思考（思考内の短縮ラベルだけ）を重ねた上位モデル。
+     上流は Lv30 と同じ OrcaRouter（クールダウンは provider+model 単位で共有）。 */
+  models.unshift({
+    id: LV50_MODEL,
+    object: "model",
+    owned_by: "qwenfree",
+    provider: "orcarouter",
+    upstream_id: ORCAROUTER_MODEL,
+    description: "図書館 v2 ＋ チャンク思考のモデル（思考は短縮ラベルだけで照合し、本文には記号を出さない）",
+    ...cooldownFields(orcarouterRoute(LV50_MODEL)),
+  });
 
   return json({ object: "list", data: models }, 200, cors);
 }
@@ -1373,8 +1390,16 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     return errorJson(400, "model と messages が必要です。", cors);
   }
 
-  /* 仮想モデル Lv30 は専用の処理へ（OrcaRouter ＋ 図書館 v2 の層）。 */
+  /* 仮想モデル Lv50 は専用の処理へ（OrcaRouter ＋ 図書館 v2 ＋ チャンク思考の層）。 */
   const requestedModel = stripTurboPrefix(body.model);
+  if (requestedModel === LV50_MODEL) {
+    return await handleLv50Chat(request, env, cors, {
+      ...(body as Record<string, unknown>),
+      model: requestedModel,
+    });
+  }
+
+  /* 仮想モデル Lv30 は専用の処理へ（OrcaRouter ＋ 図書館 v2 の層）。 */
   if (requestedModel === LV30_MODEL) {
     return await handleLv30Chat(request, env, cors, {
       ...(body as Record<string, unknown>),
@@ -1801,6 +1826,68 @@ async function handleLv30Chat(
   if (served && served !== LV30_MODEL) {
     extra["X-QwenFree-Fallback-Model"] = served;
     extra["X-QwenFree-Fallback-From"] = LV30_MODEL;
+  }
+  const pausedValue = pausedHeaderValue(outcome.paused);
+  if (pausedValue) extra["X-QwenFree-Paused"] = pausedValue;
+  return relayUpstream(outcome.res, cors, extra);
+}
+
+/**
+ * POST /v1/chat/completions — model が Lv50 のときの処理。
+ *
+ * Lv30 と同じ図書館 v2 の棚分け（daily / ui / dev / game）に、チャンク思考（あ行方式）の層を足す。
+ * 1) 最後の発話から棚を選ぶ
+ * 2) 図書館 v2 の層＋チャンク思考のルールをアプリの System の末尾に足す
+ * 3) OrcaRouter（deepseek/deepseek-v4.1-flash-1214-free）へ転送する
+ *    - コードを作る依頼: reasoning_effort medium・max_tokens 32,768
+ *    - 日常会話: reasoning_effort low・max_tokens 4,096
+ * 4) OrcaRouter が 429 / 402 / 5xx のときは、層を付けたまま生きているモデルへ逃がす
+ *    （停止した Lv50 は X-QwenFree-Paused に残す）。クールダウンは Lv30 と同じ上流なので共有される。
+ * 使った棚と上流は X-QwenFree-Lv50 / X-QwenFree-Lv50-Shelf に残す（秘密情報は含めない）。
+ */
+async function handleLv50Chat(
+  request: Request,
+  env: Env,
+  cors: Record<string, string>,
+  body: Record<string, unknown> & { model: string; messages: unknown[] },
+): Promise<Response> {
+  const key = orcarouterApiKey(env);
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const userText = lastUserText(messages);
+  const layer = buildLv50Layer(userText, TURBO_GAME_RULES);
+  const prepared = injectLv30Layer(messages, layer.text);
+  const wantsStream = body.stream === true;
+  const accept = wantsStream ? "text/event-stream" : "application/json";
+  const codeTask = layer.kind !== "daily";
+
+  /* 停止中（クールダウン）なら上流を叩かずにそのまま逃がす。キー未設定でも逃がせる。 */
+  const primary = key ? orcarouterRoute(LV50_MODEL) : null;
+  const outcome = await runFailover(request, env, body, accept, primary, {
+    messages: prepared,
+    timeoutMs: LV30_HEADER_TIMEOUT_MS,
+    reasoningEffort: codeTask ? "medium" : "low",
+    maxTokensCap: codeTask ? LV30_MAX_TOKENS_CODE : LV30_MAX_TOKENS_CHAT,
+    chain: fallbackChain(request, env, orcarouterRoute(ORCAROUTER_MODEL)),
+  });
+  if (!outcome.res) {
+    const failure = failoverError(
+      key
+        ? outcome
+        : { ...outcome, lastDetail: "Lv50 の上流キー（ORCAROUTER_API_KEY）が未設定です。" + (outcome.lastDetail ? " " + outcome.lastDetail : "") },
+      cors,
+      LV50_MODEL,
+    );
+    return failure;
+  }
+
+  const served = outcome.served ? outcome.served.modelId : "";
+  const extra: Record<string, string> = {
+    "X-QwenFree-Lv50": "orcarouter:" + ORCAROUTER_MODEL,
+    "X-QwenFree-Lv50-Shelf": layer.kind,
+  };
+  if (served && served !== LV50_MODEL) {
+    extra["X-QwenFree-Fallback-Model"] = served;
+    extra["X-QwenFree-Fallback-From"] = LV50_MODEL;
   }
   const pausedValue = pausedHeaderValue(outcome.paused);
   if (pausedValue) extra["X-QwenFree-Paused"] = pausedValue;

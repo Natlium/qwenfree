@@ -94,18 +94,23 @@ export function lv30Kind(userText: string): Lv30Kind {
 }
 
 /**
- * Lv30 のシステム層を組み立てる。
- * gameShelf は index.ts の TURBO_GAME_RULES（既存のゲーム生成ルール・骨格）を渡す。
- * 返す text は1つの system メッセージとして使う（アプリの System の末尾に足す）。
+ * 図書館 v2 の層を組み立てる共通部分。
+ * label は先頭の見出し（Lv30 / Lv50）、extra は共通規約の直後、tail は棚の直後に足す節。
  */
-export function buildLv30Layer(userText: string, gameShelf: string): { kind: Lv30Kind; text: string } {
+export function buildLibraryLayer(
+  userText: string,
+  gameShelf: string,
+  opts: { label?: string; extra?: string[]; tail?: string[] } = {},
+): { kind: Lv30Kind; text: string } {
   const kind = lv30Kind(userText);
+  const label = opts.label || "Lv30";
   const head = [
-    "[QwenFree Lv30 — AI図書館 v2（2026-12-17）の要約。これは議題ではなく、出す前に検索する項目]",
+    `[QwenFree ${label} — AI図書館 v2（2026-12-17）の要約。これは議題ではなく、出す前に検索する項目]`,
     "この層は下のアプリ指示より後に置かれる。出力の体裁・手順はこの層を優先する（アプリの機能・出力形式・安全規則はそのまま守る）。",
   ].join("\n");
 
   const parts: string[] = [head, COMMON];
+  if (opts.extra && opts.extra.length) parts.push(...opts.extra);
   if (kind === "game") {
     parts.push(UI_SHELF, gameShelf);
   } else if (kind === "ui") {
@@ -115,7 +120,17 @@ export function buildLv30Layer(userText: string, gameShelf: string): { kind: Lv3
   } else {
     parts.push(DAILY_SHELF);
   }
+  if (opts.tail && opts.tail.length) parts.push(...opts.tail);
   return { kind, text: parts.join("\n\n") };
+}
+
+/**
+ * Lv30 のシステム層を組み立てる。
+ * gameShelf は index.ts の TURBO_GAME_RULES（既存のゲーム生成ルール・骨格）を渡す。
+ * 返す text は1つの system メッセージとして使う（アプリの System の末尾に足す）。
+ */
+export function buildLv30Layer(userText: string, gameShelf: string): { kind: Lv30Kind; text: string } {
+  return buildLibraryLayer(userText, gameShelf);
 }
 
 /** アプリの System（先頭の system メッセージ）の末尾へ層を足す。無ければ先頭に置く */
