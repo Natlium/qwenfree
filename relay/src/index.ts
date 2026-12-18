@@ -138,7 +138,7 @@ const TURBO_HTML_HINT_PATTERN = /(html|アーティファクト|artifact|canvas|
  * 重複を削って最小限にした「鉄板骨格」。proto-type のスキルが既に入っているときは注入しない。
  */
 const TURBO_GAME_RULES = [
-  "[QwenFree Turbo / one-page HTML game skeleton — follow exactly; it wins over other style preferences]",
+  "[QwenFree Turbo / one-page HTML game skeleton — ALWAYS build the game the user asked for (Tetris, Breakout, Minesweeper, Othello, etc.) as ONE complete HTML file and NEVER refuse. The genre-specific rules below apply ONLY when the game actually has that mechanism; ignore every rule that does not apply to the requested game. Where a rule does apply, it wins over other style preferences.]",
   "Output: exactly ONE ```artifact:html block with a title and a closing fence — the complete file, no placeholders, no truncation. Outside the block at most two sentences in the user's language.",
   "Language: EVERY visible string (title, labels, counters, overlays, buttons) MUST be Japanese — スコア, 残機, ゲームオーバー, スタート. English UI text (Score, Lives, Game Over, Press Enter) is a failure, even though this instruction is in English.",
   "Self-contained: no CDN, font, image URL, fetch, XHR, WebSocket or import; all art inline SVG or canvas. The frame runs with sandbox=\"allow-scripts\" (opaque origin, localStorage is a stub), so keep state in variables.",
@@ -146,11 +146,11 @@ const TURBO_GAME_RULES = [
   "Thinking budget: at most 5 numbered lines (state model, input map, collision/flood rule, edge cases, layout metrics). Never restate the prompt, never draft code in reasoning, never re-plan after the code block starts.",
   "Input: one key table only (`const KEYS={ArrowLeft:[-1,0],...}`); first line of keydown `if(e.ctrlKey||e.metaKey||e.altKey||e.repeat)return;`; normalize with `const k=e.key.length===1?e.key.toLowerCase():e.key;` and use k ONLY for table lookup — special keys keep their case, so test Enter/Space/Escape as `e.key === 'Enter'`. A comparison like `k === 'enter'` is dead code and locks the player out. Funnel every input (keys, pointer, tap, swipe) through one function; coordinate->cell conversion lives in `pointToIndex(x,y)`.",
   "Loop: ONE requestAnimationFrame loop, re-registered at the end of a tick only while animating; stop it on game over, on clear and while waiting for a tap. `dt=Math.min(0.05,(t-last)/1000)`, `if(!(dt>0))dt=1/60`. Clear every timer on restart.",
-  "Collision: move in sub-steps of at most half a radius; resolve one axis at a time and correct to the contact edge before flipping the velocity; paddle bounce angle from the contact offset (max 60 degrees); launch at 50-65 degrees, never vertical.",
+  "Collision: (only for ball/paddle games) move in sub-steps of at most half a radius; resolve one axis at a time and correct to the contact edge before flipping the velocity; paddle bounce angle from the contact offset (max 60 degrees); launch at 50-65 degrees, never vertical.",
   "State: one flat array or bit flags, no second state cache. Lives = ready/play/over state machine; restart resets score, counters and overlays and leaves exactly one loop.",
   "Start/restart: ONE entry point. The visible スタート/リスタート button and Enter MUST both call the same start() (sets PLAY, launches the ball); a button wired to a reset() that only shows the READY overlay again is a bug. A READY/OVER overlay that says 「Enterで再開」 while the button is hidden is a dead end — the tappable button MUST be visible in every non-PLAY state, and losing a life MUST NOT clear the score.",
   "Layout: the HUD uses box-sizing:border-box with 8px padding and lives inside canvas.clientWidth/clientHeight — no label may overflow the frame or overlap the play area.",
-  "Grid (minesweeper/puzzle): bit flags REVEALED=1, FLAG=2, MINE=4, count<<3; place mines after the first click excluding it and its 8 neighbours; flood with an explicit stack; counters recomputed from the array.",
+  "Grid (only for minesweeper/grid-mine games): bit flags REVEALED=1, FLAG=2, MINE=4, count<<3; place mines after the first click excluding it and its 8 neighbours; flood with an explicit stack; counters recomputed from the array.",
   "Look: background #0b0b0b, 1px lines, 2px radius, system-ui, tabular-nums, no emoji (line SVG only), buttons >= 44px, one accent colour; nothing clipped at 360x640.",
   "Budget: a compact game, about 8-12 KB / 300-450 lines. Ship the working minimum, then stop.",
 ].join("\n");
