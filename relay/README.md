@@ -92,7 +92,14 @@ QwenFree のマルチユーザー部屋 API（Durable Object）を提供する�
      さらに応答全体（全 choice 合計）でも共有予算 `MAX_TOTAL_EXPANSIONS`（512 回）・`MAX_TOTAL_EXPANDED_CHARS`（1,000,000 文字）まで。
      上限を超えた参照タグは展開せずタグのまま流し（ストリームは止めない）、`stats.suppressedRefs` に数える。
   4. ヘッダーは `X-QwenFree-Lv50Alpha` / `X-QwenFree-Lv50Alpha-Shelf`（CORS の Expose-Headers にも追加）。
-- テスト: `test/lv50alpha.test.mjs`（42 件）と `test/relay-integration.test.mjs`（5 件）。`node --test test/` で実行（計 47 件）。
+- **通常チャットの DeepSeek 系モデルにも自動適用**: 仮想モデル以外で `model` に `deepseek` を含む ID
+  （例: `deepseek-v4-flash:free`・`deepseek-v4.1-flash:free`・`deepseek-r1-0528`・`deepseek-v3.2`・`deepseek-v4-pro`）のときも、
+  上と同じ Lv50+α 強化（図書館 v2 の棚 ＋ チャンク思考 ＋ `[[S1]]` 複写・連結の System 注入、SSE / JSON の `[[1]]` 展開、
+  429 / 402 時の 5 API 自動逃がし）を自動で行う。
+  - 二重注入防止: System に `[Skills (proto-type)]` / `[Skill body]` がある（proto-type スキル）ときは強化しない。
+    すでに図書館 v2 / チャンク思考の層があるときは注入せず展開だけ行う。
+  - 判別用ヘッダー: `X-QwenFree-Enhanced: lv50-alpha`（CORS の Expose-Headers にも追加）と `X-QwenFree-Lv50Alpha-Shelf`（注入時）。
+- テスト: `test/lv50alpha.test.mjs`（42 件）・`test/relay-integration.test.mjs`（5 件）・`test/deepseek-enhance.test.mjs`（6 件）。`node --test test/` で実行（計 53 件）。
 
 ## v6.10 の変更（2026-12-18）— 仮想モデル `Lv50`（図書館 v2 ＋ チャンク思考）
 

@@ -6,11 +6,12 @@ import { FeedbackBox } from "./feedback";
 import { PairBox } from "./pair";
 import { RateBox } from "./rate";
 import { ReadUrlError, readUrl } from "./readurl";
-import { buildLv30Layer, injectLv30Layer } from "./lv30";
-import { buildLv50Layer } from "./lv50";
+import { buildLv30Layer, injectLv30Layer, LV30_LAYER_MARK } from "./lv30";
+import { buildLv50Layer, CHUNK_THINKING_RULES } from "./lv50";
 import {
   LV50_ALPHA_MODEL,
   LV50_ALPHA_DISPLAY_NAME,
+  LV50_ALPHA_LAYER_MARK,
   buildLv50AlphaLayer,
   Lv50AlphaSseTransform,
   expandLv50AlphaJsonText,
@@ -682,6 +683,8 @@ function corsHeaders(origin: string): Record<string, string> {
       "X-QwenFree-Lv50-Shelf",
       "X-QwenFree-Lv50Alpha",
       "X-QwenFree-Lv50Alpha-Shelf",
+      /* 2026-12-18: 通常の DeepSeek 系モデルに Lv50+α 強化を自動適用したときの目印 */
+      "X-QwenFree-Enhanced",
       "X-QwenFree-Limit",
     ].join(", "),
   };
@@ -1361,14 +1364,12 @@ async function runFailover(
   return state;
 }
 
-/** 成功した応答に、逃がした先・停止中のモデルのヘッダーを付けて流す */
-function relayServed(
-  res: Response,
-  cors: Record<string, string>,
+/** 逃がし結果のヘッダー（答えたプロバイダ・逃がし元/先・停止中）を作る */
+function servedHeaders(
   outcome: FailoverState,
   requestedModelId: string,
   extra: Record<string, string> = {},
-): Response {
+): Record<string, string> {
   const headers: Record<string, string> = { ...extra };
   const served = outcome.served;
   if (served) {
@@ -1380,7 +1381,30 @@ function relayServed(
   }
   const paused = pausedHeaderValue(outcome.paused);
   if (paused) headers["X-QwenFree-Paused"] = paused;
-  return relayUpstream(res, cors, headers);
+  return headers;
+}
+
+/** 成功した応答に、逃がした先・停止中のモデルのヘッダーを付けて流す */
+function relayServed(
+  res: Response,
+  cors: Record<string, string>,
+  outcome: FailoverState,
+  requestedModelId: string,
+  extra: Record<string, string> = {},
+): Response {
+  return relayUpstream(res, cors, servedHeaders(outcome, requestedModelId, extra));
+}
+
+/** 強化した通常モデルの応答を、逃がしヘッダー付きで [[1]] 展開して流す */
+async function relayEnhancedServed(
+  res: Response,
+  cors: Record<string, string>,
+  outcome: FailoverState,
+  requestedModelId: string,
+  extra: Record<string, string> = {},
+  wantsStream = true,
+): Promise<Response> {
+  return await relayLv50Alpha(res, cors, servedHeaders(outcome, requestedModelId, extra), wantsStream);
 }
 
 /** 全滅したときの応答（429 / 402 は停止の記録と回復目安も返す） */
@@ -1832,14 +1856,89 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     return errorJson(503, "サーバーの API キーが未設定です。", cors);
   }
 
+  /* 2026-12-18: 通常チャットでも model が DeepSeek 系（deepseek を含む ID）なら、Lv50+α 強化を自動で適用する。
+     - 図書館 v2 の棚分け＋チャンク思考＋思考内コードの複写・連結（[[S1]]…[[/S1]] → [[1]]）を System に注入
+     - 応答は SSE / JSON の両方で [[1]] を展開して返す（relayLv50Alpha）
+     - 429 / 402 / 5xx は従来どおり runFailover で生きている別 API へ自動逃がし（層を付けたまま）
+     - proto-type スキル（[Skills (proto-type)] / [Skill body]）が System にあるときは足さない
+     - すでに図書館 v2 / チャンク思考の層があるときは二重に注入せず、展開だけ行う */
+  const enhanceMode = deepSeekEnhanceMode(body.messages as unknown[], body.model);
+  const enhanceExtra: Record<string, string> = {};
+  let enhancedMessages: unknown[] | undefined;
+  if (enhanceMode === "inject") {
+    const layer = buildLv50AlphaLayer(lastUserText(body.messages as unknown[]), TURBO_GAME_RULES);
+    enhancedMessages = injectLv30Layer(body.messages as unknown[], layer.text);
+    enhanceExtra["X-QwenFree-Enhanced"] = LV50_ALPHA_MODEL;
+    enhanceExtra["X-QwenFree-Lv50Alpha-Shelf"] = layer.kind;
+  } else if (enhanceMode === "expand-only") {
+    enhanceExtra["X-QwenFree-Enhanced"] = LV50_ALPHA_MODEL;
+  }
+
   /* 同名モデルが別プロバイダにもあるときは、そちらを先の逃がし先にしてから通常の逃がしチェーンへ。 */
   const chain = sameModelAlternatives(request, env, route).concat(fallbackChain(request, env, route));
-  const outcome = await runFailover(request, env, body as Record<string, unknown>, accept, route, { chain });
+  const outcome = await runFailover(request, env, body as Record<string, unknown>, accept, route, {
+    chain,
+    messages: enhancedMessages,
+  });
   if (outcome.res) {
     const extra: Record<string, string> = route.provider === "gemini" ? { "X-QwenFree-Gemini": route.modelId } : {};
+    if (enhanceMode !== "off") {
+      Object.assign(extra, enhanceExtra);
+      return await relayEnhancedServed(outcome.res, cors, outcome, route.modelId, extra, body.stream === true);
+    }
     return relayServed(outcome.res, cors, outcome, route.modelId, extra);
   }
   return failoverError(outcome, cors, route.modelId);
+}
+
+/**
+ * 通常チャットの DeepSeek 系モデルに Lv50+α 強化を自動適用するかの判定。
+ * - モデル名に deepseek を含まない（仮想モデル Lv30 / Lv50 / lv50-alpha / qwenfree-turbo を含む）→ off
+ * - proto-type のスキル（[Skills (proto-type)] / [Skill body]）が System にある → off（スキルを優先し二重に足さない）
+ * - すでに図書館 v2 / チャンク思考の層が System にある → expand-only（注入はしないが [[1]] 展開は行う）
+ * - それ以外 → inject（層を注入して展開する）
+ */
+function deepSeekEnhanceMode(messages: unknown[], model: string): "inject" | "expand-only" | "off" {
+  const base = stripTurboPrefix(String(model || "")).trim();
+  if (!/deepseek/i.test(base)) return "off";
+  if (
+    base === LV50_ALPHA_MODEL ||
+    base === LV50_ALPHA_ALIAS ||
+    base === LV50_MODEL ||
+    base === LV30_MODEL ||
+    base === TURBO_MODEL ||
+    base === AUTO_MODEL_ID
+  ) {
+    return "off";
+  }
+  return systemEnhanceMode(messages);
+}
+
+/** System の内容だけで決まる二重注入防止の判定（Lv50+α の専用ハンドラも使う） */
+function systemEnhanceMode(messages: unknown[]): "inject" | "expand-only" | "off" {
+  const systemTexts: string[] = [];
+  for (const raw of Array.isArray(messages) ? messages : []) {
+    const msg = raw as Record<string, unknown> | null;
+    if (!msg || msg.role !== "system") continue;
+    if (typeof msg.content === "string") systemTexts.push(msg.content);
+    else if (Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        const p = part as Record<string, unknown> | null;
+        if (p && typeof p.text === "string") systemTexts.push(p.text);
+      }
+    }
+  }
+  const joined = systemTexts.join("\n");
+  if (joined.includes("[Skills (proto-type)]") || joined.includes("[Skill body]")) return "off";
+  if (
+    joined.includes(LV50_ALPHA_LAYER_MARK) ||
+    joined.includes(LV30_LAYER_MARK) ||
+    joined.includes("[QwenFree Lv50") ||
+    joined.includes(CHUNK_THINKING_RULES.split("\n")[0])
+  ) {
+    return "expand-only";
+  }
+  return "inject";
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -2377,7 +2476,9 @@ async function handleLv50AlphaChat(
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const userText = lastUserText(messages);
   const layer = buildLv50AlphaLayer(userText, TURBO_GAME_RULES);
-  const prepared = injectLv30Layer(messages, layer.text);
+  /* 二重注入防止: proto-type スキルが System にあるときは足さず、すでに図書館の層があるときも重ねない */
+  const enhanced = systemEnhanceMode(messages);
+  const prepared = enhanced === "inject" ? injectLv30Layer(messages, layer.text) : messages;
   const wantsStream = body.stream === true;
   const accept = wantsStream ? "text/event-stream" : "application/json";
   const codeTask = layer.kind !== "daily";
