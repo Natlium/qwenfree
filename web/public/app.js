@@ -2371,6 +2371,12 @@
       if (optKind === "reasoning") {
         body.reasoning_effort = { none: "low", low: "low", mid: "medium", high: "high" }[S.thinkLevel] || "medium";
       }
+      /* v6.10: highB-v1（Gemini Helium ベース）は中継が reasoning_effort を Gemini の thinkingLevel
+         （low / medium / high）へ変換して思考の量と返却を決めるため、UI の「思考：」をここで送る。
+         none は Gemini が受け付けないため low に寄せる。 */
+      if (isHighBModel(modelId)) {
+        body.reasoning_effort = { none: "low", low: "low", mid: "medium", high: "high" }[S.thinkLevel] || "low";
+      }
       res = await fetch(openaiBase() + "/chat/completions", {
         method: "POST",
         headers: requestHeaders(true),

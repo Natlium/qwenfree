@@ -49,7 +49,7 @@ function jsonResponse(obj, status = 200) {
 }
 
 function parseSse(text) {
-  const out = { reasoning: "", content: "", sawDone: false };
+  const out = { reasoning: "", content: "", sawDone: false, finishReasons: [], roles: [] };
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line.startsWith("data:")) continue;
@@ -60,11 +60,30 @@ function parseSse(text) {
     }
     let obj;
     try { obj = JSON.parse(payload); } catch { continue; }
-    const d = ((obj.choices || [])[0] || {}).delta || {};
+    const choice = (obj.choices || [])[0] || {};
+    const d = choice.delta || {};
+    if (d.role) out.roles.push(d.role);
+    if (choice.finish_reason) out.finishReasons.push(choice.finish_reason);
     out.reasoning += d.reasoning_content || d.reasoning || "";
     out.content += typeof d.content === "string" ? d.content : "";
   }
   return out;
+}
+
+/* Gemini ネイティブ API（highB-v1 の上流）の SSE / JSON モック用ヘルパー */
+function geminiSseEvent(parts, finishReason) {
+  const cand = { content: { parts, role: "model" }, index: 0 };
+  if (finishReason) cand.finishReason = finishReason;
+  return { candidates: [cand] };
+}
+function geminiSse(events) {
+  return events.map((e) => "data: " + JSON.stringify(e) + "\n\n").join("");
+}
+function geminiNativeJson(parts, finishReason = "STOP") {
+  return {
+    candidates: [{ index: 0, content: { parts, role: "model" }, finishReason }],
+    usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 10, thoughtsTokenCount: 4, totalTokenCount: 34 },
+  };
 }
 
 function chatRequest(model, content, stream = true) {
@@ -89,11 +108,13 @@ const env = {
   DEFAULT_API_KEY: "test-default",
 };
 
-test("highB-v1（stream・ui）: Gemini gemini-helium へ振り分け、highB-v1 の層を注入する", async () => {
+test("highB-v1（stream・ui）: Gemini ネイティブ API へ振り分け、thinkingConfig・highB-v1 の層・思考 reasoning_content を返す", async () => {
   const realFetch = globalThis.fetch;
   const seen = [];
-  const upstreamSse =
-    sseText({ role: "assistant", content: "```html\n<!doctype html><html></html>\n```" }) + "data: [DONE]\n\n";
+  const upstreamSse = geminiSse([
+    geminiSseEvent([{ text: "思考: ui 棚で最小骨格から作る", thought: true }]),
+    geminiSseEvent([{ text: "```html\n<!doctype html><html></html>\n```" }], "STOP"),
+  ]);
   globalThis.fetch = async (url, init) => {
     seen.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
     return streamResponse(upstreamSse, "text/event-stream; charset=utf-8", 5);
@@ -108,16 +129,23 @@ test("highB-v1（stream・ui）: Gemini gemini-helium へ振り分け、highB-v1
     assert.match(res.headers.get("Access-Control-Expose-Headers") || "", /X-QwenFree-HighB/);
     const parsed = parseSse(await res.text());
     assert.equal(parsed.sawDone, true);
+    assert.equal(parsed.reasoning, "思考: ui 棚で最小骨格から作る");
     assert.equal(parsed.content, "```html\n<!doctype html><html></html>\n```");
     assert.equal(parsed.content.includes("[CHECK]"), false);
+    assert.equal(parsed.reasoning.includes("```"), false);
+    assert.deepEqual(parsed.finishReasons, ["stop"]);
+    assert.deepEqual(parsed.roles, ["assistant"]);
     assert.equal(seen.length, 1);
-    assert.equal(seen[0].url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
-    assert.equal(seen[0].headers.Authorization, "Bearer test-gemini");
-    assert.equal(seen[0].body.model, "gemini-helium");
-    assert.equal(seen[0].body.reasoning_effort, "low");
-    assert.equal(seen[0].body.max_tokens, 32768);
+    assert.equal(seen[0].url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:streamGenerateContent?alt=sse");
+    assert.equal(seen[0].headers["x-goog-api-key"], "test-gemini");
+    assert.equal(seen[0].headers.Authorization, undefined);
+    assert.equal(seen[0].headers.Accept, "text/event-stream");
+    /* thinkingConfig: includeThoughts true・未指定の reasoning_effort は low */
+    assert.deepEqual(seen[0].body.generationConfig.thinkingConfig, { includeThoughts: true, thinkingLevel: "low" });
+    assert.equal(seen[0].body.generationConfig.maxOutputTokens, 32768);
     assert.equal("seed" in seen[0].body, false);
-    const system = seen[0].body.messages[0].content;
+    assert.equal("model" in seen[0].body, false);
+    const system = seen[0].body.systemInstruction.parts[0].text;
     assert.match(system, /^あなたはQwenFreeです。/);
     assert.match(system, /\[QwenFree highB-v1/);
     assert.match(system, /ui 棚/);
@@ -127,20 +155,22 @@ test("highB-v1（stream・ui）: Gemini gemini-helium へ振り分け、highB-v1
     assert.match(system, /本文（content・ユーザーに見える出力）には \[CHECK\] を1文字も書かない/);
     assert.match(system, /本文の1文字目は必ずコードフェンス/);
     assert.match(system, /本文はコードフェンス（```html 等）から始め/);
+    const userParts = seen[0].body.contents[seen[0].body.contents.length - 1].parts;
+    assert.equal(userParts[0].text, "TODOアプリをHTMLで作って");
   } finally {
     globalThis.fetch = realFetch;
   }
 });
 
-test("highB-v1（非ストリーム・daily・thinking 上書き）: reasoning_effort low・max_tokens 4096 で JSON を透過する", async () => {
+test("highB-v1（非ストリーム・daily・thinking 上書き）: reasoning_effort high → thinkingLevel high・maxOutputTokens 4096 で reasoning_content と content を分けて返す", async () => {
   const realFetch = globalThis.fetch;
   const seen = [];
   globalThis.fetch = async (url, init) => {
-    seen.push({ url: String(url), body: JSON.parse(init.body) });
-    return jsonResponse({
-      id: "chatcmpl-json",
-      choices: [{ index: 0, message: { role: "assistant", content: "おつかれ" }, finish_reason: "stop" }],
-    });
+    seen.push({ url: String(url), headers: init.headers, body: JSON.parse(init.body) });
+    return jsonResponse(geminiNativeJson([
+      { text: "短く考える", thought: true },
+      { text: "おつかれ" },
+    ]));
   };
   try {
     const req = new Request("https://relay.example/v1/chat/completions", {
@@ -160,15 +190,186 @@ test("highB-v1（非ストリーム・daily・thinking 上書き）: reasoning_e
     assert.equal(res.headers.get("X-QwenFree-HighB-Shelf"), "daily");
     const data = await res.json();
     assert.equal(data.choices[0].message.content, "おつかれ");
-    assert.equal(seen[0].body.reasoning_effort, "low");
-    assert.equal(seen[0].body.max_tokens, 4096);
-    assert.equal("seed" in seen[0].body, false);
-    const system = seen[0].body.messages[0].content;
+    assert.equal(data.choices[0].message.reasoning_content, "短く考える");
+    assert.equal(data.choices[0].finish_reason, "stop");
+    assert.equal(seen[0].url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:generateContent");
+    assert.equal(seen[0].headers["x-goog-api-key"], "test-gemini");
+    assert.equal(seen[0].headers.Accept, "application/json");
+    assert.deepEqual(seen[0].body.generationConfig.thinkingConfig, { includeThoughts: true, thinkingLevel: "high" });
+    assert.equal(seen[0].body.generationConfig.maxOutputTokens, 4096);
+    assert.equal(JSON.stringify(seen[0].body).includes("seed"), false);
+    const system = seen[0].body.systemInstruction.parts[0].text;
     assert.match(system, /\[QwenFree highB-v1/);
     assert.match(system, /daily 棚/);
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("highB-v1（stream・medium）: thinkingLevel medium を渡し、複数 part の思考と本文を reasoning_content / content に分けて返す", async () => {
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  const upstreamSse = geminiSse([
+    geminiSseEvent([{ text: "考", thought: true }]),
+    geminiSseEvent([{ text: "え", thought: true }, { text: "本文" }]),
+    geminiSseEvent([{ text: "つづき" }], "MAX_TOKENS"),
+  ]);
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), body: JSON.parse(init.body) });
+    return streamResponse(upstreamSse, "text/event-stream; charset=utf-8", 3);
+  };
+  try {
+    const req = new Request("https://relay.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Origin: ORIGIN, "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({
+        model: "highB-v1",
+        stream: true,
+        reasoning_effort: "medium",
+        messages: [{ role: "user", content: "コードを書いて" }],
+      }),
+    });
+    const res = await worker.fetch(req, env);
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    for (const raw of body.split("\n")) {
+      const line = raw.trim();
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") continue;
+      assert.doesNotThrow(() => JSON.parse(payload), "SSE data 行が JSON として壊れている");
+    }
+    const parsed = parseSse(body);
+    assert.equal(parsed.sawDone, true);
+    assert.equal(parsed.reasoning, "考え");
+    assert.equal(parsed.content, "本文つづき");
+    assert.deepEqual(parsed.finishReasons, ["length"]);
+    assert.deepEqual(seen[0].body.generationConfig.thinkingConfig, { includeThoughts: true, thinkingLevel: "medium" });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("highB-v1 保険（Gemini ネイティブ非ストリーム JSON）: [CHECK] 漏れは本文だけ消し、reasoning_content はそのまま返す", async () => {
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), body: JSON.parse(init.body) });
+    return jsonResponse(geminiNativeJson([
+      { text: "[CHECK] thought line", thought: true },
+      { text: "[CHECK] init-order → OK\n```html\n<!doctype html><p>ok</p>\n```" },
+    ]));
+  };
+  try {
+    const req = new Request("https://relay.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ model: "highB-v1", stream: false, reasoning_effort: "low", messages: [{ role: "user", content: "テトリスを作って" }] }),
+    });
+    const res = await worker.fetch(req, env);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.choices[0].message.reasoning_content, "[CHECK] thought line");
+    assert.equal(data.choices[0].message.content, "```html\n<!doctype html><p>ok</p>\n```");
+    assert.deepEqual(seen[0].body.generationConfig.thinkingConfig, { includeThoughts: true, thinkingLevel: "low" });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("GeminiNativeSseConverter 単体: thought:true → reasoning_content・通常テキスト → content・分割チャンク・エラーイベント", () => {
+  const { GeminiNativeSseConverter } = mod;
+  assert.equal(typeof GeminiNativeSseConverter, "function");
+  const input =
+    "data: " + JSON.stringify(geminiSseEvent([{ text: "思考A", thought: true }, { text: "本文1" }])) + "\r\n\r\n" +
+    "data: " + JSON.stringify(geminiSseEvent([{ text: "思考B", thought: true }, { text: "本文2" }, { text: "" }], "STOP")) + "\r\n\r\n";
+  /* 3 文字ずつ境界をまたがせて流す */
+  const conv = new GeminiNativeSseConverter("highB-v1");
+  let out = "";
+  for (let i = 0; i < input.length; i += 3) out += conv.push(input.slice(i, i + 3));
+  out += conv.finish();
+  const parsed = parseSse(out);
+  assert.equal(parsed.reasoning, "思考A思考B");
+  assert.equal(parsed.content, "本文1本文2");
+  assert.deepEqual(parsed.finishReasons, ["stop"]);
+  assert.equal(parsed.sawDone, true);
+  /* finish を 2 度呼んでも [DONE] は 1 回だけ */
+  assert.equal(conv.finish().includes("[DONE]"), false);
+  /* 上流のエラーイベントは error として通す */
+  const conv2 = new GeminiNativeSseConverter("highB-v1");
+  const errOut = conv2.push("data: " + JSON.stringify({ error: { message: "quota exceeded" } }) + "\n\n") + conv2.finish();
+  assert.match(errOut, /"error":\{"message":"quota exceeded"\}/);
+  assert.match(errOut, /data: \[DONE\]/);
+});
+
+test("buildGeminiNativePayload / convertGeminiJsonToOpenAI 単体: thinkingLevel・system・会話の連続 role 統合・画像 data URL・finishReason", () => {
+  const { buildGeminiNativePayload, convertGeminiJsonToOpenAI, normalizeGeminiThinkingLevel } = mod;
+  assert.equal(typeof buildGeminiNativePayload, "function");
+  assert.equal(typeof convertGeminiJsonToOpenAI, "function");
+  assert.equal(normalizeGeminiThinkingLevel(undefined), "low");
+  assert.equal(normalizeGeminiThinkingLevel("HIGH"), "high");
+  assert.equal(normalizeGeminiThinkingLevel("none"), "low");
+  assert.equal(normalizeGeminiThinkingLevel("medium"), "medium");
+
+  const body = {
+    model: "highB-v1",
+    reasoning_effort: "medium",
+    max_tokens: 200,
+    temperature: 0.25,
+    top_p: 0.9,
+    stop: ["STOP", ""],
+    seed: 42,
+    chat_template_kwargs: { enable_thinking: false },
+    messages: [
+      { role: "system", content: "SYS1" },
+      { role: "system", content: [{ type: "text", text: "SYS2" }] },
+      { role: "user", content: "こんにちは" },
+      { role: "assistant", content: "やあ" },
+      { role: "user", content: [
+        { type: "text", text: "画像も見て" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,QUJD" } },
+        { type: "image_url", image_url: { url: "https://example.com/a.png" } },
+      ] },
+      { role: "user", content: "続きです" },
+    ],
+  };
+  const native = buildGeminiNativePayload(body);
+  assert.deepEqual(native.systemInstruction, { parts: [{ text: "SYS1" }, { text: "SYS2" }] });
+  assert.equal(native.contents.length, 3);
+  assert.equal(native.contents[0].role, "user");
+  assert.equal(native.contents[1].role, "model");
+  assert.equal(native.contents[2].role, "user");
+  assert.equal(native.contents[2].parts.length, 3); /* text + inlineData + 続き */
+  assert.deepEqual(native.contents[2].parts[1], { inlineData: { mimeType: "image/png", data: "QUJD" } });
+  assert.equal(native.contents[2].parts[2].text, "続きです");
+  assert.equal(native.generationConfig.thinkingConfig.includeThoughts, true);
+  assert.equal(native.generationConfig.thinkingConfig.thinkingLevel, "medium");
+  assert.equal(native.generationConfig.maxOutputTokens, 2048); /* 下限クランプ */
+  assert.equal(native.generationConfig.temperature, 0.25);
+  assert.equal(native.generationConfig.topP, 0.9);
+  assert.deepEqual(native.generationConfig.stopSequences, ["STOP"]);
+  assert.equal("seed" in native, false);
+  assert.equal(JSON.stringify(native).includes("chat_template_kwargs"), false);
+
+  const oai = convertGeminiJsonToOpenAI({
+    candidates: [{
+      index: 0,
+      content: { parts: [{ text: "思考1", thought: true }, { text: "本文1" }, { text: "思考2", thought: true }, { text: "本文2" }] },
+      finishReason: "MAX_TOKENS",
+    }],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 7, thoughtsTokenCount: 3, totalTokenCount: 20 },
+  }, "highB-v1");
+  assert.equal(oai.object, "chat.completion");
+  assert.equal(oai.model, "highB-v1");
+  assert.equal(oai.choices[0].message.content, "本文1本文2");
+  assert.equal(oai.choices[0].message.reasoning_content, "思考1思考2");
+  assert.equal(oai.choices[0].finish_reason, "length");
+  assert.deepEqual(oai.usage, { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 });
+  /* 候補なしでも空の choices を返す */
+  const empty = convertGeminiJsonToOpenAI({ candidates: [] });
+  assert.equal(empty.choices[0].message.content, "");
+  assert.equal(empty.choices[0].message.reasoning_content, "");
+  assert.equal(empty.choices[0].finish_reason, "stop");
 });
 
 test("highB-v1: Gemini が 429 なら層を付けたまま Groq へ自動逃がし、ヘッダーで判別できる", async () => {

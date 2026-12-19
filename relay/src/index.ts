@@ -214,6 +214,8 @@ function orcarouterApiKey(env: Env): string {
  *   - gemini-4-argon は 404（新規利用終了・gemini-4-carbon への移行案内）
  * ---------------------------------------------------------------------------------------------- */
 const GEMINI_UPSTREAM_BASE = "https://generativelanguage.googleapis.com/v1beta/openai";
+/** Gemini ネイティブ API（highB-v1 の思考 reasoning_content 返却用）。上流 URL はこの定数だけ */
+const GEMINI_NATIVE_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 /** Gemini 由来のモデル ID に付ける接頭辞（中継が Google へ振り分ける目印。TokenHarbor の ID と衝突させない） */
 const GEMINI_MODEL_PREFIX = "gemini/";
 /** 一覧に出す無料モデル（実測で日本語応答が安定したものだけ）。この並びで上から表示される */
@@ -276,6 +278,487 @@ function prepareGeminiPayload(body: Record<string, unknown>, model: string): Rec
     payload.max_tokens = GEMINI_MIN_MAX_TOKENS;
   }
   return payload;
+}
+
+/* ------------------------------------------------------------------------------------------------
+ * Gemini ネイティブ API 変換（2026-12-19・highB-v1 の思考 reasoning_content 表示対応）
+ *
+ * Gemini の OpenAI 互換 API は include_thoughts を渡せず、思考本文（thought parts）が返らない。
+ * highB-v1（上流 gemini-helium）だけは Gemini ネイティブ API の
+ *   :streamGenerateContent?alt=sse （stream:true） / :generateContent （stream:false）
+ * を直接叩き、thinkingConfig: { includeThoughts: true, thinkingLevel } を付けて返す。
+ * thinkingLevel はクライアントの reasoning_effort（low / medium / high、未指定・不明は low）を反映する。
+ * 応答は OpenAI 互換へ変換する:
+ *   - part.thought === true のテキスト → delta.reasoning_content / message.reasoning_content
+ *   - それ以外の part.text          → delta.content / message.content
+ *   - 最後に finish_reason のチャンクと data: [DONE]（非ストリームは choices[0].message）
+ * 429 / 402 / 5xx は上流の Response をそのまま返し、従来の markCooldown・runFailover に任せる。
+ * API キーは x-goog-api-key ヘッダーだけで送り、ログ・URL・応答に含めない。
+ * ---------------------------------------------------------------------------------------------- */
+
+type GeminiThinkingLevel = "low" | "medium" | "high";
+
+/** reasoning_effort を Gemini の thinkingLevel に寄せる（low / medium / high 以外と未指定は low） */
+export function normalizeGeminiThinkingLevel(raw: unknown): GeminiThinkingLevel {
+  const v = String(raw == null ? "" : raw).trim().toLowerCase();
+  return v === "low" || v === "medium" || v === "high" ? v : "low";
+}
+
+/** OpenAI 互換の content（文字列 or テキストパーツ配列）を 1 つの文字列にする */
+function openAIContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  let out = "";
+  for (const rawPart of content) {
+    if (typeof rawPart === "string") {
+      out += rawPart;
+      continue;
+    }
+    const part = rawPart as Record<string, unknown> | null;
+    if (part && typeof part.text === "string") out += part.text;
+  }
+  return out;
+}
+
+/** data:image/...;base64,... を Gemini の inlineData にする（http(s) の URL は送らない） */
+function geminiImagePart(url: string): Record<string, unknown> | null {
+  const m = /^data:([^;,]+);base64,([\s\S]+)$/i.exec(url.trim());
+  if (!m) return null;
+  return { inlineData: { mimeType: m[1], data: m[2].replace(/\s+/g, "") } };
+}
+
+/**
+ * OpenAI 互換のチャットボディを Gemini ネイティブ API のボディへ変換する。
+ * - system / developer → systemInstruction
+ * - user → user、assistant → model（連続する同じ role は 1 つの content にまとめる）
+ * - 画像は data URL だけ inlineData にする
+ * - generationConfig: maxOutputTokens（下限 GEMINI_MIN_MAX_TOKENS）・temperature・topP・stopSequences・
+ *   thinkingConfig: { includeThoughts: true, thinkingLevel }
+ */
+export function buildGeminiNativePayload(body: Record<string, unknown>): Record<string, unknown> {
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const systemTexts: string[] = [];
+  const contents: { role: string; parts: Record<string, unknown>[] }[] = [];
+  for (const raw of messages) {
+    const m = raw as Record<string, unknown> | null;
+    if (!m || typeof m !== "object") continue;
+    const role = String(m.role || "");
+    const content = m.content;
+    if (role === "system" || role === "developer") {
+      const text = openAIContentText(content);
+      if (text) systemTexts.push(text);
+      continue;
+    }
+    const parts: Record<string, unknown>[] = [];
+    if (typeof content === "string") {
+      if (content) parts.push({ text: content });
+    } else if (Array.isArray(content)) {
+      for (const rawPart of content) {
+        const part = rawPart as Record<string, unknown> | null;
+        if (!part || typeof part !== "object") continue;
+        if (typeof part.text === "string" && part.text) {
+          parts.push({ text: part.text });
+          continue;
+        }
+        const imgUrl =
+          part.type === "image_url"
+            ? (part.image_url as Record<string, unknown> | string | null)
+            : null;
+        const url = typeof imgUrl === "string"
+          ? imgUrl
+          : imgUrl && typeof (imgUrl as Record<string, unknown>).url === "string"
+            ? ((imgUrl as Record<string, unknown>).url as string)
+            : "";
+        if (url) {
+          const image = geminiImagePart(url);
+          if (image) parts.push(image);
+        }
+      }
+    }
+    if (!parts.length) continue;
+    const geminiRole = role === "assistant" ? "model" : "user";
+    const prev = contents[contents.length - 1];
+    if (prev && prev.role === geminiRole) prev.parts.push(...parts);
+    else contents.push({ role: geminiRole, parts });
+  }
+  if (!contents.length) contents.push({ role: "user", parts: [{ text: "" }] });
+
+  const generationConfig: Record<string, unknown> = {};
+  const requestedMax = Number(body.max_tokens);
+  if (Number.isFinite(requestedMax) && requestedMax > 0) {
+    generationConfig.maxOutputTokens = Math.max(Math.floor(requestedMax), GEMINI_MIN_MAX_TOKENS);
+  }
+  const temperature = Number(body.temperature);
+  if (body.temperature != null && Number.isFinite(temperature)) generationConfig.temperature = temperature;
+  const topP = Number(body.top_p);
+  if (body.top_p != null && Number.isFinite(topP)) generationConfig.topP = topP;
+  if (typeof body.stop === "string" && body.stop) {
+    generationConfig.stopSequences = [body.stop];
+  } else if (Array.isArray(body.stop)) {
+    const stops = body.stop.filter((s): s is string => typeof s === "string" && s.length > 0).slice(0, 5);
+    if (stops.length) generationConfig.stopSequences = stops;
+  }
+  generationConfig.thinkingConfig = {
+    includeThoughts: true,
+    thinkingLevel: normalizeGeminiThinkingLevel(body.reasoning_effort),
+  };
+
+  const payload: Record<string, unknown> = { contents, generationConfig };
+  if (systemTexts.length) {
+    payload.systemInstruction = { parts: systemTexts.map((text) => ({ text })) };
+  }
+  return payload;
+}
+
+/** Gemini の finishReason を OpenAI 互換の finish_reason にする */
+export function mapGeminiFinishReason(raw: unknown): string {
+  const s = String(raw == null ? "" : raw).trim().toUpperCase();
+  if (!s || s === "FINISH_REASON_UNSPECIFIED" || s === "STOP" || s === "OTHER") return "stop";
+  if (s === "MAX_TOKENS") return "length";
+  if (s === "SAFETY" || s === "RECITATION" || s === "BLOCKLIST" || s === "PROHIBITED_CONTENT" || s === "SPII") {
+    return "content_filter";
+  }
+  return "stop";
+}
+
+/** Gemini の usageMetadata を OpenAI の usage にする（無ければ undefined） */
+function openAIUsageFromGemini(usageMetadata: unknown): Record<string, number> | undefined {
+  const u = usageMetadata as Record<string, unknown> | null;
+  if (!u || typeof u !== "object") return undefined;
+  const prompt = Number(u.promptTokenCount);
+  const candidates = Number(u.candidatesTokenCount);
+  const thoughts = Number(u.thoughtsTokenCount);
+  const total = Number(u.totalTokenCount);
+  if (![prompt, candidates, thoughts, total].some((n) => Number.isFinite(n) && n > 0)) return undefined;
+  const out: Record<string, number> = {};
+  if (Number.isFinite(prompt)) out.prompt_tokens = prompt;
+  if (Number.isFinite(candidates) || Number.isFinite(thoughts)) {
+    out.completion_tokens = (Number.isFinite(candidates) ? candidates : 0) + (Number.isFinite(thoughts) ? thoughts : 0);
+  }
+  if (Number.isFinite(total)) out.total_tokens = total;
+  return out;
+}
+
+/** Gemini ネイティブの非ストリーム JSON を OpenAI 互換の chat.completion にする */
+export function convertGeminiJsonToOpenAI(
+  native: Record<string, unknown>,
+  modelId: string = HIGHB_MODEL,
+): Record<string, unknown> {
+  const candidates = Array.isArray(native.candidates) ? native.candidates : [];
+  const choices: Record<string, unknown>[] = [];
+  for (let arrayIndex = 0; arrayIndex < candidates.length; arrayIndex++) {
+    const cand = candidates[arrayIndex] as Record<string, unknown> | null;
+    if (!cand || typeof cand !== "object") continue;
+    const indexRaw = cand.index;
+    const index = typeof indexRaw === "number" && Number.isInteger(indexRaw) && indexRaw >= 0 ? indexRaw : arrayIndex;
+    const parts = ((cand.content as Record<string, unknown> | undefined)?.parts as unknown[] | undefined) || [];
+    let reasoning = "";
+    let content = "";
+    for (const rawPart of parts) {
+      const part = rawPart as Record<string, unknown> | null;
+      if (!part || typeof part.text !== "string") continue;
+      if (part.thought === true) reasoning += part.text;
+      else content += part.text;
+    }
+    choices.push({
+      index,
+      message: { role: "assistant", content, reasoning_content: reasoning },
+      finish_reason: mapGeminiFinishReason(cand.finishReason),
+    });
+  }
+  if (!choices.length) {
+    const feedback = native.promptFeedback as Record<string, unknown> | undefined;
+    const blocked = !!(feedback && typeof feedback.blockReason === "string" && feedback.blockReason);
+    choices.push({
+      index: 0,
+      message: { role: "assistant", content: "", reasoning_content: "" },
+      finish_reason: blocked ? "content_filter" : "stop",
+    });
+  }
+  const out: Record<string, unknown> = {
+    id: "chatcmpl-gemini-" + Date.now().toString(36),
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model: modelId,
+    choices,
+  };
+  const usage = openAIUsageFromGemini(native.usageMetadata);
+  if (usage) out.usage = usage;
+  return out;
+}
+
+/**
+ * Gemini ネイティブの SSE（:streamGenerateContent?alt=sse）を OpenAI 互換の SSE チャンクへ変換する。
+ * - part.thought === true → delta.reasoning_content、通常の part.text → delta.content
+ * - 入力のチャンク境界・data 行境界のどちらで切れても処理できる
+ * - 最後に finish_reason のチャンクと data: [DONE] を 1 度だけ出す
+ */
+export class GeminiNativeSseConverter {
+  private lineBuf = "";
+  private started = false;
+  private done = false;
+  private finishReason = "stop";
+  private readonly id = "chatcmpl-gemini-" + Date.now().toString(36);
+  private readonly created = Math.floor(Date.now() / 1000);
+  private readonly modelId: string;
+
+  constructor(modelId: string = HIGHB_MODEL) {
+    this.modelId = modelId;
+  }
+
+  push(chunk: string): string {
+    if (!chunk) return "";
+    this.lineBuf += chunk;
+    let out = "";
+    for (;;) {
+      const idx = this.lineBuf.indexOf("\n");
+      if (idx < 0) break;
+      let line = this.lineBuf.slice(0, idx);
+      this.lineBuf = this.lineBuf.slice(idx + 1);
+      if (line.endsWith("\r")) line = line.slice(0, -1);
+      out += this.processLine(line);
+    }
+    return out;
+  }
+
+  finish(): string {
+    let out = "";
+    if (this.lineBuf.length) {
+      const line = this.lineBuf.endsWith("\r") ? this.lineBuf.slice(0, -1) : this.lineBuf;
+      this.lineBuf = "";
+      out += this.processLine(line);
+    }
+    if (!this.done) {
+      this.done = true;
+      out += this.chunk(0, {}, this.finishReason);
+      out += "data: [DONE]\n\n";
+    }
+    return out;
+  }
+
+  private chunk(index: number, delta: Record<string, unknown>, finishReason: string | null): string {
+    const payload = {
+      id: this.id,
+      object: "chat.completion.chunk",
+      created: this.created,
+      model: this.modelId,
+      choices: [{ index, delta, finish_reason: finishReason }],
+    };
+    return "data: " + JSON.stringify(payload) + "\n\n";
+  }
+
+  private processLine(line: string): string {
+    if (!line.startsWith("data:")) return "";
+    const payload = line.slice(5).trim();
+    if (!payload || payload === "[DONE]") return "";
+    let obj: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(payload) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return "";
+      obj = parsed as Record<string, unknown>;
+    } catch {
+      return "";
+    }
+    const error = obj.error as Record<string, unknown> | undefined;
+    if (error) {
+      const message = typeof error.message === "string" && error.message ? error.message : "Gemini のストリームでエラーが返りました。";
+      return "data: " + JSON.stringify({ error: { message } }) + "\n\n";
+    }
+    let out = "";
+    const candidates = Array.isArray(obj.candidates) ? obj.candidates : [];
+    for (let arrayIndex = 0; arrayIndex < candidates.length; arrayIndex++) {
+      const cand = candidates[arrayIndex] as Record<string, unknown> | null;
+      if (!cand || typeof cand !== "object") continue;
+      const indexRaw = cand.index;
+      const index = typeof indexRaw === "number" && Number.isInteger(indexRaw) && indexRaw >= 0 ? indexRaw : arrayIndex;
+      const parts = ((cand.content as Record<string, unknown> | undefined)?.parts as unknown[] | undefined) || [];
+      for (const rawPart of parts) {
+        const part = rawPart as Record<string, unknown> | null;
+        if (!part || typeof part.text !== "string" || !part.text) continue;
+        const delta: Record<string, unknown> = {};
+        if (!this.started) {
+          delta.role = "assistant";
+          this.started = true;
+        }
+        if (part.thought === true) delta.reasoning_content = part.text;
+        else delta.content = part.text;
+        out += this.chunk(index, delta, null);
+      }
+      if (typeof cand.finishReason === "string" && cand.finishReason) {
+        this.finishReason = mapGeminiFinishReason(cand.finishReason);
+      }
+    }
+    return out;
+  }
+}
+
+/** Gemini ネイティブの SSE Response を OpenAI 互換 SSE の Response に包み直す */
+function convertGeminiNativeSseResponse(upstream: Response, modelId: string): Response {
+  const source = upstream.body;
+  const headers = new Headers();
+  headers.set("Content-Type", "text/event-stream; charset=utf-8");
+  if (!source) return new Response(null, { status: 200, headers });
+  const converter = new GeminiNativeSseConverter(modelId);
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const reader = source.getReader();
+      const send = (text: string) => {
+        if (text) controller.enqueue(encoder.encode(text));
+      };
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength) send(converter.push(decoder.decode(value, { stream: true })));
+        }
+        const tail = decoder.decode();
+        if (tail) send(converter.push(tail));
+        send(converter.finish());
+      } catch {
+        /* 上流が途中で切れた: 変換済みの終了チャンクと [DONE] だけ送って閉じる */
+        try {
+          send(converter.finish());
+        } catch {
+          /* すでに閉じている */
+        }
+      } finally {
+        try {
+          controller.close();
+        } catch {
+          /* すでに閉じている */
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          /* 解放済み */
+        }
+      }
+    },
+  });
+  return new Response(stream, { status: 200, headers });
+}
+
+/**
+ * highB-v1（gemini-helium）を Gemini ネイティブ API へ 1 回 POST し、OpenAI 互換の応答に変換する。
+ * - 成功（2xx）: stream なら OpenAI 互換 SSE の Response、非ストリームなら OpenAI 互換 JSON の Response
+ * - 失敗（429 / 402 / 5xx / 4xx）: 上流の Response をそのまま返す（detail は呼び出し側で読む）
+ */
+async function postGeminiNative(
+  route: ChatRoute,
+  auth: string,
+  payload: Record<string, unknown>,
+  stream: boolean,
+  timeoutMs = 0,
+): Promise<{ res: Response; detail: string }> {
+  const key = auth.startsWith("Bearer ") ? auth.slice(7).trim() : auth.trim();
+  const model = route.upstreamId;
+  const url =
+    GEMINI_NATIVE_BASE +
+    "/" +
+    encodeURIComponent(model) +
+    (stream ? ":streamGenerateContent?alt=sse" : ":generateContent");
+  const nativeBody = buildGeminiNativePayload(payload);
+  const init: RequestInit = {
+    method: "POST",
+    headers: {
+      "x-goog-api-key": key,
+      "Content-Type": "application/json",
+      Accept: stream ? "text/event-stream" : "application/json",
+    },
+    body: JSON.stringify(nativeBody),
+  };
+  let res: Response;
+  if (timeoutMs > 0) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      res = await fetch(url, { ...init, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  } else {
+    res = await fetch(url, init);
+  }
+  return await wrapGeminiNativeResponse(res, route, stream);
+}
+
+async function wrapGeminiNativeResponse(
+  res: Response,
+  route: ChatRoute,
+  stream: boolean,
+): Promise<{ res: Response; detail: string }> {
+  if (!res.ok) return { res, detail: "" };
+  if (stream) {
+    /* 上流が JSON（エラーなど）を返してきたときは SSE 変換せずそのまま扱う */
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (ct && ct.includes("application/json")) {
+      return await wrapGeminiNativeJson(res, route, "sse");
+    }
+    return { res: convertGeminiNativeSseResponse(res, route.modelId), detail: "" };
+  }
+  return await wrapGeminiNativeJson(res, route, "json");
+}
+
+async function wrapGeminiNativeJson(
+  res: Response,
+  route: ChatRoute,
+  mode: "json" | "sse",
+): Promise<{ res: Response; detail: string }> {
+  const text = await res.text().catch(() => "");
+  let data: Record<string, unknown> | null = null;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) data = parsed as Record<string, unknown>;
+  } catch {
+    data = null;
+  }
+  if (!data) {
+    return {
+      res: new Response(text, { status: 200, headers: { "Content-Type": "application/json; charset=utf-8" } }),
+      detail: "",
+    };
+  }
+  const err = data.error as Record<string, unknown> | undefined;
+  if (err) {
+    const message = typeof err.message === "string" && err.message ? err.message : "Gemini の API がエラーを返しました。";
+    return {
+      res: new Response(JSON.stringify({ error: { message } }), {
+        status: 502,
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+      }),
+      detail: message.slice(0, 240),
+    };
+  }
+  const openai = convertGeminiJsonToOpenAI(data, route.modelId);
+  if (mode === "sse") {
+    /* stream:true なのに上流が JSON を返した（ブロック時など）: 1 チャンクの SSE に包んで返す */
+    const choice = (openai.choices as Record<string, unknown>[])[0] || { index: 0, message: { content: "" }, finish_reason: "stop" };
+    const msg = (choice.message as Record<string, unknown>) || {};
+    const delta: Record<string, unknown> = { role: "assistant" };
+    if (typeof msg.reasoning_content === "string" && msg.reasoning_content) delta.reasoning_content = msg.reasoning_content;
+    if (typeof msg.content === "string" && msg.content) delta.content = msg.content;
+    const chunkObj = {
+      id: openai.id,
+      object: "chat.completion.chunk",
+      created: openai.created,
+      model: openai.model,
+      choices: [{ index: 0, delta, finish_reason: choice.finish_reason || "stop" }],
+    };
+    const body = "data: " + JSON.stringify(chunkObj) + "\n\ndata: [DONE]\n\n";
+    return {
+      res: new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } }),
+      detail: "",
+    };
+  }
+  return {
+    res: new Response(JSON.stringify(openai), {
+      status: 200,
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+    }),
+    detail: "",
+  };
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -1264,24 +1747,34 @@ async function forwardChat(
     const cap = Number(opts.maxTokensCap) || 0;
     if (cap > 0) payload.max_tokens = requested > 0 ? Math.min(requested, cap) : cap;
   }
-  const attempt = await postChatWithRetry(
-    routeBase(env, route),
-    auth,
-    payload,
-    accept,
-    Number(opts.timeoutMs) || 0,
-    route.provider === "openrouter" ? openrouterRequestHeaders() : undefined,
-  );
-  let detail = attempt.detail;
-  if (!attempt.res.ok) {
-    if (!detail) detail = await upstreamDetail(attempt.res);
+  let attemptRes: Response;
+  let detail = "";
+  if (route.provider === "gemini" && route.upstreamId === HIGHB_GEMINI_MODEL) {
+    /* highB-v1（gemini-helium）は思考 reasoning_content を返すため Gemini ネイティブ API を直接叩く */
+    const native = await postGeminiNative(route, auth, payload, payload.stream === true, Number(opts.timeoutMs) || 0);
+    attemptRes = native.res;
+    detail = native.detail;
+  } else {
+    const attempt = await postChatWithRetry(
+      routeBase(env, route),
+      auth,
+      payload,
+      accept,
+      Number(opts.timeoutMs) || 0,
+      route.provider === "openrouter" ? openrouterRequestHeaders() : undefined,
+    );
+    attemptRes = attempt.res;
+    detail = attempt.detail;
+  }
+  if (!attemptRes.ok) {
+    if (!detail) detail = await upstreamDetail(attemptRes);
     try {
-      await attempt.res.body?.cancel();
+      await attemptRes.body?.cancel();
     } catch {
       /* 本文は捨てるだけ */
     }
   }
-  return { res: attempt.res, detail };
+  return { res: attemptRes, detail };
 }
 
 /** 停止したモデルをヘッダー用の 1 行にする（model|status|残り秒 をカンマ区切り。同じ表示名は長い方を残す） */
@@ -2790,13 +3283,16 @@ async function handleHighBChat(
   const wantsStream = body.stream === true;
   const accept = wantsStream ? "text/event-stream" : "application/json";
   const codeTask = layer.kind !== "daily";
+  /* クライアントの thinking レベル（reasoning_effort の low / medium / high、未指定・不明は low）を
+     Gemini の thinkingConfig.thinkingLevel へ反映する（UI の「思考：低／中／高」）。 */
+  const reasoningEffort = normalizeGeminiThinkingLevel(body.reasoning_effort);
 
   /* 停止中（クールダウン）なら上流を叩かずにそのまま逃がす。キー未設定でも逃がせる。 */
   const primary = key ? highbRoute() : null;
   const outcome = await runFailover(request, env, body, accept, primary, {
     messages: prepared,
     timeoutMs: LV30_HEADER_TIMEOUT_MS,
-    reasoningEffort: "low",
+    reasoningEffort,
     maxTokensCap: codeTask ? LV30_MAX_TOKENS_CODE : LV30_MAX_TOKENS_CHAT,
     chain: fallbackChain(request, env, highbRoute()),
   });

@@ -142,6 +142,17 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `start()` で初期化」を明記。本文に漏れた `[CHECK]` 行は中継の軽い保険（`HighBCheckLeakFilter` /
   `HighBCheckSseSanitizer` / `sanitizeHighBJsonText`、SSE・非ストリーム JSON 両対応、reasoning は不変）で除去する。
   `relay/test/highb.test.mjs` に 3 件追加し、`cd relay && npm test` は 59/59 PASS。
+- 2026-12-19 修正（思考 `reasoning_content` 表示）: `highB-v1` の上流を Gemini ネイティブ API
+  （`https://generativelanguage.googleapis.com/v1beta/models/gemini-helium:streamGenerateContent?alt=sse` /
+  `:generateContent`）へ切り替え、`x-goog-api-key` で認証して `thinkingConfig: { includeThoughts: true, thinkingLevel }` を渡す。
+  `thinkingLevel` はクライアントの `reasoning_effort`（`low` / `medium` / `high`、未指定・不明は `low`）を反映し、
+  UI の「思考：低／中／高」が効く（`web/public/app.js` も `highB-v1` へ `reasoning_effort` を送る）。
+  応答は OpenAI 互換へ変換し、`part.thought === true` のテキストを `delta.reasoning_content`（非ストリームは
+  `message.reasoning_content`）、通常テキストを `delta.content` / `message.content` に分け、最後に `finish_reason` と
+  `data: [DONE]` を返す。429 / 402 / 5xx は上流の Response をそのまま返して従来どおり `markCooldown`・`runFailover` で
+  自動逃がし、`relayHighBCleaned` の `[CHECK]` 保険（本文のみ・reasoning 不変）もそのまま通す。
+  `relay/test/highb.test.mjs` にネイティブ SSE / JSON 変換・`thinkingLevel` 反映・分割チャンク・単体変換のテストを追加し、
+  `cd relay && npm test` は 63/63 PASS。単一 HTML（`index.html` / `downloads/QwenFree-v6.10.html`）も再ビルド。
 
 ### v6.10 追加（2026-12-18）— アーティファクトの版履歴（前の版へ戻す）とモデル一覧の生存数・回復予定
 
