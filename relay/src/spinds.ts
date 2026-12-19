@@ -70,22 +70,29 @@ export const SPINDS_GAME_SKELETON = [
   "function loop(t){raf=0;if(state!=='playing')return;var dt=Math.min(0.05,Math.max(0,(t-lastT)/1000)||1/60);lastT=t;update(dt);draw();if(state==='playing')raf=requestAnimationFrame(loop)}",
   "document.getElementById('go').addEventListener('click',start);window.addEventListener('keydown',function(e){if(e.ctrlKey||e.metaKey||e.altKey||e.repeat)return;if(e.key===' ')e.preventDefault();act(e.key)});window.addEventListener('resize',fit);fit();</script>",
   "```",
+  "### game 骨格の必須ルール（初期描画とゲームオーバー）",
+  "- state==='ready' の初期描画（fit→draw）はタイトルと操作案内だけを描く。**開始前・一時停止中に「ゲームオーバー」「Enterで再開」を描かず、ゲームオーバー判定もしない。**",
+  "- 落下・衝突・ゲームオーバー判定とゲームオーバーの表示は state==='playing' の間だけ（update() の中だけ）。state='over' にするのは playing 中に実際に衝突・積み上がったときだけ。",
+  "- start() は盤面・落下中のピース・スコア・行数を初期化してから state='playing' にする（前回の over や空の盤面を引き継がない）。",
+  "- state==='over' でも Enter と画面のスタート/リスタートボタンは同じ start() を呼ぶ。",
 ].join("\n");
 
 /** チャンク思考の末尾に足す4項目自己点検（思考の中だけで1行、出力には書かない） */
 export const SPINDS_CHECK_RULES = [
-  "## 出力前の4項目点検（思考の中だけ・1行だけ・最終出力に書かない）",
-  "- コードの直前に思考の最後で1回だけ: [CHECK] init-order / viewport-fit / input-once / no-leak → OK/NG だけ（説明・再確認・コードの下書きは書かない。NG だけ直す）。",
+  "## 出力前の4項目点検（思考の中だけ・1行だけ・最終出力に絶対に書かない）",
+  "- コードの直前に思考（reasoning）の最後で1回だけ: [CHECK] init-order / viewport-fit / input-once / no-leak → OK/NG だけ（説明・再確認・コードの下書きは書かない。NG だけ直す）。",
+  "- **[CHECK] 行は思考欄にだけ書く。本文（content・ユーザーに見える出力）には [CHECK] を1文字も書かない。** 本文の1文字目は必ずコードフェンス（```html / ```artifact:html など）で始め、前置き文（「以下に〜を実装しました。」「こちらです。」など）・見出し・説明・[CHECK] 行を本文の頭に書かない。",
 ].join("\n");
 
 /** 最後尾の再確認（思考の短縮を正のテンプレートで固定する。v4: 禁止例の英文を消し、書式を正の形だけにする） */
 export const SPINDS_FINAL_REMINDER = [
   "## 最重要（最後に再確認）",
   "- 思考は1行1ラベル。行頭は `[` のみ。書いてよいのは `[ラベル] OK` と `[ラベル] NG→修正`（1〜3語）だけ。英文・和文・コードは思考に1文字も書かない。15 行を超える前に出力へ進む。",
-  "- [CHECK] を1行照合したら、そのまま出力へ進む。",
+  "- [CHECK] は思考欄の最後の1行だけ。照合したらそのまま出力へ進む。本文はコードフェンス（```html 等）から始め、[CHECK] 行・前置き文・見出し・説明を本文に書かない。",
   "- JS で使う id / data-testid は HTML に実在する名前だけにする（getElementById は null になり得る。未確認のまま OK にしない）。",
-  "- 最終出力はコードとフェンスのみ。前置き文・見出し（`##`・`**ファイル名**`）・日本語コメント・JSDoc・解説を書かない。",
+  "- 最終出力はコードとフェンスのみ。前置き文・見出し（`##`・`**ファイル名**`）・日本語コメント・JSDoc・解説を書かない。ゲーム棚の「Outside the block at most two sentences」よりこのルールを優先し、コードブロックの前後の文は0文にする。",
   "- 最終出力（本文・HTML・コード・コメント）に [短縮ラベル]・[CHECK]・骨格メモを一切書かない。",
+  "- ゲームでは state==='ready' の初期描画に「ゲームオーバー」を出さない（初期表示はタイトルと操作案内だけ）。落下・衝突・ゲームオーバー判定は state==='playing' の間だけ行う。",
 ].join("\n");
 
 /**

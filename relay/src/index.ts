@@ -2426,6 +2426,345 @@ async function handleLv50Chat(
   return relayUpstream(outcome.res, cors, extra);
 }
 
+/** highB-v1 の本文に漏れた [CHECK] 行の先頭（大文字小文字は問わない） */
+const HIGHB_LEAK_PREFIX = "[CHECK]";
+
+/**
+ * highB-v1 の本文（content）頭などに漏れた [CHECK] 行を除去する行フィルタ。
+ * - 行頭（先頭の空白を含む）が [CHECK] の行だけを、その改行ごと捨てる
+ * - 思考（reasoning）には使わない
+ * - 行の途中やコード中の [CHECK]（例: 文字列リテラル）はそのまま通す
+ * - チャンク境界で [CHECK] が分割されても正しく判定できるよう、一致し続ける間は保持する
+ */
+export class HighBCheckLeakFilter {
+  private held = "";
+  private dropping = false;
+  private lineStart = true;
+
+  push(text: string): string {
+    if (!text) return "";
+    let out = "";
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (this.dropping) {
+        if (ch === "\n") {
+          this.dropping = false;
+          this.lineStart = true;
+        }
+        continue;
+      }
+      if (!this.lineStart) {
+        out += ch;
+        if (ch === "\n") this.lineStart = true;
+        continue;
+      }
+      /* 行頭では、空白を飛ばして [CHECK] に一致し続けるかどうかを確認する */
+      const heldNoWs = this.held.replace(/[ \t]/g, "");
+      if (heldNoWs.length === 0 && (ch === " " || ch === "\t")) {
+        this.held += ch;
+        continue;
+      }
+      const target = HIGHB_LEAK_PREFIX[heldNoWs.length];
+      if (target !== undefined && ch.toUpperCase() === target) {
+        this.held += ch;
+        if (this.held.replace(/[ \t]/g, "").length === HIGHB_LEAK_PREFIX.length) {
+          /* [CHECK] に一致した → 行末（改行ごと）までを捨てる */
+          this.held = "";
+          this.dropping = true;
+          this.lineStart = false;
+        }
+        continue;
+      }
+      /* [CHECK] ではない行 → 保持分とこの文字をそのまま出力 */
+      out += this.held + ch;
+      this.held = "";
+      this.lineStart = ch === "\n";
+    }
+    return out;
+  }
+
+  /** ストリーム終了時に呼ぶ。未確定の保持文字があれば吐き出す（[CHECK] 行の途中落ちは捨てる） */
+  finish(): string {
+    if (this.dropping) {
+      this.held = "";
+      this.dropping = false;
+      this.lineStart = true;
+      return "";
+    }
+    const left = this.held;
+    this.held = "";
+    this.lineStart = false;
+    return left;
+  }
+}
+
+/**
+ * highB-v1 の SSE 応答を通しで受け取り、delta/content（と message/content）に
+ * 漏れた [CHECK] 行があれば消してから返す変換器。
+ * - ネットワークのチャンク境界・SSE の data 行境界のどちらで切れても正しく処理する
+ * - reasoning_content / reasoning には触れない
+ * - 漏れが無い data 行はそのまま通す（再シリアライズしない）
+ */
+export class HighBCheckSseSanitizer {
+  private lineBuf = "";
+  private doneFlushed = false;
+  private readonly filters = new Map<string, HighBCheckLeakFilter>();
+
+  private filterFor(key: string): HighBCheckLeakFilter {
+    let filter = this.filters.get(key);
+    if (!filter) {
+      filter = new HighBCheckLeakFilter();
+      this.filters.set(key, filter);
+    }
+    return filter;
+  }
+
+  push(chunk: string): string {
+    if (!chunk) return "";
+    this.lineBuf += chunk;
+    let out = "";
+    for (;;) {
+      const idx = this.lineBuf.indexOf("\n");
+      if (idx < 0) break;
+      const line = this.lineBuf.slice(0, idx);
+      this.lineBuf = this.lineBuf.slice(idx + 1);
+      out += this.processLine(line);
+    }
+    return out;
+  }
+
+  finish(): string {
+    let out = "";
+    if (this.lineBuf.length) {
+      out += this.processLine(this.lineBuf);
+      this.lineBuf = "";
+    }
+    out += this.flushPending();
+    this.doneFlushed = true;
+    return out;
+  }
+
+  /** 各 choice のフィルタに残った未出力分を delta イベントとして吐き出す */
+  private flushPending(): string {
+    let out = "";
+    const created = Math.floor(Date.now() / 1000);
+    for (const [key, filter] of this.filters) {
+      const left = filter.finish();
+      if (!left) continue;
+      const index = key.startsWith("i:") ? Number(key.slice(2)) : undefined;
+      const choice = index !== undefined
+        ? { index, delta: { content: left }, finish_reason: null }
+        : { delta: { content: left }, finish_reason: null };
+      const payload = {
+        id: "qwenfree-highb-flush",
+        object: "chat.completion.chunk",
+        created,
+        model: HIGHB_MODEL,
+        choices: [choice],
+      };
+      out += "data: " + JSON.stringify(payload) + "\n\n";
+    }
+    return out;
+  }
+
+  private processLine(rawLine: string): string {
+    const hadCr = rawLine.endsWith("\r");
+    const line = hadCr ? rawLine.slice(0, -1) : rawLine;
+    if (!line.startsWith("data:")) return rawLine + "\n";
+    const payload = line.slice(5).trim();
+    if (payload === "[DONE]") {
+      const pending = this.doneFlushed ? "" : this.flushPending();
+      this.doneFlushed = true;
+      return pending + line + "\n";
+    }
+    if (!payload) return rawLine + "\n";
+    let obj: Record<string, unknown> | null = null;
+    try {
+      obj = JSON.parse(payload) as Record<string, unknown>;
+    } catch {
+      return rawLine + "\n";
+    }
+    if (!obj || typeof obj !== "object" || (obj as { error?: unknown }).error) return rawLine + "\n";
+    const choices = (obj as { choices?: unknown }).choices;
+    if (!Array.isArray(choices)) return rawLine + "\n";
+    let changed = false;
+    for (let arrayIndex = 0; arrayIndex < choices.length; arrayIndex++) {
+      const choice = choices[arrayIndex] as Record<string, unknown> | null;
+      if (!choice || typeof choice !== "object") continue;
+      const rawIndex = choice.index;
+      const key = typeof rawIndex === "number" && Number.isInteger(rawIndex) && rawIndex >= 0
+        ? "i:" + rawIndex
+        : "pos:" + arrayIndex;
+      const filter = this.filterFor(key);
+      for (const holderName of ["delta", "message"] as const) {
+        const holder = choice[holderName] as Record<string, unknown> | undefined;
+        if (!holder || typeof holder !== "object") continue;
+        const content = holder.content;
+        if (typeof content === "string") {
+          const filtered = filter.push(content);
+          if (filtered !== content) {
+            holder.content = filtered;
+            changed = true;
+          }
+        } else if (Array.isArray(content)) {
+          let partChanged = false;
+          const next = content.map((part) => {
+            if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+              const p = part as Record<string, unknown>;
+              const filtered = filter.push(p.text as string);
+              if (filtered !== p.text) {
+                partChanged = true;
+                return { ...p, text: filtered };
+              }
+            }
+            return part;
+          });
+          if (partChanged) {
+            holder.content = next;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) return rawLine + "\n";
+    return "data: " + JSON.stringify(obj) + (hadCr ? "\r\n" : "\n");
+  }
+}
+
+/** highB-v1 の非ストリーム JSON 応答の message.content から漏れた [CHECK] 行を除く */
+export function sanitizeHighBJsonText(text: string): string {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return text;
+  const choices = (obj as { choices?: unknown }).choices;
+  if (!Array.isArray(choices)) return text;
+  let changed = false;
+  for (const choice of choices) {
+    if (!choice || typeof choice !== "object") continue;
+    const msg = (choice as { message?: unknown }).message;
+    if (!msg || typeof msg !== "object") continue;
+    const m = msg as Record<string, unknown>;
+    const content = m.content;
+    if (typeof content === "string") {
+      const filter = new HighBCheckLeakFilter();
+      const filtered = filter.push(content) + filter.finish();
+      if (filtered !== content) {
+        m.content = filtered;
+        changed = true;
+      }
+    } else if (Array.isArray(content)) {
+      const filter = new HighBCheckLeakFilter();
+      let partChanged = false;
+      const next = content.map((part) => {
+        if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+          const p = part as Record<string, unknown>;
+          const filtered = filter.push(p.text as string);
+          if (filtered !== p.text) {
+            partChanged = true;
+            return { ...p, text: filtered };
+          }
+        }
+        return part;
+      });
+      const tail = filter.finish();
+      if (tail) {
+        let appended = false;
+        for (let i = next.length - 1; i >= 0; i--) {
+          const part = next[i];
+          if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+            next[i] = { ...(part as Record<string, unknown>), text: ((part as Record<string, unknown>).text as string) + tail };
+            appended = true;
+            break;
+          }
+        }
+        if (!appended) next.push({ type: "text", text: tail });
+        partChanged = true;
+      }
+      if (partChanged) {
+        m.content = next;
+        changed = true;
+      }
+    }
+  }
+  return changed ? JSON.stringify(obj) : text;
+}
+
+/**
+ * highB-v1 の応答をクライアントへ返す軽い保険。
+ * 本文（content）に漏れた [CHECK] 行だけを消し、reasoning や漏れの無い行はそのまま通す。
+ * SSE と非ストリーム JSON の両方に対応。エラー応答（!upstream.ok）は手を付けない。
+ */
+async function relayHighBCleaned(
+  upstream: Response,
+  cors: Record<string, string>,
+  extra: Record<string, string> = {},
+  wantsStream = true,
+): Promise<Response> {
+  const contentType =
+    upstream.headers.get("Content-Type") || (wantsStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8");
+  const headers = withHeaders(
+    { "Content-Type": contentType, "X-Accel-Buffering": "no" },
+    Object.assign({}, cors, extra),
+  );
+  const lower = contentType.toLowerCase();
+  if (!upstream.ok) return new Response(upstream.body, { status: upstream.status, headers });
+  if (lower.includes("text/event-stream")) {
+    const source = upstream.body;
+    if (!source) return new Response(source, { status: upstream.status, headers });
+    const transform = new HighBCheckSseSanitizer();
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const reader = source.getReader();
+        const send = (text: string) => {
+          if (text) controller.enqueue(encoder.encode(text));
+        };
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength) send(transform.push(decoder.decode(value, { stream: true })));
+          }
+          const tail = decoder.decode();
+          if (tail) send(transform.push(tail));
+          send(transform.finish());
+        } catch {
+          /* 上流が途中で切れた: 手元のバッファを吐き出して、終了の合図だけ送って閉じる */
+          try {
+            send(transform.finish());
+            send('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+          } catch {
+            /* すでに閉じている */
+          }
+        } finally {
+          try {
+            controller.close();
+          } catch {
+            /* すでに閉じている */
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            /* 解放済み */
+          }
+        }
+      },
+    });
+    return new Response(stream, { status: upstream.status, headers });
+  }
+  if (lower.includes("application/json")) {
+    const text = await upstream.text().catch(() => "");
+    if (!text) return new Response(text, { status: upstream.status, headers });
+    return new Response(sanitizeHighBJsonText(text), { status: upstream.status, headers });
+  }
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
 /**
  * POST /v1/chat/completions — model が highB-v1 のときの処理（2026-12-19・ユーザー指示）。
  *
@@ -2475,7 +2814,7 @@ async function handleHighBChat(
     "X-QwenFree-HighB": "gemini:" + HIGHB_GEMINI_MODEL,
     "X-QwenFree-HighB-Shelf": layer.kind,
   };
-  return relayUpstream(outcome.res, cors, servedHeaders(outcome, HIGHB_MODEL, extra));
+  return await relayHighBCleaned(outcome.res, cors, servedHeaders(outcome, HIGHB_MODEL, extra), wantsStream);
 }
 
 /**

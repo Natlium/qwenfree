@@ -135,6 +135,13 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   Gemini は `seed` を受け付けない（400）ため `prepareGeminiPayload` で除去する。
 - フロントは QwenFree グループの先頭に `highB-v1` を表示（`proto-type` 版は出さない）。
   テストは `relay/test/highb.test.mjs` 3 件を追加し、`cd relay && npm test` は 56/56 PASS。
+- 2026-12-19 修正（テトリス初期描画・CHECK 漏れ）: `relay/src/spinds.ts` の `SPINDS_GAME_SKELETON` /
+  `SPINDS_CHECK_RULES` / `SPINDS_FINAL_REMINDER` を最小修正し、「`[CHECK]` は思考欄の最後の1行だけ・本文は1文字目から
+  コードフェンス（前置き文0文、ゲーム棚の『Outside the block at most two sentences』より優先）」と
+  「`state==='ready'` の初期描画はタイトルと操作案内だけ・落下/衝突/ゲームオーバー判定は `state==='playing'` の間だけ・
+  `start()` で初期化」を明記。本文に漏れた `[CHECK]` 行は中継の軽い保険（`HighBCheckLeakFilter` /
+  `HighBCheckSseSanitizer` / `sanitizeHighBJsonText`、SSE・非ストリーム JSON 両対応、reasoning は不変）で除去する。
+  `relay/test/highb.test.mjs` に 3 件追加し、`cd relay && npm test` は 59/59 PASS。
 
 ### v6.10 追加（2026-12-18）— アーティファクトの版履歴（前の版へ戻す）とモデル一覧の生存数・回復予定
 
