@@ -3888,15 +3888,20 @@ window.QF_BUILTIN_SKILLS = [
   function isLv50Model(name) {
     return protoBase(name) === "Lv50";
   }
-  /** 図書館 v2 の層を中継側に持つ仮想モデル（Lv50+α / Lv50 / Lv30）。proto-type 版は出さず、
+  /* v6.10: 中継 Worker の仮想モデル highB-v1（Gemini Helium ベース。図書館 v2 ＋ チャンク思考 ＋
+     最小骨格 Few-shot ＋ 4項目点検。追試 highb-round1 合格）。 */
+  function isHighBModel(name) {
+    return protoBase(name) === "highB-v1";
+  }
+  /** 図書館 v2 の層を中継側に持つ仮想モデル（highB-v1 / Lv50+α / Lv50 / Lv30）。proto-type 版は出さず、
       汎用の「最適なパフォーマンス」整形も重ねない。 */
   function isLibraryModel(name) {
-    return isLv50AlphaModel(name) || isLv50Model(name) || isLv30Model(name);
+    return isHighBModel(name) || isLv50AlphaModel(name) || isLv50Model(name) || isLv30Model(name);
   }
-  /** 標準（Default API）で選んでよいモデルか（Lv50+α・Lv50・Lv30・TokenHarbor の :free・Groq の groq/…・Gemini・qwenfree-turbo）。
+  /** 標準（Default API）で選んでよいモデルか（highB-v1・Lv50+α・Lv50・Lv30・TokenHarbor の :free・Groq の groq/…・Gemini・qwenfree-turbo）。
       v6.8: proto-type の ID は実モデル ID で判定する。 */
   function isDefaultAllowedModel(name) {
-    return isLv50AlphaModel(name) || isLv50Model(name) || isLv30Model(name) || isFreeModel(name) || isGroqModel(name) || isGeminiModel(name) || isOpenRouterModel(name) || isTurboModel(name);
+    return isHighBModel(name) || isLv50AlphaModel(name) || isLv50Model(name) || isLv30Model(name) || isFreeModel(name) || isGroqModel(name) || isGeminiModel(name) || isOpenRouterModel(name) || isTurboModel(name);
   }
   /** 一覧・ドロップダウンに出す表示名（:free は無料、groq/ は Groq と添える）
       Groq は一覧の列幅（op-choice の max-width）に収めるため接頭辞 groq/ を省いて表示する。
@@ -3922,7 +3927,7 @@ window.QF_BUILTIN_SKILLS = [
   /* v6.10: モデル数が増えたので、プロバイダではなく開発会社（ブランド）ごとにまとめる。
      上から QwenFree → NVIDIA → Google → DeepSeek → OpenAI → Z.ai → Qwen → Xiaomi → その他。 */
   const MODEL_BRANDS = [
-    { id: "qwenfree", label: "QwenFree", test: (n) => isLv50AlphaModel(n) || isLv50Model(n) || isLv30Model(n) || isTurboModel(n) },
+    { id: "qwenfree", label: "QwenFree", test: (n) => isHighBModel(n) || isLv50AlphaModel(n) || isLv50Model(n) || isLv30Model(n) || isTurboModel(n) },
     { id: "nvidia", label: "NVIDIA", test: (n) => /(^|[/_-])nemotron/i.test(n) || /^nvidia\//i.test(n) },
     { id: "google", label: "Google", test: (n) => isGeminiModel(n) || /(^|\/)(gemini|gemma)[-_.\/]/i.test(n) || /^google\//i.test(n) },
     { id: "deepseek", label: "DeepSeek", test: (n) => /(^|[/_-])deepseek/i.test(n) },
@@ -3941,15 +3946,16 @@ window.QF_BUILTIN_SKILLS = [
   /** 会社の中で並べる順（QwenFree 仮想 → Gemini → OpenRouter → TokenHarbor 無料 → Groq → その他） */
   function modelSortRank(name) {
     const n = protoBase(name);
-    if (isLv50AlphaModel(n)) return 0;
-    if (isLv50Model(n)) return 1;
-    if (isLv30Model(n)) return 2;
-    if (isTurboModel(n)) return 3;
-    if (isGeminiModel(n)) return 4;
-    if (isOpenRouterModel(n)) return 5;
-    if (isFreeModel(n)) return 6;
-    if (isGroqModel(n)) return 7;
-    return 8;
+    if (isHighBModel(n)) return 0;
+    if (isLv50AlphaModel(n)) return 1;
+    if (isLv50Model(n)) return 2;
+    if (isLv30Model(n)) return 3;
+    if (isTurboModel(n)) return 4;
+    if (isGeminiModel(n)) return 5;
+    if (isOpenRouterModel(n)) return 6;
+    if (isFreeModel(n)) return 7;
+    if (isGroqModel(n)) return 8;
+    return 9;
   }
   /** モデル名を開発会社ごとにまとめる（MODEL_BRANDS の順、会社内は modelSortRank → 元の順） */
   function groupModelsByBrand(names) {
@@ -4223,7 +4229,7 @@ window.QF_BUILTIN_SKILLS = [
       setStatus("接続OK・" + modelLabel() + (apiFormat() === "openai" ? "・OpenAI互換" : "・ctx " + S.ctx), "ok");
       if (showResult && tr) {
         tr.textContent = "接続OK（モデル " + names.length + " 件" +
-          (isDefaultUrl() && fetched.length !== names.length ? "・標準は Lv50+α・Lv50・Lv30・無料（:free）・Groq・Gemini・OR・turbo のみ表示" : "") + "）";
+          (isDefaultUrl() && fetched.length !== names.length ? "・標準は highB-v1・Lv50+α・Lv50・Lv30・無料（:free）・Groq・Gemini・OR・turbo のみ表示" : "") + "）";
         tr.className = "result ok";
       }
       return true;
@@ -4432,6 +4438,7 @@ window.QF_BUILTIN_SKILLS = [
   /** 停止中モデルの代わりに自動選択が使う順番（速くて安定しているものから） */
   const LIVE_PREFERENCE = [
     DEFAULT_MODEL,
+    "highB-v1",
     "gemini/gemini-3.5-flash-lite",
     "gemini/gemini-3-flash-preview",
     "gemini/gemini-4-hydrogen",
@@ -8432,8 +8439,8 @@ window.QF_BUILTIN_SKILLS = [
       /* 標準では :free と groq/ のモデルしか出さない（上流は有料ルートも返すため、理由を添える） */
       const scope = document.createElement("span");
       scope.className = "op-scope";
-      scope.textContent = "Lv50+α・Lv50・Lv30・無料・Groq・Gemini・OR・turbo";
-      scope.title = "標準（Default API）では中継の Lv50+α（図書館 v2 ＋ チャンク思考 ＋ 思考内コードの複写・連結）・Lv50（図書館 v2 ＋ チャンク思考）・Lv30（AI図書館 v2）・TokenHarbor の無料モデル（:free）・Groq のモデル（groq/…）・Gemini の無料モデル（gemini/…）・OpenRouter の無料モデル（openrouter/…）・中継の爆速モデル qwenfree-turbo を、開発会社ごとにまとめて表示します";
+      scope.textContent = "highB-v1・Lv50+α・Lv50・Lv30・無料・Groq・Gemini・OR・turbo";
+      scope.title = "標準（Default API）では中継の highB-v1（Gemini Helium ベース ＋ 図書館 v2 ＋ チャンク思考 ＋ 最小骨格 Few-shot）・Lv50+α（図書館 v2 ＋ チャンク思考 ＋ 思考内コードの複写・連結）・Lv50（図書館 v2 ＋ チャンク思考）・Lv30（AI図書館 v2）・TokenHarbor の無料モデル（:free）・Groq のモデル（groq/…）・Gemini の無料モデル（gemini/…）・OpenRouter の無料モデル（openrouter/…）・中継の爆速モデル qwenfree-turbo を、開発会社ごとにまとめて表示します";
       head.appendChild(scope);
     }
     panel.appendChild(head);
@@ -8552,7 +8559,7 @@ window.QF_BUILTIN_SKILLS = [
     }
     const note = document.createElement("div");
     note.className = "op-note";
-    note.textContent = "「proto-type」を付けたモデルは、スキル（/game-forge など）を使えます。Lv30 は中継が図書館 v2（日常会話・UI・開発・ゲームの棚）を、Lv50 はそれにチャンク思考（思考内の短縮ラベル）を、Lv50+α はさらに思考内コードの複写・連結（[[S1]]…[[/S1]] → [[1]] 展開）を自動で適用します。OpenRouter の無料モデルは「openrouter/」で始まり、同じモデルは 1 つにまとめて別プロバイダへ自動で逃がします。";
+    note.textContent = "「proto-type」を付けたモデルは、スキル（/game-forge など）を使えます。highB-v1 は中継が Gemini Helium ベースに図書館 v2（日常会話・UI・開発・ゲームの棚）＋チャンク思考＋最小骨格 Few-shot を自動で適用します。Lv30 は図書館 v2 を、Lv50 はそれにチャンク思考（思考内の短縮ラベル）を、Lv50+α はさらに思考内コードの複写・連結（[[S1]]…[[/S1]] → [[1]] 展開）を自動で適用します。OpenRouter の無料モデルは「openrouter/」で始まり、同じモデルは 1 つにまとめて別プロバイダへ自動で逃がします。";
     /* v6.10: 会社ごとの一覧が先に見えるよう、説明の注記は一覧の後ろに置く */
     panel.appendChild(box);
     panel.appendChild(note);

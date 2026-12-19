@@ -89,7 +89,7 @@ const env = {
   DEFAULT_API_KEY: "test-default",
 };
 
-test("GET /v1/models: 先頭が lv50-alpha、次に Lv50、Lv30、qwenfree-turbo（表示名 Lv50+α）", async () => {
+test("GET /v1/models: 先頭が highB-v1、次に lv50-alpha、Lv50、Lv30、qwenfree-turbo（表示名 Lv50+α）", async () => {
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     if (String(url).endsWith("/models")) {
@@ -105,11 +105,15 @@ test("GET /v1/models: 先頭が lv50-alpha、次に Lv50、Lv30、qwenfree-turbo
     assert.equal(res.status, 200);
     const data = await res.json();
     const ids = data.data.map((m) => m.id);
-    assert.equal(ids[0], "lv50-alpha");
-    assert.equal(ids[1], "Lv50");
-    assert.equal(ids[2], "Lv30");
-    assert.equal(ids[3], "qwenfree-turbo");
-    const alpha = data.data[0];
+    assert.equal(ids[0], "highB-v1");
+    assert.equal(ids[1], "lv50-alpha");
+    assert.equal(ids[2], "Lv50");
+    assert.equal(ids[3], "Lv30");
+    assert.equal(ids[4], "qwenfree-turbo");
+    const highb = data.data[0];
+    assert.equal(highb.provider, "gemini");
+    assert.equal(highb.upstream_id, "gemini-helium");
+    const alpha = data.data[1];
     assert.equal(alpha.name, "Lv50+α");
     assert.equal(alpha.display_name, "Lv50+α");
     assert.equal(alpha.provider, "orcarouter");

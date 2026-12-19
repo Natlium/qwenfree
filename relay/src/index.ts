@@ -8,6 +8,7 @@ import { RateBox } from "./rate";
 import { ReadUrlError, readUrl } from "./readurl";
 import { buildLv30Layer, injectLv30Layer, LV30_LAYER_MARK } from "./lv30";
 import { buildLv50Layer, CHUNK_THINKING_RULES } from "./lv50";
+import { SPINDS_MODEL, SPINDS_LAYER_MARK, buildSpinDSLayer } from "./spinds";
 import {
   LV50_ALPHA_MODEL,
   LV50_ALPHA_DISPLAY_NAME,
@@ -175,6 +176,13 @@ const LV50_MODEL = "Lv50";
  * ID は ASCII の lv50-alpha（フロント・中継で統一）、表示名は Lv50+α。
  * 上流は Lv30 / Lv50 と同じ OrcaRouter（クールダウンは provider+model 単位で共有される）。 */
 const LV50_ALPHA_ALIAS = LV50_ALPHA_DISPLAY_NAME;
+/** 仮想モデル highB-v1（2026-12-19・ユーザー指示）。Gemini Helium をベースに、Lv50 と同じ
+ * 図書館 v2 ＋ チャンク思考へ、ui / game の最小骨格 Few-shot と 4 項目点検を重ねた上位モデル。
+ * 上流は Gemini（gemini-helium）。追試 work/spinds-bench/runs/report.md の highb-round1 合格
+ * （Lv50 round1 比: dev 1,943 tok −56.9% / ui 3,581 tok −62.4% / game 4,910 tok +1.5% 同等、品質 100・漏れ 0）。 */
+const HIGHB_MODEL = SPINDS_MODEL;
+/** highB-v1 の上流 Gemini モデル ID（一覧の gemini/ には出さず、この仮想モデル専用） */
+const HIGHB_GEMINI_MODEL = "gemini-helium";
 /** Lv30 の上流（OpenAI 互換）。URL はクライアントから受け付けず、この定数だけ（SSRF 防止） */
 const ORCAROUTER_UPSTREAM_BASE = "https://api.orcarouter.ai/v1";
 /** Lv30 の本体（2026-12-17 に無料で動作を確認したモデル ID） */
@@ -257,6 +265,8 @@ function isKnownGeminiModel(id: string): boolean {
 function prepareGeminiPayload(body: Record<string, unknown>, model: string): Record<string, unknown> {
   const payload: Record<string, unknown> = { ...body, model };
   delete payload.chat_template_kwargs;
+  /* 2026-12-19 実測: Gemini の OpenAI 互換 API は seed を受け付けず 400（Unknown name "seed"）になる */
+  delete payload.seed;
   if ("reasoning_effort" in payload) {
     const raw = String(payload.reasoning_effort == null ? "" : payload.reasoning_effort).toLowerCase();
     payload.reasoning_effort = raw === "low" || raw === "medium" || raw === "high" ? raw : "low";
@@ -683,6 +693,8 @@ function corsHeaders(origin: string): Record<string, string> {
       "X-QwenFree-Lv50-Shelf",
       "X-QwenFree-Lv50Alpha",
       "X-QwenFree-Lv50Alpha-Shelf",
+      "X-QwenFree-HighB",
+      "X-QwenFree-HighB-Shelf",
       /* 2026-12-18: 通常の DeepSeek 系モデルに Lv50+α 強化を自動適用したときの目印 */
       "X-QwenFree-Enhanced",
       "X-QwenFree-Limit",
@@ -998,6 +1010,9 @@ function groqRoute(id: string): ChatRoute {
 function geminiRoute(id: string): ChatRoute {
   return { provider: "gemini", upstreamId: id, modelId: GEMINI_MODEL_PREFIX + id };
 }
+function highbRoute(): ChatRoute {
+  return { provider: "gemini", upstreamId: HIGHB_GEMINI_MODEL, modelId: HIGHB_MODEL };
+}
 function orcarouterRoute(modelId = LV30_MODEL): ChatRoute {
   return { provider: "orcarouter", upstreamId: ORCAROUTER_MODEL, modelId };
 }
@@ -1235,7 +1250,13 @@ async function forwardChat(
   if (route.provider === "groq" || route.provider === "orcarouter" || route.provider === "openrouter") {
     delete payload.chat_template_kwargs;
   }
-  if (route.provider === "gemini") payload = prepareGeminiPayload(payload, route.upstreamId);
+  if (route.provider === "gemini") {
+    if (opts.reasoningEffort) payload.reasoning_effort = opts.reasoningEffort;
+    payload = prepareGeminiPayload(payload, route.upstreamId);
+    const requested = Number(payload.max_tokens) || 0;
+    const cap = Number(opts.maxTokensCap) || 0;
+    if (cap > 0) payload.max_tokens = requested > 0 ? Math.min(requested, cap) : cap;
+  }
   if (route.provider === "orcarouter") {
     const effort = opts.reasoningEffort || String(payload.reasoning_effort || "low");
     payload.reasoning_effort = effort === "medium" || effort === "high" ? effort : "low";
@@ -1767,6 +1788,17 @@ async function handleModels(request: Request, env: Env, cors: Record<string, str
     description: "Lv50+α: 図書館 v2 ＋ チャンク思考 ＋ 思考内コードの複写・連結（[[S1]]…[[/S1]] を [[1]] で即時展開）",
     ...cooldownFields(orcarouterRoute(LV50_ALPHA_MODEL)),
   });
+  /* highB-v1 は一覧の先頭。Gemini Helium をベースに、図書館 v2 ＋ チャンク思考 ＋ 最小骨格 Few-shot ＋ 4 項目点検。
+     追試 highb-round1 合格（dev −56.9% / ui −62.4% / game 同等・品質 100・漏れ 0）。上流は Gemini の gemini-helium。 */
+  models.unshift({
+    id: HIGHB_MODEL,
+    object: "model",
+    owned_by: "qwenfree",
+    provider: "gemini",
+    upstream_id: HIGHB_GEMINI_MODEL,
+    description: "highB-v1: Gemini Helium ベース＋図書館 v2＋チャンク思考＋最小骨格 Few-shot（dev −57% / ui −62%・品質 100）",
+    ...cooldownFields(highbRoute()),
+  });
 
   return json({ object: "list", data: models }, 200, cors);
 }
@@ -1780,8 +1812,15 @@ async function handleChat(request: Request, env: Env, cors: Record<string, strin
     return errorJson(400, "model と messages が必要です。", cors);
   }
 
+  /* 仮想モデル highB-v1 は専用の処理へ（Gemini Helium ＋ 図書館 v2 ＋ チャンク思考 ＋ 最小骨格）。 */
   /* 仮想モデル Lv50+α は専用の処理へ（OrcaRouter ＋ 図書館 v2 ＋ チャンク思考 ＋ 複写・連結の展開）。 */
   const requestedModel = stripTurboPrefix(body.model);
+  if (requestedModel === HIGHB_MODEL) {
+    return await handleHighBChat(request, env, cors, {
+      ...(body as Record<string, unknown>),
+      model: requestedModel,
+    });
+  }
   if (requestedModel === LV50_ALPHA_MODEL || requestedModel === LV50_ALPHA_ALIAS) {
     return await handleLv50AlphaChat(request, env, cors, {
       ...(body as Record<string, unknown>),
@@ -1906,6 +1945,7 @@ function deepSeekEnhanceMode(messages: unknown[], model: string): "inject" | "ex
     base === LV50_ALPHA_ALIAS ||
     base === LV50_MODEL ||
     base === LV30_MODEL ||
+    base === HIGHB_MODEL ||
     base === TURBO_MODEL ||
     base === AUTO_MODEL_ID
   ) {
@@ -1933,6 +1973,7 @@ function systemEnhanceMode(messages: unknown[]): "inject" | "expand-only" | "off
   if (
     joined.includes(LV50_ALPHA_LAYER_MARK) ||
     joined.includes(LV30_LAYER_MARK) ||
+    joined.includes(SPINDS_LAYER_MARK) ||
     joined.includes("[QwenFree Lv50") ||
     joined.includes(CHUNK_THINKING_RULES.split("\n")[0])
   ) {
@@ -2383,6 +2424,58 @@ async function handleLv50Chat(
   const pausedValue = pausedHeaderValue(outcome.paused);
   if (pausedValue) extra["X-QwenFree-Paused"] = pausedValue;
   return relayUpstream(outcome.res, cors, extra);
+}
+
+/**
+ * POST /v1/chat/completions — model が highB-v1 のときの処理（2026-12-19・ユーザー指示）。
+ *
+ * ベースは Gemini Helium（Google AI Studio・gemini-helium）。図書館 v2 の棚分け（daily / ui / dev / game）に、
+ * チャンク思考・最小骨格 Few-shot（ui / game）・ 4 項目点検を重ねた層を System に足す。
+ * 追試 highb-round1（work/spinds-bench/、Lv50 round1 基準）は 9/9 完走・合格:
+ *   dev 1,943 tok（−56.9%・21/21） / ui 3,581 tok（−62.4%・100点） / game 4,910 tok（+1.5%・同等・100点）。漏れ 0。
+ * パラメータは追試と同じ thinkingLevel low 相当（reasoning_effort low）・max_tokens 32,768（コード）／4,096（日常会話）。
+ * Gemini が 429 / 402 / 5xx のときは、層を付けたまま生きているモデルへ自動で逃がす（runFailover）。
+ * 使った棚と上流は X-QwenFree-HighB / X-QwenFree-HighB-Shelf に残す（秘密情報は含めない）。
+ */
+async function handleHighBChat(
+  request: Request,
+  env: Env,
+  cors: Record<string, string>,
+  body: Record<string, unknown> & { model: string; messages: unknown[] },
+): Promise<Response> {
+  const key = geminiApiKey(env);
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  const userText = lastUserText(messages);
+  const layer = buildSpinDSLayer(userText, TURBO_GAME_RULES);
+  const prepared = injectLv30Layer(messages, layer.text);
+  const wantsStream = body.stream === true;
+  const accept = wantsStream ? "text/event-stream" : "application/json";
+  const codeTask = layer.kind !== "daily";
+
+  /* 停止中（クールダウン）なら上流を叩かずにそのまま逃がす。キー未設定でも逃がせる。 */
+  const primary = key ? highbRoute() : null;
+  const outcome = await runFailover(request, env, body, accept, primary, {
+    messages: prepared,
+    timeoutMs: LV30_HEADER_TIMEOUT_MS,
+    reasoningEffort: "low",
+    maxTokensCap: codeTask ? LV30_MAX_TOKENS_CODE : LV30_MAX_TOKENS_CHAT,
+    chain: fallbackChain(request, env, highbRoute()),
+  });
+  if (!outcome.res) {
+    return failoverError(
+      key
+        ? outcome
+        : { ...outcome, lastDetail: "highB-v1 の上流キー（GEMINI_API_KEY）が未設定です。" + (outcome.lastDetail ? " " + outcome.lastDetail : "") },
+      cors,
+      HIGHB_MODEL,
+    );
+  }
+
+  const extra: Record<string, string> = {
+    "X-QwenFree-HighB": "gemini:" + HIGHB_GEMINI_MODEL,
+    "X-QwenFree-HighB-Shelf": layer.kind,
+  };
+  return relayUpstream(outcome.res, cors, servedHeaders(outcome, HIGHB_MODEL, extra));
 }
 
 /**

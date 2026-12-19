@@ -100,7 +100,7 @@ export function lv30Kind(userText: string): Lv30Kind {
 export function buildLibraryLayer(
   userText: string,
   gameShelf: string,
-  opts: { label?: string; extra?: string[]; tail?: string[] } = {},
+  opts: { label?: string; extra?: string[]; shelfTail?: Partial<Record<Lv30Kind, string[]>>; tail?: string[] } = {},
 ): { kind: Lv30Kind; text: string } {
   const kind = lv30Kind(userText);
   const label = opts.label || "Lv30";
@@ -119,6 +119,10 @@ export function buildLibraryLayer(
     parts.push(DEV_SHELF);
   } else {
     parts.push(DAILY_SHELF);
+  }
+  /* SpinDS-1.0 など、棚の直後に用途別の追補（最小骨格 Few-shot）を足すモデル用 */
+  if (opts.shelfTail && opts.shelfTail[kind] && opts.shelfTail[kind]!.length) {
+    parts.push(...opts.shelfTail[kind]!);
   }
   if (opts.tail && opts.tail.length) parts.push(...opts.tail);
   return { kind, text: parts.join("\n\n") };

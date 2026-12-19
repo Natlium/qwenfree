@@ -121,6 +121,21 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   `relay/test/relay-integration.test.mjs`（Worker の fetch を通した層注入・展開・429 自動逃がしなど 5 件）。
   実行は `cd relay && node --test test/`（要 Node と esbuild）。計 47 件。
 
+### v6.10 追加（2026-12-19）— 仮想モデル `highB-v1`（Gemini Helium ベース・追試合格）
+
+- `highB-v1`（旧 `SpinDS-1.0` を改名）のベースモデルを Gemini Helium（`gemini-helium`）へ切り替え、
+  `relay/src/spinds.ts` の `buildSpinDSLayer`（図書館 v2 ＋ チャンク思考 ＋ ui / game 最小骨格 Few-shot ＋
+  4 項目点検）を適用した仮想モデルを一覧の先頭に追加した。上流は Gemini（`GEMINI_API_KEY` を使用）。
+- 比較追試 `work/spinds-bench/runs/report.md` の `highb-round1`（Lv50 round1 基準・9/9 完走・事前登録合格）:
+  dev 1,943 tok（−56.9%・21/21 合格）/ ui 3,581 tok（−62.4%・100点）/ game 4,910 tok（+1.5%・同等・100点）、
+  全 9 回漏れ 0。計測は Gemini ネイティブ API の `usageMetadata`（`candidatesTokenCount` + `thoughtsTokenCount`）で行い、
+  本番は同じ `thinkingLevel low` 相当（`reasoning_effort: "low"`）・`max_tokens` 32,768（コード）/ 4,096（日常会話）。
+- 応答ヘッダーは `X-QwenFree-HighB`（`gemini:gemini-helium`）/ `X-QwenFree-HighB-Shelf`。
+  Gemini の 429 / 402 / 5xx は層を付けたまま従来の自動逃がし（`runFailover`）で生きているモデルへ逃がす。
+  Gemini は `seed` を受け付けない（400）ため `prepareGeminiPayload` で除去する。
+- フロントは QwenFree グループの先頭に `highB-v1` を表示（`proto-type` 版は出さない）。
+  テストは `relay/test/highb.test.mjs` 3 件を追加し、`cd relay && npm test` は 56/56 PASS。
+
 ### v6.10 追加（2026-12-18）— アーティファクトの版履歴（前の版へ戻す）とモデル一覧の生存数・回復予定
 
 - **アーティファクトの版履歴（`web/public/app.js` / `style.css`）**: 会話の中でアーティファクト（HTML / SVG）が生成・
