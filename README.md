@@ -153,6 +153,20 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
   自動逃がし、`relayHighBCleaned` の `[CHECK]` 保険（本文のみ・reasoning 不変）もそのまま通す。
   `relay/test/highb.test.mjs` にネイティブ SSE / JSON 変換・`thinkingLevel` 反映・分割チャンク・単体変換のテストを追加し、
   `cd relay && npm test` は 63/63 PASS。単一 HTML（`index.html` / `downloads/QwenFree-v6.10.html`）も再ビルド。
+- 2026-12-20 修正（思考無限ループ抑止＋本文空リトライ）: Groq 逃がし中の `gpt-oss-120b` が思考で
+  `Now check "空・エラー状態は同じ枠の中に出す" okay.` のような確認文を延々繰り返し、思考だけでトークンを使い切って
+  本文が空になる事象への対策。
+  - プロンプト: `relay/src/spinds.ts` の `SPINDS_CHECK_RULES` / `SPINDS_FINAL_REMINDER` に
+    「項目ごとに `Now check "..." okay.` のような自己問答を繰り返さない。全チェックは1回だけ1行で済ませ、
+    同じ確認文を二度繰り返さない」を明記。
+  - 中継保険（`relay/src/index.ts`）: `detectReasoningLoop`（24 文字以上の同一単位が連続 4 回以上でループ判定・
+    短い文の倍数や同じ記号の並びは誤検知しない）と `HighBSseGuard` を追加。思考ループを検知したら上流ストリームを
+    安全に打ち切り、本文がまだ 1 文字も出ていない場合は同じ逃がし先のまま `reasoning_effort: "low"` で 1 回だけ
+    自動リトライして同じ SSE ストリームの続きとして本文を流し、`[DONE]` を 1 回だけ返す。ループが無くても本文が空のまま
+    終了した場合（`length` 打ち切り等）も SSE / 非ストリーム JSON の両方で同じく `low` に 1 回だけリトライする。
+    通常の正常応答は行単位で即時透過し、エラー応答（`!upstream.ok`）はそのまま返す。
+  - テスト: `relay/test/highb.test.mjs` にループ抑止（Groq 逃がし SSE）・本文空リカバリー（SSE / 非ストリーム JSON）・
+    `detectReasoningLoop` 単体の 4 件を追加し、`cd relay && npm test` は 67/67 PASS。
 
 ### v6.10 追加（2026-12-18）— アーティファクトの版履歴（前の版へ戻す）とモデル一覧の生存数・回復予定
 

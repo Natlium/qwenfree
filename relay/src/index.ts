@@ -3124,6 +3124,317 @@ export class HighBCheckSseSanitizer {
   }
 }
 
+/* ------------------------------------------------------------------------------------------------
+ * highB-v1 思考無限ループ抑止と本文空リトライ（2026-12-20）
+ *
+ * Groq へ逃がした gpt-oss-120b 等が思考（reasoning / reasoning_content）で同じ確認文を
+ * 延々繰り返し、思考だけでトークンを使い切って本文が空になる事象への保険。
+ * - 同一の文・行（24 文字以上の単位）が連続 4 回以上繰り返されたら思考ループと判定して上流を打ち切る
+ * - 本文がまだ 1 文字も出ていない場合は reasoning_effort: "low" で 1 回だけ自動リトライし、
+ *   同じ SSE ストリームの続きとして回答を流してから [DONE] を 1 回だけ返す
+ * - ループが無くても本文（content）が空のまま上流が終了した場合（length 打ち切り等）も同じく low で 1 回だけリトライ
+ * - 通常の正常応答は行単位でそのまま透過し、全体バッファリングはしない
+ * ---------------------------------------------------------------------------------------------- */
+
+/** 思考ループ判定の既定値: 24 文字以上の同一単位が 4 回以上連続で繰り返されたらループとみなす */
+export const HIGHB_LOOP_MIN_UNIT = 24;
+export const HIGHB_LOOP_MIN_REPEATS = 4;
+
+/** 文字列の最小の基本周期（例: "abcabc" → 3）。割り切れない長さは全体長を返す */
+function primitivePeriod(unit: string): number {
+  const n = unit.length;
+  for (let d = 1; d <= n; d++) {
+    if (n % d !== 0) continue;
+    let ok = true;
+    for (let i = d; i < n; i++) {
+      if (unit.charCodeAt(i) !== unit.charCodeAt(i % d)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return d;
+  }
+  return n;
+}
+
+/** テキスト末尾に同一単位（minUnitChars 文字以上）が minRepeats 回以上連続しているか */
+export function detectReasoningLoop(
+  text: string,
+  minUnitChars: number = HIGHB_LOOP_MIN_UNIT,
+  minRepeats: number = HIGHB_LOOP_MIN_REPEATS,
+): boolean {
+  const s = String(text || "");
+  const n = s.length;
+  if (n < minUnitChars * minRepeats) return false;
+  const maxUnit = Math.min(240, Math.floor(n / minRepeats));
+  for (let p = minUnitChars; p <= maxUnit; p++) {
+    const unit = s.slice(n - p);
+    /* 空白だけ・同じ記号の並び（---- 等）・短い文の倍数は誤検知しやすいので除外 */
+    if (new Set(unit.replace(/\s+/g, "")).size < 4) continue;
+    if (primitivePeriod(unit) < minUnitChars) continue;
+    let ok = true;
+    for (let i = n - minRepeats * p; i < n - p; i++) {
+      if (s.charCodeAt(i) !== s.charCodeAt(i + p)) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+function countNonWhitespace(text: string): number {
+  let n = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!/\s/.test(text[i])) n += 1;
+  }
+  return n;
+}
+
+/**
+ * highB-v1 の SSE 応答を 1 行ずつ通すガード。
+ * - 本文（content）の [CHECK] 漏れ行を除去（HighBCheckLeakFilter と同じ規則、choice ごと）
+ * - 思考（reasoning_content / reasoning）がループしたら loopDetected を立てて上流を打ち切らせる
+ * - 上流の finish_reason チャンクと [DONE] は保留し、finish() で finish チャンクと [DONE] を 1 回だけ出す
+ * - 通常時は変更の無い data 行をそのまま即時返す（バッファリングしない）
+ */
+export class HighBSseGuard {
+  private readonly modelId: string;
+  private readonly id: string;
+  private readonly created: number;
+  private lineBuf = "";
+  private readonly filters = new Map<string, HighBCheckLeakFilter>();
+  private reasoningTail = "";
+  private visibleContentChars = 0;
+  private finishReason: string | null = null;
+  private finishEmitted = false;
+  private done = false;
+  loopDetected = false;
+
+  constructor(modelId: string = HIGHB_MODEL) {
+    this.modelId = modelId;
+    this.id = "qwenfree-highb-guard-" + Date.now().toString(36);
+    this.created = Math.floor(Date.now() / 1000);
+  }
+
+  /** 上流が [DONE] を送ってきたか（[DONE] 自体はまだ出さない） */
+  get sawDone(): boolean {
+    return this.done;
+  }
+
+  /** ユーザーに見える本文（[CHECK] 除去後）が 1 文字でもあるか */
+  hasVisibleContent(): boolean {
+    return this.visibleContentChars > 0;
+  }
+
+  private filterFor(key: string): HighBCheckLeakFilter {
+    let filter = this.filters.get(key);
+    if (!filter) {
+      filter = new HighBCheckLeakFilter();
+      this.filters.set(key, filter);
+    }
+    return filter;
+  }
+
+  push(chunk: string): string {
+    if (!chunk || this.loopDetected || this.done) return "";
+    this.lineBuf += chunk;
+    let out = "";
+    for (;;) {
+      const idx = this.lineBuf.indexOf("\n");
+      if (idx < 0) break;
+      const rawLine = this.lineBuf.slice(0, idx);
+      this.lineBuf = this.lineBuf.slice(idx + 1);
+      out += this.processLine(rawLine);
+      if (this.loopDetected || this.done) break;
+    }
+    return out;
+  }
+
+  /** ストリーム終了時に呼ぶ。残りの本文 flush・finish_reason チャンクを出し、必要なら [DONE] も出す */
+  finish(includeDone = false): string {
+    let out = "";
+    if (this.lineBuf.length && !this.loopDetected && !this.done) {
+      out += this.processLine(this.lineBuf);
+      this.lineBuf = "";
+    }
+    out += this.flushContent();
+    if (!this.finishEmitted) {
+      this.finishEmitted = true;
+      const payload = {
+        id: this.id,
+        object: "chat.completion.chunk",
+        created: this.created,
+        model: this.modelId,
+        choices: [{ index: 0, delta: {}, finish_reason: this.finishReason || "stop" }],
+      };
+      out += "data: " + JSON.stringify(payload) + "\n\n";
+    }
+    if (includeDone) out += "data: [DONE]\n\n";
+    return out;
+  }
+
+  /** 各 choice の [CHECK] フィルタに残った未出力分を delta イベントとして吐き出す */
+  private flushContent(): string {
+    let out = "";
+    for (const [key, filter] of this.filters) {
+      const left = filter.finish();
+      if (!left) continue;
+      this.visibleContentChars += countNonWhitespace(left);
+      const index = key.startsWith("i:") ? Number(key.slice(2)) : undefined;
+      const choice = index !== undefined
+        ? { index, delta: { content: left }, finish_reason: null }
+        : { delta: { content: left }, finish_reason: null };
+      const payload = {
+        id: this.id,
+        object: "chat.completion.chunk",
+        created: this.created,
+        model: this.modelId,
+        choices: [choice],
+      };
+      out += "data: " + JSON.stringify(payload) + "\n\n";
+    }
+    return out;
+  }
+
+  private processLine(rawLine: string): string {
+    const hadCr = rawLine.endsWith("\r");
+    const line = hadCr ? rawLine.slice(0, -1) : rawLine;
+    if (!line.startsWith("data:")) return rawLine + "\n";
+    const payload = line.slice(5).trim();
+    if (!payload) return rawLine + "\n";
+    if (payload === "[DONE]") {
+      this.done = true;
+      return "";
+    }
+    let obj: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(payload) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return rawLine + "\n";
+      obj = parsed as Record<string, unknown>;
+    } catch {
+      return rawLine + "\n";
+    }
+    if ((obj as { error?: unknown }).error) return rawLine + "\n";
+    const choices = (obj as { choices?: unknown }).choices;
+    if (!Array.isArray(choices)) return rawLine + "\n";
+
+    let changed = false;
+    let newReasoning = "";
+    let lineContentChars = 0;
+    for (let arrayIndex = 0; arrayIndex < choices.length; arrayIndex++) {
+      const choice = choices[arrayIndex] as Record<string, unknown> | null;
+      if (!choice || typeof choice !== "object") continue;
+      const rawIndex = choice.index;
+      const key = typeof rawIndex === "number" && Number.isInteger(rawIndex) && rawIndex >= 0
+        ? "i:" + rawIndex
+        : "pos:" + arrayIndex;
+      const filter = this.filterFor(key);
+      for (const holderName of ["delta", "message"] as const) {
+        const holder = choice[holderName] as Record<string, unknown> | undefined;
+        if (!holder || typeof holder !== "object") continue;
+        const rc = holder.reasoning_content;
+        const r = holder.reasoning;
+        if (typeof rc === "string" && rc) newReasoning += rc;
+        else if (typeof r === "string" && r) newReasoning += r;
+        const content = holder.content;
+        if (typeof content === "string") {
+          const filtered = filter.push(content);
+          if (filtered !== content) {
+            holder.content = filtered;
+            changed = true;
+          }
+          lineContentChars += countNonWhitespace(filtered);
+        } else if (Array.isArray(content)) {
+          let partChanged = false;
+          const next = content.map((part) => {
+            if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+              const p = part as Record<string, unknown>;
+              const filtered = filter.push(p.text as string);
+              lineContentChars += countNonWhitespace(filtered);
+              if (filtered !== p.text) {
+                partChanged = true;
+                return { ...p, text: filtered };
+              }
+            }
+            return part;
+          });
+          if (partChanged) {
+            holder.content = next;
+            changed = true;
+          }
+        }
+      }
+      if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
+        this.finishReason = typeof choice.finish_reason === "string" && choice.finish_reason
+          ? choice.finish_reason
+          : "stop";
+        choice.finish_reason = null;
+        changed = true;
+      }
+    }
+    this.visibleContentChars += lineContentChars;
+
+    if (newReasoning) {
+      this.reasoningTail = (this.reasoningTail + newReasoning).slice(-8192);
+      if (!this.loopDetected && detectReasoningLoop(this.reasoningTail)) {
+        this.loopDetected = true;
+        /* ループを起こした行に本文が無ければ、その行は流さず捨てる */
+        if (lineContentChars === 0) return "";
+      }
+    }
+
+    if (!changed) return rawLine + "\n";
+    return "data: " + JSON.stringify(obj) + (hadCr ? "\r\n" : "\n");
+  }
+}
+
+/** 非ストリーム JSON の本文・思考を検査する（空本文か・思考ループか） */
+export function inspectHighBJson(text: string): { hasContent: boolean; reasoningLoop: boolean } | null {
+  let obj: unknown;
+  try {
+    obj = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+  const choices = (obj as { choices?: unknown }).choices;
+  if (!Array.isArray(choices) || !choices.length) return null;
+  let hasContent = false;
+  let reasoningLoop = false;
+  for (const choice of choices) {
+    if (!choice || typeof choice !== "object") continue;
+    const msg = (choice as { message?: unknown }).message;
+    if (!msg || typeof msg !== "object") continue;
+    const m = msg as Record<string, unknown>;
+    let content = "";
+    if (typeof m.content === "string") content = m.content;
+    else if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
+          content += (part as Record<string, unknown>).text as string;
+        }
+      }
+    }
+    if (countContentChars(content) > 0) hasContent = true;
+    const reasoning = typeof m.reasoning_content === "string" && m.reasoning_content
+      ? m.reasoning_content
+      : typeof m.reasoning === "string"
+        ? m.reasoning
+        : "";
+    if (reasoning && detectReasoningLoop(reasoning)) reasoningLoop = true;
+  }
+  return { hasContent, reasoningLoop };
+}
+
+function countContentChars(text: string): number {
+  /* [CHECK] 行を除いた本文の非空白文字数 */
+  const filter = new HighBCheckLeakFilter();
+  const cleaned = filter.push(text) + filter.finish();
+  return countNonWhitespace(cleaned);
+}
+
 /** highB-v1 の非ストリーム JSON 応答の message.content から漏れた [CHECK] 行を除く */
 export function sanitizeHighBJsonText(text: string): string {
   let obj: unknown;
@@ -3187,15 +3498,18 @@ export function sanitizeHighBJsonText(text: string): string {
 }
 
 /**
- * highB-v1 の応答をクライアントへ返す軽い保険。
- * 本文（content）に漏れた [CHECK] 行だけを消し、reasoning や漏れの無い行はそのまま通す。
- * SSE と非ストリーム JSON の両方に対応。エラー応答（!upstream.ok）は手を付けない。
+ * highB-v1 の応答をクライアントへ返す保険（[CHECK] 除去＋思考ループ抑止＋本文空リトライ）。
+ * - 本文（content）に漏れた [CHECK] 行だけを消し、reasoning や漏れの無い行はそのまま通す
+ * - 思考が同じ文の反復に陥ったら上流を打ち切り、本文が空なら retry() で 1 回だけ low リトライ
+ * - 本文が空のまま上流が終了した場合も retry() で 1 回だけ low リトライ
+ * - SSE と非ストリーム JSON の両方に対応。エラー応答（!upstream.ok）は手を付けずそのまま返す
  */
 async function relayHighBCleaned(
   upstream: Response,
   cors: Record<string, string>,
   extra: Record<string, string> = {},
   wantsStream = true,
+  retry: (() => Promise<Response | null>) | null = null,
 ): Promise<Response> {
   const contentType =
     upstream.headers.get("Content-Type") || (wantsStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8");
@@ -3204,33 +3518,152 @@ async function relayHighBCleaned(
     Object.assign({}, cors, extra),
   );
   const lower = contentType.toLowerCase();
+  /* エラー応答はそのまま返す（リトライもしない） */
   if (!upstream.ok) return new Response(upstream.body, { status: upstream.status, headers });
+
   if (lower.includes("text/event-stream")) {
     const source = upstream.body;
     if (!source) return new Response(source, { status: upstream.status, headers });
-    const transform = new HighBCheckSseSanitizer();
     const encoder = new TextEncoder();
-    const decoder = new TextDecoder();
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
-        const reader = source.getReader();
         const send = (text: string) => {
-          if (text) controller.enqueue(encoder.encode(text));
-        };
-        try {
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (value && value.byteLength) send(transform.push(decoder.decode(value, { stream: true })));
-          }
-          const tail = decoder.decode();
-          if (tail) send(transform.push(tail));
-          send(transform.finish());
-        } catch {
-          /* 上流が途中で切れた: 手元のバッファを吐き出して、終了の合図だけ送って閉じる */
+          if (!text) return;
           try {
-            send(transform.finish());
-            send('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n');
+            controller.enqueue(encoder.encode(text));
+          } catch {
+            /* すでに閉じている */
+          }
+        };
+
+        /* 1 本の上流 SSE をガードに通して即時転送する。戻り値: done / loop / error */
+        const consume = async (
+          body: ReadableStream<Uint8Array>,
+          guard: HighBSseGuard,
+        ): Promise<"done" | "loop" | "error"> => {
+          const reader = body.getReader();
+          const decoder = new TextDecoder();
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength) {
+                send(guard.push(decoder.decode(value, { stream: true })));
+                if (guard.loopDetected) {
+                  try {
+                    await reader.cancel();
+                  } catch {
+                    /* 切断済み */
+                  }
+                  return "loop";
+                }
+                if (guard.sawDone) {
+                  try {
+                    await reader.cancel();
+                  } catch {
+                    /* 切断済み */
+                  }
+                  return "done";
+                }
+              }
+            }
+            const tail = decoder.decode();
+            if (tail) {
+              send(guard.push(tail));
+              if (guard.loopDetected) return "loop";
+            }
+            return "done";
+          } catch {
+            return "error";
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              /* 解放済み */
+            }
+          }
+        };
+
+        let retried = false;
+        const guard = new HighBSseGuard(HIGHB_MODEL);
+        try {
+          await consume(source, guard);
+          /* 思考ループで本文が空・または本文が空のまま終了 → 1 回だけ low でリトライ */
+          if (retry && !retried && !guard.hasVisibleContent()) {
+            retried = true;
+            let retryRes: Response | null = null;
+            try {
+              retryRes = await retry();
+            } catch {
+              retryRes = null;
+            }
+            if (retryRes && retryRes.ok && retryRes.body) {
+              const rct = (retryRes.headers.get("Content-Type") || "").toLowerCase();
+              if (rct.includes("text/event-stream") || rct === "") {
+                /* リトライ分を同じ SSE ストリームの続きとして流す（2 回目はリトライしない） */
+                const guard2 = new HighBSseGuard(HIGHB_MODEL);
+                await consume(retryRes.body, guard2);
+                send(guard2.finish(false));
+                send("data: [DONE]\n\n");
+                return;
+              }
+              /* 念のため非ストリーム JSON で返ったリトライは 1 チャンクの SSE にして流す */
+              const retryText = await retryRes.text().catch(() => "");
+              let content = "";
+              let reasoning = "";
+              try {
+                const parsed = JSON.parse(retryText) as Record<string, unknown>;
+                const ch = Array.isArray(parsed.choices) ? (parsed.choices[0] as Record<string, unknown>) : null;
+                const msg = ch && ch.message && typeof ch.message === "object" ? (ch.message as Record<string, unknown>) : {};
+                if (typeof msg.content === "string") content = msg.content;
+                if (typeof msg.reasoning_content === "string" && msg.reasoning_content) reasoning = msg.reasoning_content;
+                else if (typeof msg.reasoning === "string") reasoning = msg.reasoning;
+              } catch {
+                /* JSON で無ければ捨てる */
+              }
+              if (content || reasoning) {
+                const guard2 = new HighBSseGuard(HIGHB_MODEL);
+                const cleanJson = sanitizeHighBJsonText(retryText);
+                let cleanContent = content;
+                if (cleanJson !== retryText) {
+                  try {
+                    const obj = JSON.parse(cleanJson) as Record<string, unknown>;
+                    const ch = Array.isArray(obj.choices) ? (obj.choices[0] as Record<string, unknown>) : null;
+                    const msg = ch && ch.message && typeof ch.message === "object" ? (ch.message as Record<string, unknown>) : {};
+                    if (typeof msg.content === "string") cleanContent = msg.content;
+                  } catch {
+                    /* そのまま */
+                  }
+                }
+                const delta: Record<string, unknown> = { role: "assistant" };
+                if (reasoning) delta.reasoning_content = reasoning;
+                if (cleanContent) delta.content = cleanContent;
+                send(
+                  "data: " + JSON.stringify({ id: "qwenfree-highb-retry", object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: HIGHB_MODEL, choices: [{ index: 0, delta, finish_reason: null }] }) + "\n\n",
+                );
+                send(guard2.finish(false));
+                send("data: [DONE]\n\n");
+                return;
+              }
+            } else if (retryRes) {
+              try {
+                await retryRes.body?.cancel();
+              } catch {
+                /* 本文は捨てるだけ */
+              }
+            }
+            /* リトライできなかった（または空だった）: 1 回目を閉じて終了 */
+            send(guard.finish(false));
+            send("data: [DONE]\n\n");
+            return;
+          }
+          send(guard.finish(false));
+          send("data: [DONE]\n\n");
+        } catch {
+          /* 予期しない失敗でも、手元の状態で終了の合図だけ送って閉じる */
+          try {
+            send(guard.finish(false));
+            send("data: [DONE]\n\n");
           } catch {
             /* すでに閉じている */
           }
@@ -3240,11 +3673,6 @@ async function relayHighBCleaned(
           } catch {
             /* すでに閉じている */
           }
-          try {
-            reader.releaseLock();
-          } catch {
-            /* 解放済み */
-          }
         }
       },
     });
@@ -3253,6 +3681,28 @@ async function relayHighBCleaned(
   if (lower.includes("application/json")) {
     const text = await upstream.text().catch(() => "");
     if (!text) return new Response(text, { status: upstream.status, headers });
+    if (retry) {
+      const info = inspectHighBJson(text);
+      /* 本文が空（思考だけで終了・length 打ち切り等）なら 1 回だけ low でリトライ */
+      if (info && !info.hasContent) {
+        let retryRes: Response | null = null;
+        try {
+          retryRes = await retry();
+        } catch {
+          retryRes = null;
+        }
+        if (retryRes && retryRes.ok) {
+          const retryText = await retryRes.text().catch(() => "");
+          if (retryText) return new Response(sanitizeHighBJsonText(retryText), { status: 200, headers });
+        } else if (retryRes) {
+          try {
+            await retryRes.body?.cancel();
+          } catch {
+            /* 本文は捨てるだけ */
+          }
+        }
+      }
+    }
     return new Response(sanitizeHighBJsonText(text), { status: upstream.status, headers });
   }
   return new Response(upstream.body, { status: upstream.status, headers });
@@ -3310,7 +3760,34 @@ async function handleHighBChat(
     "X-QwenFree-HighB": "gemini:" + HIGHB_GEMINI_MODEL,
     "X-QwenFree-HighB-Shelf": layer.kind,
   };
-  return await relayHighBCleaned(outcome.res, cors, servedHeaders(outcome, HIGHB_MODEL, extra), wantsStream);
+  /* 思考ループ・本文空のときの 1 回限定リトライ（同じ逃がし先のまま reasoning_effort を low に落とす） */
+  const retryRoute = outcome.served;
+  let retryAttempted = false;
+  const retryToLow = async (): Promise<Response | null> => {
+    if (retryAttempted || !retryRoute) return null;
+    retryAttempted = true;
+    try {
+      const attempt = await forwardChat(request, env, retryRoute, { ...body, reasoning_effort: "low" }, accept, {
+        messages: prepared,
+        timeoutMs: LV30_HEADER_TIMEOUT_MS,
+        reasoningEffort: "low",
+        maxTokensCap: codeTask ? LV30_MAX_TOKENS_CODE : LV30_MAX_TOKENS_CHAT,
+      });
+      if (!attempt) return null;
+      if (!attempt.res.ok) {
+        try {
+          await attempt.res.body?.cancel();
+        } catch {
+          /* 本文は捨てるだけ */
+        }
+        return null;
+      }
+      return attempt.res;
+    } catch {
+      return null;
+    }
+  };
+  return await relayHighBCleaned(outcome.res, cors, servedHeaders(outcome, HIGHB_MODEL, extra), wantsStream, retryToLow);
 }
 
 /**

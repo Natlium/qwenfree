@@ -155,6 +155,9 @@ test("highB-v1（stream・ui）: Gemini ネイティブ API へ振り分け、th
     assert.match(system, /本文（content・ユーザーに見える出力）には \[CHECK\] を1文字も書かない/);
     assert.match(system, /本文の1文字目は必ずコードフェンス/);
     assert.match(system, /本文はコードフェンス（```html 等）から始め/);
+    /* 思考ループ抑止のプロンプト（2026-12-20）: 項目ごとの自己問答を繰り返さない */
+    assert.match(system, /Now check/);
+    assert.match(system, /全チェックは1回だけ1行で済ませ、同じ確認文を二度繰り返さない/);
     const userParts = seen[0].body.contents[seen[0].body.contents.length - 1].parts;
     assert.equal(userParts[0].text, "TODOアプリをHTMLで作って");
   } finally {
@@ -542,4 +545,204 @@ test("HighBCheckLeakFilter 単体: 行頭の [CHECK] だけを消し、分割チ
   assert.equal(parsed.content, "本文");
   assert.equal(parsed.reasoning, "[CHECK] OK");
   assert.equal(parsed.sawDone, true);
+});
+
+/* ---------- 思考無限ループ抑止＋本文空リトライ（2026-12-20） ---------- */
+
+test("detectReasoningLoop 単体: 24文字以上の同一文が4回以上連続でループ判定、通常文・短い反復・記号の並びは誤検知しない", () => {
+  const { detectReasoningLoop } = mod;
+  assert.equal(typeof detectReasoningLoop, "function");
+  const line = 'Now check "空・エラー状態は同じ枠の中に出す" okay.\n';
+  assert.equal(detectReasoningLoop(line.repeat(3)), false);
+  assert.equal(detectReasoningLoop(line.repeat(4)), true);
+  assert.equal(detectReasoningLoop(line.repeat(12)), true);
+  /* 24 文字未満の短い繰り返しは対象外 */
+  assert.equal(detectReasoningLoop("普通の文章です。".repeat(12)), false);
+  /* 同じ記号だけの並び（---- 等）は誤検知しない */
+  assert.equal(detectReasoningLoop("------------------------".repeat(6)), false);
+  /* 普通の長文 */
+  assert.equal(detectReasoningLoop("これは普通の長い文章で、同じ文の繰り返しにはなっていません。".repeat(2)), false);
+});
+
+test("highB-v1 ループ抑止（Groq 逃がし SSE）: 思考が同じ文を4回以上繰り返したら打ち切り、reasoning_effort low で1回だけ自動リトライし本文と [DONE] 1回を返す", async () => {
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  const loopLine = 'Now check "空・エラー状態は同じ枠の中に出す" okay.\n';
+  const loopSse =
+    sseText({ role: "assistant", reasoning: loopLine }) +
+    sseText({ reasoning: loopLine }) +
+    sseText({ reasoning: loopLine }) +
+    sseText({ reasoning: loopLine }) +
+    sseText({ reasoning: loopLine }) +
+    sseText({ reasoning: loopLine }) +
+    "data: [DONE]\n\n";
+  const finishChunk =
+    "data: " + JSON.stringify({ id: "x", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\n\n";
+  const okSse =
+    sseText({ role: "assistant", reasoning: "短く確認" }) +
+    sseText({ content: "```html\n<!doctype html><p>ok</p>\n```" }) +
+    finishChunk +
+    "data: [DONE]\n\n";
+  let groqCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    const body = JSON.parse(init.body);
+    seen.push({ url: u, body });
+    if (u.startsWith("https://generativelanguage.googleapis.com/")) {
+      return new Response(JSON.stringify({ error: { message: "quota exceeded" } }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "120" },
+      });
+    }
+    if (u.startsWith("https://api.groq.com/")) {
+      groqCalls += 1;
+      if (groqCalls === 1) return streamResponse(loopSse, "text/event-stream; charset=utf-8", 9);
+      return streamResponse(okSse, "text/event-stream; charset=utf-8", 7);
+    }
+    return jsonResponse({ error: { message: "unexpected " + u } }, 500);
+  };
+  try {
+    const req = new Request("https://relay.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Origin: ORIGIN, "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({
+        model: "highB-v1",
+        stream: true,
+        reasoning_effort: "high",
+        messages: [
+          { role: "system", content: "あなたはQwenFreeです。" },
+          { role: "user", content: "TODOアプリをHTMLで作って。空・エラー状態は同じ枠の中に出すこと。" },
+        ],
+      }),
+    });
+    const res = await worker.fetch(req, env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("X-QwenFree-Fallback-Model"), "groq/openai/gpt-oss-120b");
+    /* ストリームを読み切ってから、リトライの有無を確認する */
+    const raw = await res.text();
+    const groqCallsSeen = seen.filter((s) => s.url.startsWith("https://api.groq.com/"));
+    assert.equal(groqCallsSeen.length, 2, "1 回目のループ後に low で 1 回だけ自動リトライする");
+    assert.equal(groqCallsSeen[0].body.reasoning_effort, "high");
+    assert.equal(groqCallsSeen[1].body.reasoning_effort, "low");
+    assert.equal((raw.match(/data: \[DONE\]/g) || []).length, 1, "[DONE] は 1 回だけ");
+    const parsed = parseSse(raw);
+    assert.equal(parsed.sawDone, true);
+    assert.equal(parsed.content, "```html\n<!doctype html><p>ok</p>\n```");
+    /* ループは 4 回目の手前で打ち切られ、無限反復が流れ続けない */
+    assert.equal((parsed.reasoning.match(/Now check/g) || []).length <= 3, true);
+    assert.deepEqual(parsed.finishReasons, ["stop"]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("highB-v1 本文空リカバリー（SSE）: 思考だけで終了（length 打ち切り）したら reasoning_effort low で1回だけ自動リトライして本文を補完する", async () => {
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  const finishLength =
+    "data: " + JSON.stringify({ id: "x", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "length" }] }) + "\n\n";
+  const emptySse =
+    sseText({ role: "assistant", reasoning: "長い思考だけで終わる" }) +
+    finishLength +
+    "data: [DONE]\n\n";
+  const finishStop =
+    "data: " + JSON.stringify({ id: "x", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\n\n";
+  const okSse =
+    sseText({ role: "assistant", reasoning: "短く確認" }) +
+    sseText({ content: "```html\n<p>filled</p>\n```" }) +
+    finishStop +
+    "data: [DONE]\n\n";
+  let groqCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    seen.push({ url: u, body: JSON.parse(init.body) });
+    if (u.startsWith("https://generativelanguage.googleapis.com/")) {
+      return new Response(JSON.stringify({ error: { message: "quota exceeded" } }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "120" },
+      });
+    }
+    if (u.startsWith("https://api.groq.com/")) {
+      groqCalls += 1;
+      if (groqCalls === 1) return streamResponse(emptySse, "text/event-stream; charset=utf-8", 5);
+      return streamResponse(okSse, "text/event-stream; charset=utf-8", 4);
+    }
+    return jsonResponse({ error: { message: "unexpected " + u } }, 500);
+  };
+  try {
+    const req = new Request("https://relay.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Origin: ORIGIN, "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({
+        model: "highB-v1",
+        stream: true,
+        reasoning_effort: "high",
+        messages: [{ role: "user", content: "TODOアプリをHTMLで作って" }],
+      }),
+    });
+    const res = await worker.fetch(req, env);
+    assert.equal(res.status, 200);
+    /* ストリームを読み切ってから、リトライの有無を確認する */
+    const raw = await res.text();
+    const groqCallsSeen = seen.filter((s) => s.url.startsWith("https://api.groq.com/"));
+    assert.equal(groqCallsSeen.length, 2);
+    assert.equal(groqCallsSeen[0].body.reasoning_effort, "high");
+    assert.equal(groqCallsSeen[1].body.reasoning_effort, "low");
+    assert.equal((raw.match(/data: \[DONE\]/g) || []).length, 1);
+    const parsed = parseSse(raw);
+    assert.equal(parsed.sawDone, true);
+    assert.equal(parsed.content, "```html\n<p>filled</p>\n```");
+    assert.deepEqual(parsed.finishReasons, ["stop"]);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("highB-v1 本文空リカバリー（非ストリーム JSON）: content が空なら reasoning_effort low で1回だけ自動リトライし本文を補完する", async () => {
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  let groqCalls = 0;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    seen.push({ url: u, body: JSON.parse(init.body) });
+    if (u.startsWith("https://generativelanguage.googleapis.com/")) {
+      return new Response(JSON.stringify({ error: { message: "quota exceeded" } }), {
+        status: 429,
+        headers: { "Content-Type": "application/json", "Retry-After": "120" },
+      });
+    }
+    if (u.startsWith("https://api.groq.com/")) {
+      groqCalls += 1;
+      if (groqCalls === 1) {
+        return jsonResponse({
+          id: "chatcmpl-empty",
+          choices: [{ index: 0, message: { role: "assistant", content: "", reasoning: "長い思考だけで終わった" }, finish_reason: "length" }],
+        });
+      }
+      return jsonResponse({
+        id: "chatcmpl-retry",
+        choices: [{ index: 0, message: { role: "assistant", content: "おつかれ", reasoning_content: "短く確認" }, finish_reason: "stop" }],
+      });
+    }
+    return jsonResponse({ error: { message: "unexpected " + u } }, 500);
+  };
+  try {
+    const req = new Request("https://relay.example/v1/chat/completions", {
+      method: "POST",
+      headers: { Origin: ORIGIN, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ model: "highB-v1", stream: false, reasoning_effort: "high", messages: [{ role: "user", content: "今日ちょっと疲れたわ" }] }),
+    });
+    const res = await worker.fetch(req, env);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("Content-Type") || "", /application\/json/);
+    const groqCallsSeen = seen.filter((s) => s.url.startsWith("https://api.groq.com/"));
+    assert.equal(groqCallsSeen.length, 2);
+    assert.equal(groqCallsSeen[0].body.reasoning_effort, "high");
+    assert.equal(groqCallsSeen[1].body.reasoning_effort, "low");
+    const data = await res.json();
+    assert.equal(data.choices[0].message.content, "おつかれ");
+    assert.equal(data.choices[0].message.reasoning_content, "短く確認");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
 });
