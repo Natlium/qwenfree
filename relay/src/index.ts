@@ -498,6 +498,7 @@ export class GeminiNativeSseConverter {
   private started = false;
   private done = false;
   private finishReason = "stop";
+  private usage: Record<string, number> | undefined;
   private readonly id = "chatcmpl-gemini-" + Date.now().toString(36);
   private readonly created = Math.floor(Date.now() / 1000);
   private readonly modelId: string;
@@ -531,6 +532,21 @@ export class GeminiNativeSseConverter {
     if (!this.done) {
       this.done = true;
       out += this.chunk(0, {}, this.finishReason);
+      /* 最終イベントの usageMetadata を OpenAI 互換の usage チャンクとして 1 回だけ速す
+         （クライアントの確定 tok/s 用。無いときは従来どおり送らない） */
+      if (this.usage) {
+        out +=
+          "data: " +
+          JSON.stringify({
+            id: this.id,
+            object: "chat.completion.chunk",
+            created: this.created,
+            model: this.modelId,
+            choices: [],
+            usage: this.usage,
+          }) +
+          "\n\n";
+      }
       out += "data: [DONE]\n\n";
     }
     return out;
@@ -564,6 +580,8 @@ export class GeminiNativeSseConverter {
       const message = typeof error.message === "string" && error.message ? error.message : "Gemini のストリームでエラーが返りました。";
       return "data: " + JSON.stringify({ error: { message } }) + "\n\n";
     }
+    const usage = openAIUsageFromGemini(obj.usageMetadata);
+    if (usage) this.usage = usage;
     let out = "";
     const candidates = Array.isArray(obj.candidates) ? obj.candidates : [];
     for (let arrayIndex = 0; arrayIndex < candidates.length; arrayIndex++) {

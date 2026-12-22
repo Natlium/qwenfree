@@ -58,6 +58,117 @@
   const MAX_THREAD_MESSAGES = 80;
   const MAX_FILE_BYTES = 30 * 1024 * 1024;
 
+  /* ---------------------------------------------------------------- v6.10 追加: 重要メモの手動編集・固定（純粋ロジック） */
+  /* QF-MEMO-BEGIN: デュアル思考の重要メモ（手動編集・固定）の純粋ロジック。Node の単体テストがこの区間を抽出して評価する */
+  const QF_MEMO_MAX_CHARS = 600;
+  function qfClampMemo(text, max) {
+    const limitRaw = Number(max);
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.floor(limitRaw) : QF_MEMO_MAX_CHARS;
+    const s = typeof text === "string" ? text : String(text == null ? "" : text);
+    return s.slice(0, limit);
+  }
+  /* 次ターンで中継へ送る dual_memo を選ぶ: 固定中は固定メモを最優先し、自動抽出で上書きしない */
+  function qfPickDualMemo(pin, latestAssistantMemo) {
+    if (pin && pin.locked === true && typeof pin.text === "string" && pin.text.trim()) {
+      return pin.text.trim().slice(0, QF_MEMO_MAX_CHARS);
+    }
+    const m = typeof latestAssistantMemo === "string" ? latestAssistantMemo.trim() : "";
+    return m ? m.slice(0, QF_MEMO_MAX_CHARS) : "";
+  }
+  /* 固定中の重要メモ枠は自動抽出（<memo>）を受け付けない */
+  function qfAcceptAutoMemo(locked) {
+    return locked !== true;
+  }
+  /* QF-MEMO-END */
+
+  /* QF-PERF-BEGIN: TTFT / tok/s の純粋ロジック。Node の単体テストがこの区間を抽出して評価する */
+  const QF_PERF_CHARS_PER_TOKEN = 1.8;
+  function qfEstimateTokens(chars) {
+    const n = Number(chars);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return n / QF_PERF_CHARS_PER_TOKEN;
+  }
+  function qfCalcTokPerSec(tokens, ms) {
+    const t = Number(tokens);
+    const d = Number(ms);
+    if (!Number.isFinite(t) || t <= 0 || !Number.isFinite(d) || d <= 0) return 0;
+    return t / (Math.max(d, 30) / 1000);
+  }
+  /* 計測値のスナップショット。usage.completion_tokens が取れたら exact=true の確定値 */
+  function qfBuildPerfSnapshot(o) {
+    const src = o || {};
+    const ttftNum = src.ttft_ms == null ? NaN : Number(src.ttft_ms);
+    const ttftMs = Number.isFinite(ttftNum) && ttftNum >= 0 ? ttftNum : null;
+    const genMs = ttftMs == null ? 0 : Math.max(0, Number(src.gen_ms) || 0);
+    const chars = Math.max(0, Number(src.chars) || 0);
+    const usageTokens = Number(src.tokens);
+    const exact = src.exact === true && Number.isFinite(usageTokens) && usageTokens > 0;
+    const est = qfEstimateTokens(chars);
+    const tokens = exact ? usageTokens : est;
+    const tokS = ttftMs != null ? qfCalcTokPerSec(tokens, genMs) : 0;
+    return {
+      ttft_ms: ttftMs,
+      gen_ms: Math.round(genMs),
+      chars,
+      tokens: exact ? usageTokens : null,
+      est_tokens: Math.round(est * 100) / 100,
+      exact,
+      tok_s: Math.round(tokS),
+      done: src.done === true,
+    };
+  }
+  /* 表示文字列: 例 "TTFT 0.2s · ~404 tok/s"（usage 未着の概算は ~ 付き）→ 完了後は "TTFT 0.2s · 404 tok/s" */
+  function qfFormatPerf(p) {
+    if (!p || typeof p !== "object") return "";
+    const parts = [];
+    const ttftNum = p.ttft_ms == null ? NaN : Number(p.ttft_ms);
+    if (Number.isFinite(ttftNum) && ttftNum >= 0) {
+      parts.push("TTFT " + (ttftNum / 1000).toFixed(1) + "s");
+    }
+    const speedNum = p.tok_s == null ? NaN : Number(p.tok_s);
+    if (Number.isFinite(speedNum) && speedNum > 0) {
+      parts.push((p.exact ? "" : "~") + Math.round(speedNum) + " tok/s");
+    }
+    if (!parts.length) return p.pending ? "TTFT …" : "";
+    return parts.join(" · ");
+  }
+  /* QF-PERF-END */
+
+  /* デュアル思考の重要メモ固定（localStorage 保存）。pin = { locked:true, text, at } */
+  const LS_MEMO_PIN = "qwenfree-v6-dualmemo-pin-v1";
+  function qfLoadMemoPin() {
+    try {
+      const raw = localStorage.getItem(LS_MEMO_PIN);
+      if (!raw) return null;
+      const d = JSON.parse(raw);
+      if (!d || d.locked !== true || typeof d.text !== "string" || !d.text.trim()) return null;
+      return { locked: true, text: qfClampMemo(d.text, QF_MEMO_MAX_CHARS), at: Number(d.at) || 0 };
+    } catch (e) { return null; }
+  }
+  function qfSaveMemoPin(pin) {
+    try {
+      if (!pin || pin.locked !== true || typeof pin.text !== "string" || !pin.text.trim()) {
+        memoPin = null;
+        localStorage.removeItem(LS_MEMO_PIN);
+        return 0;
+      }
+      const at = Number(pin.at) > 0 ? Number(pin.at) : Date.now();
+      memoPin = { locked: true, text: qfClampMemo(pin.text.trim(), QF_MEMO_MAX_CHARS), at };
+      localStorage.setItem(LS_MEMO_PIN, JSON.stringify(memoPin));
+      return at;
+    } catch (e) {
+      return memoPin ? memoPin.at : 0;
+    }
+  }
+  let memoPin = qfLoadMemoPin();
+  function refreshMemoLocks() {
+    try {
+      for (const el of document.querySelectorAll("#chat .think")) {
+        if (typeof el.__syncMemoLock === "function") el.__syncMemoLock();
+      }
+    } catch (e) {}
+  }
+
   /* ------------------------------------------------- Android ブリッジ（任意） */
   /* Android 版は WebView で、このページを https://room-chat… から開く。
      WebView には speechSynthesis が無く、バックグラウンドでは OS の通知も出せないため、
@@ -912,8 +1023,20 @@
       if (m.role === "user") addUserBubble(m.content);
       else {
         /* v6.10: デュアル思考の重要メモが保存された回答は、読み込み後も 2 枠で見直せる */
-        if (typeof m.reasoning_memo === "string" && m.reasoning_memo.trim()) addSavedThinkTile(m);
-        addAssistantBubble(m.content);
+        const hasMemoTile = typeof m.reasoning_memo === "string" && m.reasoning_memo.trim();
+        if (hasMemoTile) addSavedThinkTile(m);
+        const bub = addAssistantBubble(m.content);
+        /* v6.10: TTFT / tok/s は回答オブジェクトに保存し、リロード後も表示を維持する */
+        if (!hasMemoTile && m.perf) {
+          const perfText = qfFormatPerf(m.perf);
+          if (perfText && bub && bub.parentElement) {
+            const span = document.createElement("span");
+            span.className = "resp-perf-saved" + (m.perf.exact ? " exact" : "");
+            span.textContent = perfText;
+            span.title = "TTFT: 最初のトークンまでの時間 / tok/s: 生成速度（~ は受信文字数からの概算）";
+            bub.parentElement.insertBefore(span, bub);
+          }
+        }
       }
     }
     follow = true;
@@ -1825,18 +1948,40 @@
       '<div class="think-inner">' +
         '<div class="think-head">' +
           '<span class="think-label"></span>' +
+          '<span class="think-perf" hidden></span>' +
           '<span class="icon-log" aria-label="参照している情報"></span>' +
           '<button type="button" class="chev" aria-label="思考の詳細を開閉" title="詳細" hidden>⇓</button>' +
         '</div>' +
         '<div class="think-body">' +
           '<div class="think-slots" hidden>' +
             '<section class="think-slot think-slot-main">' +
-              '<div class="think-slot-head">思考メイン</div>' +
+              '<div class="think-slot-head"><span class="think-slot-title">思考メイン</span></div>' +
               '<div class="think-slot-body"><div class="think-main-md"></div></div>' +
             '</section>' +
             '<section class="think-slot think-slot-memo">' +
-              '<div class="think-slot-head">重要メモ</div>' +
-              '<div class="think-slot-body"><div class="think-memo-text"></div></div>' +
+              '<div class="think-slot-head">' +
+                '<span class="think-slot-title">重要メモ</span>' +
+                '<span class="memo-state" hidden>固定中</span>' +
+                '<span class="memo-tools">' +
+                  '<button type="button" class="memo-tool memo-edit" aria-label="重要メモを編集" title="重要メモを編集">' +
+                    '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l3 3"/></svg>' +
+                  '</button>' +
+                  '<button type="button" class="memo-tool memo-lock" aria-label="重要メモを固定" title="重要メモを固定" aria-pressed="false"></button>' +
+                '</span>' +
+              '</div>' +
+              '<div class="think-slot-body">' +
+                '<div class="think-memo-text"></div>' +
+                '<div class="think-memo-editor" hidden>' +
+                  '<textarea class="think-memo-input" maxlength="600" rows="3" placeholder="重要メモを入力（最大600字）" aria-label="重要メモを編集"></textarea>' +
+                  '<div class="think-memo-edit-foot">' +
+                    '<span class="think-memo-count">0 / 600</span>' +
+                    '<span class="memo-edit-actions">' +
+                      '<button type="button" class="memo-btn memo-save">保存</button>' +
+                      '<button type="button" class="memo-btn memo-cancel">キャンセル</button>' +
+                    '</span>' +
+                  '</div>' +
+                '</div>' +
+              '</div>' +
             '</section>' +
           '</div>' +
           '<div class="think-single"><div></div></div>' +
@@ -1845,6 +1990,7 @@
     if (o.before && o.before.parentNode) o.before.parentNode.insertBefore(wrap, o.before);
     else appendToChat(wrap);
     const label = wrap.querySelector(".think-label");
+    const perfEl = wrap.querySelector(".think-perf");
     const iconLog = wrap.querySelector(".icon-log");
     const chev = wrap.querySelector(".chev");
     const body = wrap.querySelector(".think-body");
@@ -1853,6 +1999,17 @@
     const singleTextEl = wrap.querySelector(".think-single > div");
     const mainMdEl = wrap.querySelector(".think-main-md");
     const memoTextEl = wrap.querySelector(".think-memo-text");
+    const memoSlotEl = wrap.querySelector(".think-slot-memo");
+    const memoEditorEl = wrap.querySelector(".think-memo-editor");
+    const memoInputEl = wrap.querySelector(".think-memo-input");
+    const memoCountEl = wrap.querySelector(".think-memo-count");
+    const memoStateEl = wrap.querySelector(".memo-state");
+    const memoEditBtn = wrap.querySelector(".memo-edit");
+    const memoLockBtn = wrap.querySelector(".memo-lock");
+    const memoSaveBtn = wrap.querySelector(".memo-save");
+    const memoCancelBtn = wrap.querySelector(".memo-cancel");
+    const MEMO_LOCK_OPEN_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="1.6"/><path d="M8 11V8a4 4 0 0 1 7.5-1.8"/></svg>';
+    const MEMO_LOCK_CLOSED_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="1.6"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>';
     let thinkFollow = true;
     let phase = "think";
     let dots = 2;
@@ -1860,13 +2017,130 @@
     let finished = saved;
     let manual = false;
     let raw = saved ? String(o.main || "") : "";
-    let memoRaw = saved ? String(o.memo || "") : "";
+    let autoMemoRaw = saved
+      ? (o.message && typeof o.message.reasoning_memo_auto === "string" ? o.message.reasoning_memo_auto : "")
+      : "";
+    let memoRaw = saved ? String(o.memo || "") : ((o.dual && memoPin && memoPin.locked) ? memoPin.text : "");
+    let memoLocked = false;
+    if (saved) {
+      if (memoPin && memoPin.locked && memoRaw.trim() && memoPin.text.trim() === memoRaw.trim()) memoLocked = true;
+    } else if (o.dual && memoPin && memoPin.locked) {
+      memoLocked = true;
+    }
+    let memoEditing = false;
+    wrap.__memoPinSource = memoLocked && memoPin ? memoPin.at : 0;
     let dualActive = !!o.dual;
     const applyMode = () => {
       slotsEl.hidden = !dualActive;
       singleEl.hidden = dualActive;
       wrap.classList.toggle("dual", dualActive);
     };
+    const applyPerf = (p) => {
+      const text = qfFormatPerf(p);
+      perfEl.textContent = text;
+      perfEl.hidden = !text;
+      perfEl.classList.toggle("exact", !!(p && p.exact));
+      perfEl.title = text ? "TTFT: 最初のトークンまでの時間 / tok/s: 生成速度（~ は受信文字数からの概算）" : "";
+    };
+    const syncLockUI = () => {
+      if (wrap.__memoPinSource && !(memoPin && memoPin.locked && memoPin.at === wrap.__memoPinSource)) {
+        wrap.__memoPinSource = 0;
+      }
+      memoLocked = !!(wrap.__memoPinSource && memoPin && memoPin.locked && memoPin.at === wrap.__memoPinSource);
+      memoLockBtn.classList.toggle("locked", memoLocked);
+      memoLockBtn.setAttribute("aria-pressed", memoLocked ? "true" : "false");
+      const lockTitle = memoLocked ? "重要メモの固定を解除（自動抽出に戻す）" : "重要メモを固定（次ターンも送る）";
+      memoLockBtn.title = lockTitle;
+      memoLockBtn.setAttribute("aria-label", lockTitle);
+      memoLockBtn.innerHTML = memoLocked ? MEMO_LOCK_CLOSED_SVG : MEMO_LOCK_OPEN_SVG;
+      memoSlotEl.classList.toggle("locked", memoLocked);
+      memoStateEl.hidden = !memoLocked;
+    };
+    wrap.__syncMemoLock = syncLockUI;
+    const renderMemo = () => {
+      memoTextEl.textContent = memoRaw;
+    };
+    const updateMemoCount = () => {
+      const len = memoInputEl.value.length;
+      memoCountEl.textContent = len + " / 600";
+      memoCountEl.classList.toggle("over", len >= 600);
+    };
+    const persistMemoRecord = () => {
+      if (!o.message) return;
+      o.message.reasoning_memo = memoRaw.slice(0, 2000);
+      if (memoLocked && autoMemoRaw.trim()) o.message.reasoning_memo_auto = autoMemoRaw.slice(0, 2000);
+      try { saveThreads(); } catch (e) {}
+    };
+    const applyMemoEdit = () => {
+      memoRaw = qfClampMemo(String(memoInputEl.value || "").trim(), 600);
+      memoEditing = false;
+      memoTextEl.hidden = false;
+      memoEditorEl.hidden = true;
+      wrap.classList.remove("memo-editing");
+      renderMemo();
+      if (memoLocked) {
+        if (memoRaw.trim()) {
+          const keepAt = wrap.__memoPinSource || undefined;
+          const at = qfSaveMemoPin({ locked: true, text: memoRaw, at: keepAt });
+          wrap.__memoPinSource = at;
+        } else {
+          qfSaveMemoPin(null);
+          wrap.__memoPinSource = 0;
+        }
+        refreshMemoLocks();
+      }
+      persistMemoRecord();
+      syncLockUI();
+    };
+    const cancelMemoEdit = () => {
+      memoEditing = false;
+      memoTextEl.hidden = false;
+      memoEditorEl.hidden = true;
+      wrap.classList.remove("memo-editing");
+      renderMemo();
+    };
+    const unlockMemo = () => {
+      const auto = (o.message && typeof o.message.reasoning_memo_auto === "string" ? o.message.reasoning_memo_auto : autoMemoRaw);
+      qfSaveMemoPin(null);
+      wrap.__memoPinSource = 0;
+      if (auto && String(auto).trim()) memoRaw = String(auto);
+      persistMemoRecord();
+      refreshMemoLocks();
+      renderMemo();
+      syncLockUI();
+    };
+    memoEditBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (memoEditing) return;
+      memoEditing = true;
+      memoInputEl.value = memoRaw.slice(0, 600);
+      updateMemoCount();
+      memoTextEl.hidden = true;
+      memoEditorEl.hidden = false;
+      wrap.classList.add("memo-editing");
+      try { memoInputEl.focus(); } catch (err) {}
+    });
+    memoLockBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (memoEditing) applyMemoEdit();
+      if (memoLocked) { unlockMemo(); return; }
+      if (!memoRaw.trim()) { try { memoLockBtn.blur(); } catch (err) {} return; }
+      const at = qfSaveMemoPin({ locked: true, text: memoRaw.slice(0, 600) });
+      wrap.__memoPinSource = at;
+      if (o.message) {
+        o.message.reasoning_memo = memoRaw.slice(0, 2000);
+        try { saveThreads(); } catch (err) {}
+      }
+      refreshMemoLocks();
+      syncLockUI();
+    });
+    memoSaveBtn.addEventListener("click", (e) => { e.stopPropagation(); applyMemoEdit(); });
+    memoCancelBtn.addEventListener("click", (e) => { e.stopPropagation(); cancelMemoEdit(); });
+    memoInputEl.addEventListener("input", updateMemoCount);
+    memoInputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") { e.preventDefault(); cancelMemoEdit(); }
+      else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); applyMemoEdit(); }
+    });
     body.addEventListener("scroll", () => {
       thinkFollow = body.scrollHeight - body.scrollTop - body.clientHeight <= 24;
     });
@@ -1900,20 +2174,20 @@
       if (dualActive) mainMdEl.innerHTML = html;
       else singleTextEl.innerHTML = html;
     };
-    const renderMemo = () => {
-      memoTextEl.textContent = memoRaw;
-    };
     if (saved) {
       chev.hidden = false;
       dualActive = !!memoRaw.trim() || !!o.dual;
       applyMode();
       renderMain(false);
       renderMemo();
+      syncLockUI();
+      if (o.perf) applyPerf(o.perf);
       label.textContent = dualActive
         ? (o.seconds ? "思考の過程（2枠・" + o.seconds + "秒）" : "思考の過程（2枠）")
         : (o.seconds ? "思考の過程（" + o.seconds + "秒）" : "思考の過程");
     } else {
       applyMode();
+      syncLockUI();
       startDots();
     }
     const seenIcons = new Set();
@@ -1938,6 +2212,11 @@
         dots = 2;
         startDots();
       },
+      setPerf(p) { applyPerf(p); },
+      getMemo() { return memoRaw; },
+      getAutoMemo() { return autoMemoRaw; },
+      isMemoLocked() { return memoLocked; },
+      setMessage(m) { o.message = m; },
       append(chunk) {
         if (finished) return;
         raw += chunk;
@@ -1947,13 +2226,24 @@
       },
       appendMemo(chunk) {
         if (finished || !chunk) return;
-        memoRaw += chunk;
+        autoMemoRaw += chunk;
         chev.hidden = false;
+        if (!qfAcceptAutoMemo(memoLocked)) {
+          /* 固定中の重要メモは自動抽出（<memo>）で上書きしない */
+          if (memoRaw.trim() && !dualActive) {
+            dualActive = true;
+            applyMode();
+          }
+          renderMemo();
+          if (thinkFollow) body.scrollTop = body.scrollHeight;
+          return;
+        }
+        memoRaw += chunk;
         if (memoRaw.trim() && !dualActive) {
           dualActive = true;
           applyMode();
         }
-        renderMemo();
+        if (!memoEditing) renderMemo();
         if (thinkFollow) body.scrollTop = body.scrollHeight;
       },
       finish(seconds, stopped) {
@@ -1991,6 +2281,8 @@
       memo,
       seconds: Number(m.reasoning_secs) || 0,
       before: beforeEl || null,
+      message: m,
+      perf: m.perf || null,
     });
   }
 
@@ -2420,17 +2712,23 @@
     }
   }
 
-  /** 直近の assistant に保存された重要メモ（最新のもの、600字以内）を中継の再注入用に返す */
+  /** 直近の assistant に保存された重要メモ（最新のもの、600字以内）を中継の再注入用に返す。
+      固定中のメモ（memoPin）があれば、自動抽出より優先してそれを返す。 */
   function latestDualMemo() {
     const t = currentThread();
-    if (!t || !Array.isArray(t.messages)) return "";
-    for (let i = t.messages.length - 1; i >= 0; i -= 1) {
-      const m = t.messages[i];
-      if (!m || m.role !== "assistant") continue;
-      const memo = typeof m.reasoning_memo === "string" ? m.reasoning_memo.trim() : "";
-      if (memo) return memo.slice(0, 600);
+    let latest = "";
+    if (t && Array.isArray(t.messages)) {
+      for (let i = t.messages.length - 1; i >= 0; i -= 1) {
+        const m = t.messages[i];
+        if (!m || m.role !== "assistant") continue;
+        /* 固定中のターンに保存した自動抽出メモ（reasoning_memo_auto）があれば、固定解除後はそちらへ戻る */
+        const auto = typeof m.reasoning_memo_auto === "string" ? m.reasoning_memo_auto.trim() : "";
+        const memo = typeof m.reasoning_memo === "string" ? m.reasoning_memo.trim() : "";
+        latest = auto || memo;
+        if (latest) break;
+      }
     }
-    return "";
+    return qfPickDualMemo(memoPin, latest);
   }
 
   async function streamChatRaw(opts) {
@@ -2455,6 +2753,48 @@
       temperature = Math.min(temperature, 0.3);
     }
     /* reasoning（推論モデル）は、思考で出力枠を使い切って答えが空にならないよう上限を下げない */
+    /* v6.10: TTFT / tok/s の計測（追加API消費ゼロ。SSE の受信時刻と usage だけを使う） */
+    const perfOn = typeof opts.onPerf === "function";
+    const perfNow = () => {
+      try {
+        if (typeof performance !== "undefined" && performance && typeof performance.now === "function") return performance.now();
+      } catch (e) {}
+      return Date.now();
+    };
+    const perfState = { start: perfNow(), first: 0, last: 0, chars: 0, tokens: null, exact: false };
+    let perfTimer = null;
+    let perfLastEmit = 0;
+    const perfSnapshot = (done) => qfBuildPerfSnapshot({
+      ttft_ms: perfState.first ? perfState.first - perfState.start : null,
+      gen_ms: perfState.first ? Math.max(0, (done ? (perfState.last || perfNow()) : perfNow()) - perfState.first) : 0,
+      chars: perfState.chars,
+      tokens: perfState.tokens,
+      exact: perfState.exact,
+      done: !!done,
+    });
+    const emitPerf = (force, done) => {
+      if (!perfOn) return;
+      const now = perfNow();
+      if (!force && now - perfLastEmit < 120) return;
+      perfLastEmit = now;
+      const snap = perfSnapshot(!!done);
+      if (snap.ttft_ms == null && !done) snap.pending = true;
+      try { opts.onPerf(snap); } catch (e) {}
+    };
+    const notePerfDelta = (thinkChunk, contentChunk, memoChunk, usageTokens) => {
+      if (usageTokens != null && Number.isFinite(Number(usageTokens)) && Number(usageTokens) > 0) {
+        perfState.tokens = Number(usageTokens);
+        perfState.exact = true;
+      }
+      const len = String(thinkChunk || "").length + String(contentChunk || "").length + String(memoChunk || "").length;
+      if (len > 0) {
+        const now = perfNow();
+        if (!perfState.first) perfState.first = now;
+        perfState.chars += len;
+        perfState.last = now;
+      }
+      if (len > 0 || (usageTokens != null && perfState.exact)) emitPerf(false, false);
+    };
     let res;
     if (apiFormat() === "openai") {
       const body = { model, messages, stream: true, temperature, top_p: S.topp };
@@ -2492,6 +2832,7 @@
           if (memo) body.dual_memo = memo.slice(0, 600);
         }
       }
+      perfState.start = perfNow();
       res = await fetch(openaiBase() + "/chat/completions", {
         method: "POST",
         headers: requestHeaders(true),
@@ -2499,6 +2840,7 @@
         body: JSON.stringify(body),
       });
     } else {
+      perfState.start = perfNow();
       res = await fetch(baseUrl() + "/api/chat", {
         method: "POST",
         headers: requestHeaders(true),
@@ -2538,6 +2880,10 @@
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    if (perfOn) {
+      emitPerf(true, false);
+      perfTimer = setInterval(() => emitPerf(false, false), 250);
+    }
     const emit = (thinkChunk, contentChunk, memoChunk) => {
       if (thinkChunk && think && onThink) onThink(thinkChunk);
       if (memoChunk && think && opts.onMemo) opts.onMemo(memoChunk);
@@ -2556,27 +2902,41 @@
         const delta = ((d.choices || [])[0] || {}).delta || {};
         let content = delta.content || "";
         if (Array.isArray(content)) content = content.map((p) => (p && p.text) || "").join("");
-        emit(delta.reasoning_content || delta.reasoning || "", content, delta.reasoning_memo || "");
+        const thinkChunk = delta.reasoning_content || delta.reasoning || "";
+        const memoChunk = delta.reasoning_memo || "";
+        const usageTok = d.usage && typeof d.usage === "object" ? Number(d.usage.completion_tokens) : null;
+        emit(thinkChunk, content, memoChunk);
+        notePerfDelta(thinkChunk, content, memoChunk, usageTok);
       } else {
         let d;
         try { d = JSON.parse(line); } catch (e) { return; }
         if (d.error) throw new Error(typeof d.error === "string" ? d.error : "上流エラー");
         const m = d.message || {};
-        emit(m.thinking || "", m.content || "", m.reasoning_memo || "");
+        const thinkChunk = m.thinking || "";
+        const contentChunk = m.content || "";
+        const memoChunk = m.reasoning_memo || "";
+        const rawUsage = d.usage && typeof d.usage === "object" ? d.usage.completion_tokens : (d.completion_tokens != null ? d.completion_tokens : null);
+        emit(thinkChunk, contentChunk, memoChunk);
+        notePerfDelta(thinkChunk, contentChunk, memoChunk, rawUsage);
       }
     };
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (opts.onProgress) opts.onProgress();
-      buf += decoder.decode(value, { stream: true });
-      let idx;
-      while ((idx = buf.indexOf("\n")) >= 0) {
-        handleLine(buf.slice(0, idx));
-        buf = buf.slice(idx + 1);
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (opts.onProgress) opts.onProgress();
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          handleLine(buf.slice(0, idx));
+          buf = buf.slice(idx + 1);
+        }
       }
+      if (buf.trim()) handleLine(buf);
+    } finally {
+      if (perfTimer) { clearInterval(perfTimer); perfTimer = null; }
     }
-    if (buf.trim()) handleLine(buf);
+    emitPerf(true, true);
     return served;
   }
 
@@ -4594,13 +4954,30 @@
     let rawContent = "";
     let bubble = null;
     let servedMeta = null;
+    let lastPerf = null;
     /** 会話履歴に保存する assistant メッセージ（重要メモがあるときは 2 枠の再表示用に思考も保存） */
     const buildAssistantRecord = (secs) => {
       const rec = { role: "assistant", content: contentText, at: Date.now() };
-      if (memoText.trim()) {
-        rec.reasoning_memo = memoText.slice(0, 2000);
+      const finalMemo = tile && typeof tile.getMemo === "function" ? String(tile.getMemo() || "") : memoText;
+      const autoMemo = tile && typeof tile.getAutoMemo === "function" ? String(tile.getAutoMemo() || "") : memoText;
+      const lockedNow = !!(tile && typeof tile.isMemoLocked === "function" && tile.isMemoLocked());
+      if (finalMemo.trim()) {
+        rec.reasoning_memo = finalMemo.slice(0, 2000);
+        /* 固定中のターンでも自動抽出メモを別に残し、固定解除後にそちらへ戻せるようにする */
+        if (lockedNow && autoMemo.trim() && autoMemo.trim() !== finalMemo.trim()) {
+          rec.reasoning_memo_auto = autoMemo.slice(0, 2000);
+        }
         rec.reasoning_content = thinkText.slice(0, 4000);
         rec.reasoning_secs = secs;
+      }
+      if (lastPerf && lastPerf.ttft_ms != null) {
+        rec.perf = {
+          ttft_ms: lastPerf.ttft_ms,
+          gen_ms: lastPerf.gen_ms || 0,
+          tok_s: lastPerf.tok_s || 0,
+          exact: !!lastPerf.exact,
+          tokens: lastPerf.tokens != null ? lastPerf.tokens : null,
+        };
       }
       return rec;
     };
@@ -4624,12 +5001,17 @@
           tile.addIcon("model", modelLabel(usedModel) + "（切替）");
         }
         try {
+          lastPerf = null;
           /* v6.10: 中継が別モデルへ逃がした場合は、その結果（from / model）を受け取って注記に使う */
           servedMeta = await streamChat({
             model: usedModel,
             signal: activeController.signal,
             messages,
             think: true,
+            onPerf: (p) => {
+              lastPerf = p;
+              if (tile && typeof tile.setPerf === "function") tile.setPerf(p);
+            },
             onThink: (t) => {
               thinkText += t;
               tile.append(t);
@@ -4690,7 +5072,9 @@
           ? "（回答の本文が空でした。思考だけでトークンを使い切った可能性があります。もう一度送るか、別のモデルを試してください）"
           : "（回答が空でした）");
       } else {
-        thread.messages.push(buildAssistantRecord(secs));
+        const rec = buildAssistantRecord(secs);
+        thread.messages.push(rec);
+        if (tile && typeof tile.setMessage === "function") tile.setMessage(rec);
         if (thread.messages.length > MAX_THREAD_MESSAGES) {
           thread.messages = thread.messages.slice(-MAX_THREAD_MESSAGES);
         }
@@ -7196,10 +7580,14 @@
     name.className = "cmp-name";
     name.textContent = modelDisplayName(model);
     name.title = model;
+    const perf = document.createElement("span");
+    perf.className = "cmp-perf";
+    perf.hidden = true;
     const time = document.createElement("span");
     time.className = "cmp-time";
     time.textContent = "待機";
     head.appendChild(name);
+    head.appendChild(perf);
     head.appendChild(time);
     el.appendChild(head);
 
@@ -7253,7 +7641,7 @@
     el.appendChild(foot);
     grid.appendChild(el);
 
-    return { el, model, name, time, think, thinkBody, thinkMain, memoHead, thinkMemo, body, adopt, copy, retry, raw: "", thinkRaw: "", memoRaw: "", text: "", done: false };
+    return { el, model, name, perf, time, think, thinkBody, thinkMain, memoHead, thinkMemo, body, adopt, copy, retry, raw: "", thinkRaw: "", memoRaw: "", text: "", done: false, lastPerf: null };
   }
 
   /** 1枚のカードへストリームで書き込む（完了で採用を有効化、失敗は案内と再試行） */
@@ -7281,6 +7669,10 @@
     card.memoHead.hidden = true;
     card.thinkMemo.hidden = true;
     card.thinkMemo.textContent = "";
+    card.lastPerf = null;
+    card.perf.textContent = "";
+    card.perf.hidden = true;
+    card.perf.classList.remove("exact");
     card.body.innerHTML = '<div class="generating-placeholder">考えています…</div>';
     card.time.textContent = "0.0秒";
     const tick = setInterval(() => {
@@ -7294,6 +7686,14 @@
         signal: ctrl.signal,
         messages,
         think: true,
+        onPerf: (p) => {
+          card.lastPerf = p;
+          const perfText = qfFormatPerf(p);
+          card.perf.textContent = perfText;
+          card.perf.hidden = !perfText;
+          card.perf.classList.toggle("exact", !!(p && p.exact));
+          card.perf.title = perfText ? "TTFT: 最初のトークンまでの時間 / tok/s: 生成速度（~ は受信文字数からの概算）" : "";
+        },
         onThink: (t) => {
           card.thinkRaw += t;
           card.think.hidden = false;
@@ -7370,6 +7770,15 @@
     if (card.memoRaw && card.memoRaw.trim()) {
       rec.reasoning_memo = card.memoRaw.slice(0, 2000);
       rec.reasoning_content = String(card.thinkRaw || "").slice(0, 4000);
+    }
+    if (card.lastPerf && card.lastPerf.ttft_ms != null) {
+      rec.perf = {
+        ttft_ms: card.lastPerf.ttft_ms,
+        gen_ms: card.lastPerf.gen_ms || 0,
+        tok_s: card.lastPerf.tok_s || 0,
+        exact: !!card.lastPerf.exact,
+        tokens: card.lastPerf.tokens != null ? card.lastPerf.tokens : null,
+      };
     }
     /* 採用した回答が 2 枠の重要メモを持つときは、採用後の表示でも 2 枠を出す */
     if (rec.reasoning_memo) addSavedThinkTile(rec, wrap);

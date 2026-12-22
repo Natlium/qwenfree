@@ -448,6 +448,72 @@ test("highB-v1 リトライ引き継ぎ: 1回目で取れた重要メモは、�
   }
 });
 
+/* ---------- v6.10 追加: 固定メモの優先と usage（確定 tok/s） ---------- */
+
+test("highB-v1: 固定した dual_memo は最後の assistant の自動抽出メモより優先し、600字上限で再注入される", async () => {
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  const upstreamSse = geminiSse([
+    geminiSseEvent([{ text: "確認" }], "STOP"),
+  ]);
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), body: JSON.parse(init.body) });
+    return streamResponse(upstreamSse, "text/event-stream; charset=utf-8", 6);
+  };
+  try {
+    const pinned = "- 制約: 固定したメモは変えない\n- 事実: 手動編集を優先  " + "漢".repeat(700);
+    const req = highBRequest({
+      dual_memo: pinned,
+      messages: [
+        { role: "system", content: "SYS" },
+        { role: "user", content: "前の依頼" },
+        { role: "assistant", content: "前の回答", reasoning_memo: "- 自動抽出: 上書きされてはいけないメモ" },
+        { role: "user", content: "次の依頼" },
+      ],
+    });
+    const res = await worker.fetch(req, env);
+    assert.equal(res.status, 200);
+    await res.text();
+    const system = seen[0].body.systemInstruction.parts[0].text;
+    const mm = system.match(/\[重要メモ（前ターン確定）\]\n([\s\S]*?)\n（前ターン/);
+    assert.ok(mm, "再注入ブロックがある");
+    assert.equal(mm[1].length, 600);
+    assert.equal(mm[1].startsWith("- 制約: 固定したメモは変えない\n- 事実: 手動編集を優先"), true);
+    assert.equal(system.includes("上書きされてはいけないメモ"), false);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("highB-v1 デュアル思考（SSE）: Gemini の usageMetadata を usage チャンクとして 1 回だけ返す（確定 tok/s 用）", async () => {
+  const realFetch = globalThis.fetch;
+  const finalEvent = Object.assign(
+    geminiSseEvent([{ text: "思考Memo", thought: true }, { text: "本文です。" }], "STOP"),
+    { usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 10, thoughtsTokenCount: 4, totalTokenCount: 34 } },
+  );
+  const upstreamSse = geminiSse([
+    geminiSseEvent([{ text: "思考", thought: true }]),
+    finalEvent,
+  ]);
+  globalThis.fetch = async () => streamResponse(upstreamSse, "text/event-stream; charset=utf-8", 5);
+  try {
+    const res = await worker.fetch(highBRequest({ messages: [{ role: "system", content: "SYS" }, { role: "user", content: "こんにちは" }] }), env);
+    assert.equal(res.status, 200);
+    const raw = await res.text();
+    const parsed = parseSse(raw);
+    assert.equal(parsed.content, "本文です。");
+    assert.equal(parsed.sawDone, true);
+    const usageChunks = parsed.rawChunks.map((c) => JSON.parse(c)).filter((o) => o && o.usage);
+    assert.equal(usageChunks.length, 1);
+    assert.deepEqual(usageChunks[0].usage, { prompt_tokens: 20, completion_tokens: 14, total_tokens: 34 });
+    assert.deepEqual(usageChunks[0].choices, []);
+    /* [DONE] は 1 回だけ・usage は完了チャンクの後 */
+    assert.equal((raw.match(/data: \[DONE\]/g) || []).length, 1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
 /* 429 → Groq 逃がし（Gemini のクールダウンを後続テストへ持ち込まないよう、このファイルの最後に置く） */
 test("highB-v1 デュアル思考（Groq 逃がし SSE・reasoning フィールド）: reasoning でも <memo> を分離し、本文へは漏らさない", async () => {
   const realFetch = globalThis.fetch;
