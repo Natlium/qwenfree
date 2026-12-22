@@ -167,6 +167,29 @@ Android 版は **v6.0 から Web 版（`https://room-chat.natlium0000.workers.de
     通常の正常応答は行単位で即時透過し、エラー応答（`!upstream.ok`）はそのまま返す。
   - テスト: `relay/test/highb.test.mjs` にループ抑止（Groq 逃がし SSE）・本文空リカバリー（SSE / 非ストリーム JSON）・
     `detectReasoningLoop` 単体の 4 件を追加し、`cd relay && npm test` は 67/67 PASS。
+- 2026-12-22 追加（デュアル思考: 2枠 UI ＋ 中継再注入）:
+  - **2枠のみ**（思考メイン ＋ 重要メモ枠。3枠は使わない）。重要メモは ① 不変の制約 ② 確定した事実
+    ③ 却下案と理由 ④ 最終チェック項目 の 4 カテゴリに限定し、思考欄の中だけに `<memo>...</memo>` で短く書かせる
+    （`relay/src/spinds.ts` の `buildDualThinkingLayer()`。`highB-v1` で `dual_thinking` が有効なときだけ注入）。
+  - 中継（`relay/src/index.ts`）: 
+    - リクエストの `dual_thinking`（未指定の `highB-v1` は ON、`false` で従来の1枠）で切替。応答ヘッダーに
+      `X-QwenFree-Dual-Thinking: 1`（CORS の `Access-Control-Expose-Headers` にも追加）。
+    - `DualThinkingSplitter` が `reasoning_content` / `reasoning` のストリームをリアルタイム分離し、通常思考は
+      そのまま、重要メモは `delta.reasoning_memo`（非ストリームは `message.reasoning_memo`）へ。タグ `<memo>` /
+      `</memo>` はどちらにも残さず、チャンク境界跨ぎ・未閉じタグでも安全に flush する。
+    - 本文（content）に漏れた `<memo>...</memo>` は `HighBCheckLeakFilter`（`stripMemo`）で SSE / JSON 両方から除去。
+    - 前ターンの重要メモは `dual_memo`（または assistant メッセージの `reasoning_memo`）から取り出し、制御文字・タグを
+      落として最大 600 文字に切り詰め、`[重要メモ（前ターン確定）]` ブロックとして system 指示の末尾へ再注入。
+    - `HighBSseGuard` の `low` 自動リトライ時は途中の重要メモを `initialMemo` として引き継ぐ。`dual_thinking: false`
+      では層・再注入・ヘッダー・分離のすべてを行わない（完全後方互換）。
+  - Web（`web/public/app.js` / `style.css` / `index.html`）: 思考タイルを「思考メイン」「重要メモ」の 2 枠に
+    拡張（PC は横 2 列、390px 幅は縦積み。メモが空の回答は従来の1枠表示のまま）。送信中は `onMemo` でリアルタイム更新し、
+    会話履歴に `reasoning_memo` / `reasoning_content` を保存してリロード後も 2 枠で見直せる。`highB-v1` 選択時だけ
+    コンポーザーに「デュアル」トグル（既定 ON・モノクロ線画 SVG・絵文字なし）を表示し、OFF 時は `dual_thinking: false` を送る。
+    送信時は直近の assistant の `reasoning_memo`（600 字以内）を `dual_memo` として送る。
+  - テスト: `relay/test/dual-thinking.test.mjs` に 10 件（タグ分離・チャンク境界・未閉じタグ・本文漏れ除去・
+    600字上限の再注入・`dual_thinking: false` 後方互換・リトライ引き継ぎ等）を追加し、`cd relay && npm test` は 77/77 PASS。
+    単一 HTML・`android/assets/index.html` を再ビルドし、APK も同一鍵（CN=QwenFree Local）で再ビルド。
 
 ### v6.10 追加（2026-12-18）— アーティファクトの版履歴（前の版へ戻す）とモデル一覧の生存数・回復予定
 

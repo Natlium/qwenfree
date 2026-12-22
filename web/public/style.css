@@ -220,7 +220,35 @@ header .logo .free { color: #93a5e8; }
 }
 .think.open .think-body { max-height: 280px; overflow-y: auto; }
 .think.peek .think-body { max-height: 72px; overflow-y: auto; }
-.think-body > div { padding: 4px 2px 8px; }
+.think-single > div { padding: 4px 2px 8px; }
+/* v6.10: デュアル思考（2枠: 思考メイン ＋ 重要メモ）。PC は横 2 列、狭い画面（〜390px）は縦積み */
+.think-slots[hidden], .think-single[hidden] { display: none; }
+.think-slots {
+  display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 8px;
+  padding: 4px 2px 8px; align-items: start; white-space: normal;
+}
+.think.dual.open .think-body { max-height: 380px; overflow-y: auto; }
+.think-slot {
+  min-width: 0; border: 1px solid #262626; border-radius: 8px; background: #0d0d0d; overflow: hidden;
+}
+.think-slot-head {
+  padding: 5px 9px; font-size: 11.5px; font-weight: 700; letter-spacing: .04em;
+  color: #9fc9e8; border-bottom: 1px solid #222222; white-space: normal;
+}
+.think-slot-memo .think-slot-head { color: #d9c07a; }
+.think-slot-body {
+  padding: 6px 9px 8px; max-height: 240px; overflow-y: auto;
+  font-size: 12.5px; line-height: 1.65; color: #bdbdbd; word-break: break-word; overflow-wrap: anywhere;
+  white-space: normal;
+}
+.think-slot-body > div { min-width: 0; }
+.think-memo-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.think-memo-text:empty::before { content: "まだありません"; color: #666666; }
+@media (max-width: 600px) {
+  .think-slots { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .think-slot-body { max-height: 140px; }
+  .think.dual.open .think-body { max-height: 340px; }
+}
 
 /* 検索カード */
 .search-card {
@@ -311,6 +339,17 @@ header .logo .free { color: #93a5e8; }
 #op-precision:hover { border-color: #333333; }
 #op-precision.on { color: #93a5e8; border-color: rgba(147, 165, 232, .45); background: rgba(147, 165, 232, .10); }
 #op-precision.on svg { filter: drop-shadow(0 0 4px rgba(147, 165, 232, .5)); }
+/* v6.10: デュアル思考トグル: 2 枠の線画＋「デュアル」。オンで淡青（#9fd8ff）。highB-v1 のときだけ表示 */
+#op-dual {
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid transparent; border-radius: 999px;
+  padding: 5px 10px 6px;
+}
+#op-dual svg { display: block; }
+#op-dual:hover { border-color: #333333; }
+#op-dual.on { color: #9fd8ff; border-color: rgba(159, 216, 255, .45); background: rgba(159, 216, 255, .08); }
+#op-dual.on svg { filter: drop-shadow(0 0 4px rgba(159, 216, 255, .5)); }
+#op-dual[hidden] { display: none; }
 /* v6.10: マルチ比較トグル: 天秤の線画＋「比較」＋選択数。オンで砂色（#d9c07a） */
 #op-cmp {
   display: inline-flex; align-items: center; gap: 5px;
@@ -357,6 +396,10 @@ header .logo .free { color: #93a5e8; }
 .cmp-think { margin: 6px 10px 0; font-size: 11.5px; color: #8a8a8a; }
 .cmp-think summary { cursor: pointer; }
 .cmp-think > div { max-height: 120px; overflow: auto; white-space: pre-wrap; padding: 4px 0; }
+/* v6.10: 比較カードの 2 枠（思考メイン＋重要メモ） */
+.cmp-think-main { white-space: pre-wrap; }
+.cmp-think-memo-head { margin-top: 6px; padding-top: 4px; border-top: 1px solid #222222; color: #d9c07a; font-weight: 700; font-size: 11px; white-space: normal; }
+.cmp-think-memo { white-space: pre-wrap; color: #cfcfcf; }
 .cmp-body {
   flex: 1; min-width: 0; max-width: none; width: 100%;
   padding: 6px 10px 4px; font-size: 14px; line-height: 1.7;

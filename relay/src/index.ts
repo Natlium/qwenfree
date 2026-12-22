@@ -8,7 +8,7 @@ import { RateBox } from "./rate";
 import { ReadUrlError, readUrl } from "./readurl";
 import { buildLv30Layer, injectLv30Layer, LV30_LAYER_MARK } from "./lv30";
 import { buildLv50Layer, CHUNK_THINKING_RULES } from "./lv50";
-import { SPINDS_MODEL, SPINDS_LAYER_MARK, buildSpinDSLayer } from "./spinds";
+import { SPINDS_MODEL, SPINDS_LAYER_MARK, buildSpinDSLayer, buildDualThinkingLayer, DUAL_THINKING_LAYER_MARK } from "./spinds";
 import {
   LV50_ALPHA_MODEL,
   LV50_ALPHA_DISPLAY_NAME,
@@ -1178,6 +1178,8 @@ function corsHeaders(origin: string): Record<string, string> {
       "X-QwenFree-Lv50Alpha-Shelf",
       "X-QwenFree-HighB",
       "X-QwenFree-HighB-Shelf",
+      /* v6.10: デュアル思考（2枠 UI）の有効/無効の目印 */
+      "X-QwenFree-Dual-Thinking",
       /* 2026-12-18: 通常の DeepSeek 系モデルに Lv50+α 強化を自動適用したときの目印 */
       "X-QwenFree-Enhanced",
       "X-QwenFree-Limit",
@@ -2922,20 +2924,235 @@ async function handleLv50Chat(
 /** highB-v1 の本文に漏れた [CHECK] 行の先頭（大文字小文字は問わない） */
 const HIGHB_LEAK_PREFIX = "[CHECK]";
 
+/* ------------------------------------------------------------------------------------------------
+ * デュアル思考（2枠: 思考メイン ＋ 重要メモ、2026-12-19 の本人構想）
+ *
+ * - 思考欄（reasoning_content / reasoning）の中で `<memo>...</memo>` に囲まれた部分を
+ *   重要メモ（delta.reasoning_memo / message.reasoning_memo）へリアルタイムで分離する
+ * - タグ `<memo>` / `</memo>` はどちらの文字列にも残さない
+ * - ストリーム境界（`<me` + `mo>` など）をまたいでも正しく分離する
+ * - 本文（content）に漏れた `<memo>...</memo>` は保険で除去する（SSE / JSON 両対応）
+ * - 前ターンまでの重要メモは dual_memo（または assistant の reasoning_memo）で受け取り、
+ *   最大 600 文字に切り詰めてシステム指示の末尾（会話の直前）へ再注入する
+ * ---------------------------------------------------------------------------------------------- */
+
+/** 再注入する重要メモの上限（文字数） */
+export const DUAL_MEMO_MAX_CHARS = 600;
+/** 再注入ブロックの見出し */
+export const DUAL_MEMO_BLOCK_PREFIX = "[重要メモ（前ターン確定）]";
+
+/** `<memo>` / `</memo>` タグの途中候補か（大文字小文字を問わない・空白は `>` の前だけ許す） */
+function isMemoTagPrefixCandidate(candidate: string): boolean {
+  for (const base of ["<memo", "</memo"]) {
+    if (base.startsWith(candidate)) return true;
+    if (candidate.startsWith(base)) {
+      const rest = candidate.slice(base.length);
+      if (/^\s*$/.test(rest)) return true;
+      if (/^\s*>$/.test(rest)) return true;
+    }
+  }
+  return false;
+}
+
+/** `<memo>` または `</memo>` として完成しているか */
+function isCompleteMemoTag(candidate: string): boolean {
+  return /^<\/?memo\s*>$/.test(candidate);
+}
+
+/**
+ * 思考テキストを「思考メイン」と「重要メモ」に分けるステートフルなパーサ。
+ * push() は届いた断片ごとに { main, memo } を返し、finish() で未確定分を安全に吐き出す。
+ */
+export class DualThinkingSplitter {
+  private inMemo = false;
+  private held = "";
+
+  push(text: string): { main: string; memo: string } {
+    let main = "";
+    let memo = "";
+    const s = String(text == null ? "" : text);
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (this.held === "") {
+        if (ch === "<") {
+          this.held = "<";
+          continue;
+        }
+        if (this.inMemo) memo += ch;
+        else main += ch;
+        continue;
+      }
+      const candidate = (this.held + ch).toLowerCase();
+      if (isMemoTagPrefixCandidate(candidate)) {
+        this.held += ch;
+        if (isCompleteMemoTag(candidate)) {
+          const closing = candidate.startsWith("</");
+          this.held = "";
+          this.inMemo = !closing;
+        }
+        continue;
+      }
+      /* タグではない → 保持分を吐き出して現在の文字を処理し直す */
+      if (this.inMemo) memo += this.held;
+      else main += this.held;
+      this.held = "";
+      if (ch === "<") this.held = "<";
+      else if (this.inMemo) memo += ch;
+      else main += ch;
+    }
+    return { main, memo };
+  }
+
+  /** ストリーム終了時: 未確定の `<` 等は現在の枠へそのまま吐き出す（未閉じタグも安全に処理） */
+  finish(): { main: string; memo: string } {
+    let main = "";
+    let memo = "";
+    if (this.held) {
+      if (this.inMemo) memo += this.held;
+      else main += this.held;
+      this.held = "";
+    }
+    this.inMemo = false;
+    return { main, memo };
+  }
+}
+
+/** 重要メモを正規化する（非文字列は空、タグは除去、制御文字を落とし、600 文字まで） */
+export function normalizeDualMemo(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  let s = raw.replace(/<\/?memo\s*>/gi, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+  if (s.length > DUAL_MEMO_MAX_CHARS) s = s.slice(0, DUAL_MEMO_MAX_CHARS);
+  return s.trim();
+}
+
+/** クライアントが渡した前ターンまでの重要メモを取り出す（dual_memo → 最後の assistant の reasoning_memo） */
+export function extractDualMemo(body: Record<string, unknown>): string {
+  let raw: unknown = body && body.dual_memo;
+  if (typeof raw !== "string" || !raw.trim()) {
+    raw = "";
+    const messages = Array.isArray(body && body.messages) ? (body.messages as unknown[]) : [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i] as Record<string, unknown> | null;
+      if (!m || m.role !== "assistant") continue;
+      if (typeof m.reasoning_memo === "string" && m.reasoning_memo.trim()) {
+        raw = m.reasoning_memo;
+        break;
+      }
+    }
+  }
+  return normalizeDualMemo(raw);
+}
+
+/**
+ * 前ターンの重要メモを会話の直前（最後の system 指示の末尾）へ再注入する。
+ * 空・不正な型なら何も足さない。
+ */
+export function injectDualMemo(messages: unknown[], memoRaw: unknown): unknown[] {
+  const list = Array.isArray(messages) ? messages.slice() : [];
+  const memo = normalizeDualMemo(memoRaw);
+  if (!memo) return list;
+  const block =
+    DUAL_MEMO_BLOCK_PREFIX +
+    "\n" +
+    memo +
+    "\n（前ターンまでの確定事項。回答の参考にだけ使い、このブロック自体をユーザーへ貼らない）";
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i] as Record<string, unknown> | null;
+    if (!m || m.role !== "system") continue;
+    if (typeof m.content === "string") {
+      list[i] = { ...m, content: m.content + "\n\n" + block };
+      return list;
+    }
+    if (Array.isArray(m.content)) {
+      list[i] = { ...m, content: (m.content as unknown[]).concat([{ type: "text", text: "\n\n" + block }]) };
+      return list;
+    }
+  }
+  /* system が無いときは最後のユーザー発言の直前に system として置く */
+  let lastUser = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i] as Record<string, unknown> | null;
+    if (m && m.role === "user") {
+      lastUser = i;
+      break;
+    }
+  }
+  const sys = { role: "system", content: block };
+  if (lastUser >= 0) list.splice(lastUser, 0, sys);
+  else list.unshift(sys);
+  return list;
+}
+
+/** assistant メッセージに付いた reasoning_memo フィールドを上流へ送る前に落とす */
+export function stripDualMessageFields(messages: unknown[]): unknown[] {
+  return (Array.isArray(messages) ? messages : []).map((raw) => {
+    const m = raw as Record<string, unknown> | null;
+    if (!m || typeof m !== "object" || !("reasoning_memo" in m)) return raw;
+    const rest: Record<string, unknown> = { ...m };
+    delete rest.reasoning_memo;
+    return rest;
+  });
+}
+
 /**
  * highB-v1 の本文（content）頭などに漏れた [CHECK] 行を除去する行フィルタ。
  * - 行頭（先頭の空白を含む）が [CHECK] の行だけを、その改行ごと捨てる
  * - 思考（reasoning）には使わない
  * - 行の途中やコード中の [CHECK]（例: 文字列リテラル）はそのまま通す
  * - チャンク境界で [CHECK] が分割されても正しく判定できるよう、一致し続ける間は保持する
+ * - stripMemo: true のとき、本文に漏れた <memo>...</memo> タグと中身も除去する（デュアル思考の保険）
  */
 export class HighBCheckLeakFilter {
   private held = "";
   private dropping = false;
   private lineStart = true;
+  private readonly stripMemo: boolean;
+  private memoHeld = "";
+  private inMemo = false;
+
+  constructor(opts: { stripMemo?: boolean } = {}) {
+    this.stripMemo = !!(opts && opts.stripMemo === true);
+  }
+
+  /** 本文に漏れた <memo>...</memo> ブロック（タグ含む）をストリーム境界を跨いで除去する */
+  private stripMemoTags(text: string): string {
+    let out = "";
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (this.memoHeld === "") {
+        if (ch === "<") {
+          this.memoHeld = "<";
+          continue;
+        }
+        if (!this.inMemo) out += ch;
+        continue;
+      }
+      const candidate = (this.memoHeld + ch).toLowerCase();
+      if (isMemoTagPrefixCandidate(candidate)) {
+        this.memoHeld += ch;
+        if (isCompleteMemoTag(candidate)) {
+          const closing = candidate.startsWith("</");
+          this.memoHeld = "";
+          this.inMemo = !closing;
+        }
+        continue;
+      }
+      const flushed = this.memoHeld;
+      this.memoHeld = "";
+      if (!this.inMemo) out += flushed;
+      if (ch === "<") this.memoHeld = "<";
+      else if (!this.inMemo) out += ch;
+    }
+    return out;
+  }
 
   push(text: string): string {
     if (!text) return "";
+    if (!this.stripMemo) return this.pushCheck(text);
+    return this.pushCheck(this.stripMemoTags(text));
+  }
+
+  private pushCheck(text: string): string {
     let out = "";
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
@@ -2978,6 +3195,17 @@ export class HighBCheckLeakFilter {
 
   /** ストリーム終了時に呼ぶ。未確定の保持文字があれば吐き出す（[CHECK] 行の途中落ちは捨てる） */
   finish(): string {
+    let out = "";
+    if (this.stripMemo) {
+      if (this.memoHeld && !this.inMemo) out += this.pushCheck(this.memoHeld);
+      this.memoHeld = "";
+      this.inMemo = false;
+    }
+    out += this.finishCheck();
+    return out;
+  }
+
+  private finishCheck(): string {
     if (this.dropping) {
       this.held = "";
       this.dropping = false;
@@ -3002,11 +3230,16 @@ export class HighBCheckSseSanitizer {
   private lineBuf = "";
   private doneFlushed = false;
   private readonly filters = new Map<string, HighBCheckLeakFilter>();
+  private readonly stripMemo: boolean;
+
+  constructor(opts: { dualThinking?: boolean } = {}) {
+    this.stripMemo = !!(opts && opts.dualThinking === true);
+  }
 
   private filterFor(key: string): HighBCheckLeakFilter {
     let filter = this.filters.get(key);
     if (!filter) {
-      filter = new HighBCheckLeakFilter();
+      filter = new HighBCheckLeakFilter({ stripMemo: this.stripMemo });
       this.filters.set(key, filter);
     }
     return filter;
@@ -3203,8 +3436,12 @@ export class HighBSseGuard {
   private readonly modelId: string;
   private readonly id: string;
   private readonly created: number;
+  private readonly dualThinking: boolean;
   private lineBuf = "";
   private readonly filters = new Map<string, HighBCheckLeakFilter>();
+  private readonly splitters = new Map<string, DualThinkingSplitter>();
+  private readonly reasoningFields = new Map<string, "reasoning_content" | "reasoning">();
+  private memo = "";
   private reasoningTail = "";
   private visibleContentChars = 0;
   private finishReason: string | null = null;
@@ -3212,10 +3449,14 @@ export class HighBSseGuard {
   private done = false;
   loopDetected = false;
 
-  constructor(modelId: string = HIGHB_MODEL) {
+  constructor(modelId: string = HIGHB_MODEL, opts: { dualThinking?: boolean; initialMemo?: string } = {}) {
     this.modelId = modelId;
     this.id = "qwenfree-highb-guard-" + Date.now().toString(36);
     this.created = Math.floor(Date.now() / 1000);
+    this.dualThinking = !!(opts && opts.dualThinking === true);
+    if (this.dualThinking && opts && typeof opts.initialMemo === "string") {
+      this.memo = normalizeDualMemo(opts.initialMemo);
+    }
   }
 
   /** 上流が [DONE] を送ってきたか（[DONE] 自体はまだ出さない） */
@@ -3228,13 +3469,27 @@ export class HighBSseGuard {
     return this.visibleContentChars > 0;
   }
 
+  /** ここまでに取り出した重要メモ（リトライへ引き継ぐ用） */
+  memoText(): string {
+    return this.memo;
+  }
+
   private filterFor(key: string): HighBCheckLeakFilter {
     let filter = this.filters.get(key);
     if (!filter) {
-      filter = new HighBCheckLeakFilter();
+      filter = new HighBCheckLeakFilter({ stripMemo: this.dualThinking });
       this.filters.set(key, filter);
     }
     return filter;
+  }
+
+  private splitterFor(key: string): DualThinkingSplitter {
+    let splitter = this.splitters.get(key);
+    if (!splitter) {
+      splitter = new DualThinkingSplitter();
+      this.splitters.set(key, splitter);
+    }
+    return splitter;
   }
 
   push(chunk: string): string {
@@ -3252,13 +3507,14 @@ export class HighBSseGuard {
     return out;
   }
 
-  /** ストリーム終了時に呼ぶ。残りの本文 flush・finish_reason チャンクを出し、必要なら [DONE] も出す */
+  /** ストリーム終了時に呼ぶ。残りの本文・思考の flush・finish_reason チャンクを出し、必要なら [DONE] も出す */
   finish(includeDone = false): string {
     let out = "";
     if (this.lineBuf.length && !this.loopDetected && !this.done) {
       out += this.processLine(this.lineBuf);
       this.lineBuf = "";
     }
+    out += this.flushReasoning();
     out += this.flushContent();
     if (!this.finishEmitted) {
       this.finishEmitted = true;
@@ -3272,6 +3528,36 @@ export class HighBSseGuard {
       out += "data: " + JSON.stringify(payload) + "\n\n";
     }
     if (includeDone) out += "data: [DONE]\n\n";
+    return out;
+  }
+
+  /** 各 choice の DualThinkingSplitter に残った未確定分（未閉じタグ等）を delta として吐き出す */
+  private flushReasoning(): string {
+    if (!this.dualThinking) return "";
+    let out = "";
+    for (const [key, splitter] of this.splitters) {
+      const tail = splitter.finish();
+      const main = tail.main || "";
+      const memo = tail.memo || "";
+      if (!main && !memo) continue;
+      if (memo) this.memo = normalizeDualMemo(this.memo + memo);
+      const delta: Record<string, unknown> = {};
+      const field = this.reasoningFields.get(key) || "reasoning_content";
+      if (main) delta[field] = main;
+      if (memo) delta.reasoning_memo = memo;
+      const index = key.startsWith("i:") ? Number(key.slice(2)) : undefined;
+      const choice = index !== undefined
+        ? { index, delta, finish_reason: null }
+        : { delta, finish_reason: null };
+      const payload = {
+        id: this.id,
+        object: "chat.completion.chunk",
+        created: this.created,
+        model: this.modelId,
+        choices: [choice],
+      };
+      out += "data: " + JSON.stringify(payload) + "\n\n";
+    }
     return out;
   }
 
@@ -3331,13 +3617,30 @@ export class HighBSseGuard {
         ? "i:" + rawIndex
         : "pos:" + arrayIndex;
       const filter = this.filterFor(key);
+      let lineReasoning = "";
+      let primaryHolder: Record<string, unknown> | null = null;
+      let primaryField: "reasoning_content" | "reasoning" | "" = "";
+      const reasoningHolders: Record<string, unknown>[] = [];
       for (const holderName of ["delta", "message"] as const) {
         const holder = choice[holderName] as Record<string, unknown> | undefined;
         if (!holder || typeof holder !== "object") continue;
         const rc = holder.reasoning_content;
         const r = holder.reasoning;
-        if (typeof rc === "string" && rc) newReasoning += rc;
-        else if (typeof r === "string" && r) newReasoning += r;
+        if (typeof rc === "string" && rc) {
+          lineReasoning += rc;
+          reasoningHolders.push(holder);
+          if (!primaryHolder) {
+            primaryHolder = holder;
+            primaryField = "reasoning_content";
+          }
+        } else if (typeof r === "string" && r) {
+          lineReasoning += r;
+          reasoningHolders.push(holder);
+          if (!primaryHolder) {
+            primaryHolder = holder;
+            primaryField = "reasoning";
+          }
+        }
         const content = holder.content;
         if (typeof content === "string") {
           const filtered = filter.push(content);
@@ -3366,6 +3669,25 @@ export class HighBSseGuard {
           }
         }
       }
+      if (this.dualThinking && lineReasoning && primaryHolder) {
+        /* デュアル思考: 思考欄の <memo>...</memo> を重要メモ（reasoning_memo）へ分離する（タグは残さない） */
+        const parts = this.splitterFor(key).push(lineReasoning);
+        this.reasoningFields.set(key, primaryField === "reasoning" ? "reasoning" : "reasoning_content");
+        if (parts.main) primaryHolder[primaryField] = parts.main;
+        else delete primaryHolder[primaryField];
+        if (parts.memo) {
+          const prevMemo = typeof primaryHolder.reasoning_memo === "string" ? primaryHolder.reasoning_memo : "";
+          primaryHolder.reasoning_memo = prevMemo + parts.memo;
+          this.memo = (this.memo + parts.memo).slice(0, DUAL_MEMO_MAX_CHARS);
+        }
+        for (const h of reasoningHolders) {
+          if (h === primaryHolder) continue;
+          if (typeof h.reasoning_content === "string" && h.reasoning_content) delete h.reasoning_content;
+          if (typeof h.reasoning === "string" && h.reasoning) delete h.reasoning;
+        }
+        changed = true;
+      }
+      newReasoning += lineReasoning;
       if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
         this.finishReason = typeof choice.finish_reason === "string" && choice.finish_reason
           ? choice.finish_reason
@@ -3391,7 +3713,7 @@ export class HighBSseGuard {
 }
 
 /** 非ストリーム JSON の本文・思考を検査する（空本文か・思考ループか） */
-export function inspectHighBJson(text: string): { hasContent: boolean; reasoningLoop: boolean } | null {
+export function inspectHighBJson(text: string, dualThinking = false): { hasContent: boolean; reasoningLoop: boolean } | null {
   let obj: unknown;
   try {
     obj = JSON.parse(text);
@@ -3417,7 +3739,7 @@ export function inspectHighBJson(text: string): { hasContent: boolean; reasoning
         }
       }
     }
-    if (countContentChars(content) > 0) hasContent = true;
+    if (countContentChars(content, dualThinking) > 0) hasContent = true;
     const reasoning = typeof m.reasoning_content === "string" && m.reasoning_content
       ? m.reasoning_content
       : typeof m.reasoning === "string"
@@ -3428,15 +3750,19 @@ export function inspectHighBJson(text: string): { hasContent: boolean; reasoning
   return { hasContent, reasoningLoop };
 }
 
-function countContentChars(text: string): number {
-  /* [CHECK] 行を除いた本文の非空白文字数 */
-  const filter = new HighBCheckLeakFilter();
+function countContentChars(text: string, stripMemo = false): number {
+  /* [CHECK] 行（と双思考のときは漏れた <memo>）を除いた本文の非空白文字数 */
+  const filter = new HighBCheckLeakFilter({ stripMemo });
   const cleaned = filter.push(text) + filter.finish();
   return countNonWhitespace(cleaned);
 }
 
-/** highB-v1 の非ストリーム JSON 応答の message.content から漏れた [CHECK] 行を除く */
-export function sanitizeHighBJsonText(text: string): string {
+/**
+ * highB-v1 の非ストリーム JSON 応答の message.content から漏れた [CHECK] 行（と <memo>）を除き、
+ * デュアル思考が有効なときは message.reasoning_content / reasoning を
+ * message.reasoning_content（思考メイン）と message.reasoning_memo（重要メモ）に分ける。
+ */
+export function sanitizeHighBJsonText(text: string, dualThinking = false): string {
   let obj: unknown;
   try {
     obj = JSON.parse(text);
@@ -3454,14 +3780,14 @@ export function sanitizeHighBJsonText(text: string): string {
     const m = msg as Record<string, unknown>;
     const content = m.content;
     if (typeof content === "string") {
-      const filter = new HighBCheckLeakFilter();
+      const filter = new HighBCheckLeakFilter({ stripMemo: dualThinking });
       const filtered = filter.push(content) + filter.finish();
       if (filtered !== content) {
         m.content = filtered;
         changed = true;
       }
     } else if (Array.isArray(content)) {
-      const filter = new HighBCheckLeakFilter();
+      const filter = new HighBCheckLeakFilter({ stripMemo: dualThinking });
       let partChanged = false;
       const next = content.map((part) => {
         if (part && typeof part === "object" && typeof (part as Record<string, unknown>).text === "string") {
@@ -3493,6 +3819,86 @@ export function sanitizeHighBJsonText(text: string): string {
         changed = true;
       }
     }
+    if (dualThinking) {
+      const field = typeof m.reasoning_content === "string" && m.reasoning_content
+        ? "reasoning_content"
+        : typeof m.reasoning === "string" && m.reasoning
+          ? "reasoning"
+          : "";
+      if (field) {
+        const raw = m[field] as string;
+        const splitter = new DualThinkingSplitter();
+        const a = splitter.push(raw);
+        const b = splitter.finish();
+        const main = a.main + b.main;
+        const memo = a.memo + b.memo;
+        if (main !== raw) {
+          m[field] = main;
+          changed = true;
+        }
+        if (memo) {
+          const prev = typeof m.reasoning_memo === "string" ? m.reasoning_memo : "";
+          m.reasoning_memo = prev + memo;
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed ? JSON.stringify(obj) : text;
+}
+
+/** 非ストリーム JSON の思考欄から重要メモだけを取り出す（リトライ引き継ぎ用） */
+export function extractJsonDualMemo(text: string): string {
+  try {
+    const obj = JSON.parse(text) as Record<string, unknown>;
+    const choices = Array.isArray(obj.choices) ? obj.choices : [];
+    let memo = "";
+    for (const choice of choices) {
+      if (!choice || typeof choice !== "object") continue;
+      const msg = (choice as Record<string, unknown>).message;
+      if (!msg || typeof msg !== "object") continue;
+      const m = msg as Record<string, unknown>;
+      const raw = typeof m.reasoning_content === "string" && m.reasoning_content
+        ? m.reasoning_content
+        : typeof m.reasoning === "string" && m.reasoning
+          ? m.reasoning
+          : "";
+      if (!raw) continue;
+      const splitter = new DualThinkingSplitter();
+      const a = splitter.push(raw);
+      const b = splitter.finish();
+      if (a.memo || b.memo) memo += a.memo + b.memo;
+    }
+    return normalizeDualMemo(memo);
+  } catch {
+    return "";
+  }
+}
+
+/** 非ストリーム JSON の message に reasoning_memo が無ければ、引き継ぎの重要メモを入れる */
+export function ensureJsonDualMemo(text: string, memoRaw: unknown): string {
+  const memo = normalizeDualMemo(memoRaw);
+  if (!memo) return text;
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return text;
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return text;
+  }
+  const choices = Array.isArray(obj.choices) ? obj.choices : [];
+  let changed = false;
+  for (const choice of choices) {
+    if (!choice || typeof choice !== "object") continue;
+    const msg = (choice as Record<string, unknown>).message;
+    if (!msg || typeof msg !== "object") continue;
+    const m = msg as Record<string, unknown>;
+    if (typeof m.reasoning_memo === "string" && m.reasoning_memo.trim()) continue;
+    if (typeof m.reasoning_content === "string" || typeof m.reasoning === "string") {
+      m.reasoning_memo = memo;
+      changed = true;
+    }
   }
   return changed ? JSON.stringify(obj) : text;
 }
@@ -3510,7 +3916,9 @@ async function relayHighBCleaned(
   extra: Record<string, string> = {},
   wantsStream = true,
   retry: (() => Promise<Response | null>) | null = null,
+  opts: { dualThinking?: boolean } = {},
 ): Promise<Response> {
+  const dualThinking = !!(opts && opts.dualThinking === true);
   const contentType =
     upstream.headers.get("Content-Type") || (wantsStream ? "text/event-stream; charset=utf-8" : "application/json; charset=utf-8");
   const headers = withHeaders(
@@ -3585,7 +3993,7 @@ async function relayHighBCleaned(
         };
 
         let retried = false;
-        const guard = new HighBSseGuard(HIGHB_MODEL);
+        const guard = new HighBSseGuard(HIGHB_MODEL, { dualThinking });
         try {
           await consume(source, guard);
           /* 思考ループで本文が空・または本文が空のまま終了 → 1 回だけ low でリトライ */
@@ -3600,8 +4008,9 @@ async function relayHighBCleaned(
             if (retryRes && retryRes.ok && retryRes.body) {
               const rct = (retryRes.headers.get("Content-Type") || "").toLowerCase();
               if (rct.includes("text/event-stream") || rct === "") {
-                /* リトライ分を同じ SSE ストリームの続きとして流す（2 回目はリトライしない） */
-                const guard2 = new HighBSseGuard(HIGHB_MODEL);
+                /* リトライ分を同じ SSE ストリームの続きとして流す（2 回目はリトライしない）。
+                   途中で取れた重要メモは initialMemo として引き継ぎ、壊さない。 */
+                const guard2 = new HighBSseGuard(HIGHB_MODEL, { dualThinking, initialMemo: guard.memoText() });
                 await consume(retryRes.body, guard2);
                 send(guard2.finish(false));
                 send("data: [DONE]\n\n");
@@ -3611,6 +4020,7 @@ async function relayHighBCleaned(
               const retryText = await retryRes.text().catch(() => "");
               let content = "";
               let reasoning = "";
+              let memo = "";
               try {
                 const parsed = JSON.parse(retryText) as Record<string, unknown>;
                 const ch = Array.isArray(parsed.choices) ? (parsed.choices[0] as Record<string, unknown>) : null;
@@ -3622,21 +4032,27 @@ async function relayHighBCleaned(
                 /* JSON で無ければ捨てる */
               }
               if (content || reasoning) {
-                const guard2 = new HighBSseGuard(HIGHB_MODEL);
-                const cleanJson = sanitizeHighBJsonText(retryText);
+                const guard2 = new HighBSseGuard(HIGHB_MODEL, { dualThinking, initialMemo: guard.memoText() });
+                const cleanJson = sanitizeHighBJsonText(retryText, dualThinking);
                 let cleanContent = content;
+                let cleanReasoning = reasoning;
+                let cleanMemo = "";
                 if (cleanJson !== retryText) {
                   try {
                     const obj = JSON.parse(cleanJson) as Record<string, unknown>;
                     const ch = Array.isArray(obj.choices) ? (obj.choices[0] as Record<string, unknown>) : null;
                     const msg = ch && ch.message && typeof ch.message === "object" ? (ch.message as Record<string, unknown>) : {};
                     if (typeof msg.content === "string") cleanContent = msg.content;
+                    if (typeof msg.reasoning_content === "string") cleanReasoning = msg.reasoning_content;
+                    else if (typeof msg.reasoning === "string") cleanReasoning = msg.reasoning;
+                    if (typeof msg.reasoning_memo === "string") cleanMemo = msg.reasoning_memo;
                   } catch {
                     /* そのまま */
                   }
                 }
                 const delta: Record<string, unknown> = { role: "assistant" };
-                if (reasoning) delta.reasoning_content = reasoning;
+                if (cleanReasoning) delta.reasoning_content = cleanReasoning;
+                if (cleanMemo) delta.reasoning_memo = cleanMemo;
                 if (cleanContent) delta.content = cleanContent;
                 send(
                   "data: " + JSON.stringify({ id: "qwenfree-highb-retry", object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: HIGHB_MODEL, choices: [{ index: 0, delta, finish_reason: null }] }) + "\n\n",
@@ -3682,7 +4098,7 @@ async function relayHighBCleaned(
     const text = await upstream.text().catch(() => "");
     if (!text) return new Response(text, { status: upstream.status, headers });
     if (retry) {
-      const info = inspectHighBJson(text);
+      const info = inspectHighBJson(text, dualThinking);
       /* 本文が空（思考だけで終了・length 打ち切り等）なら 1 回だけ low でリトライ */
       if (info && !info.hasContent) {
         let retryRes: Response | null = null;
@@ -3693,7 +4109,14 @@ async function relayHighBCleaned(
         }
         if (retryRes && retryRes.ok) {
           const retryText = await retryRes.text().catch(() => "");
-          if (retryText) return new Response(sanitizeHighBJsonText(retryText), { status: 200, headers });
+          if (retryText) {
+            let outText = sanitizeHighBJsonText(retryText, dualThinking);
+            if (dualThinking) {
+              const carried = extractJsonDualMemo(text);
+              if (carried) outText = ensureJsonDualMemo(outText, carried);
+            }
+            return new Response(outText, { status: 200, headers });
+          }
         } else if (retryRes) {
           try {
             await retryRes.body?.cancel();
@@ -3703,7 +4126,7 @@ async function relayHighBCleaned(
         }
       }
     }
-    return new Response(sanitizeHighBJsonText(text), { status: upstream.status, headers });
+    return new Response(sanitizeHighBJsonText(text, dualThinking), { status: upstream.status, headers });
   }
   return new Response(upstream.body, { status: upstream.status, headers });
 }
@@ -3728,8 +4151,21 @@ async function handleHighBChat(
   const key = geminiApiKey(env);
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const userText = lastUserText(messages);
+  /* デュアル思考（2枠）: highB-v1 は未指定なら有効。false で完全に従来どおり（1枠）。 */
+  const dualEnabled = typeof body.dual_thinking === "boolean" ? body.dual_thinking : true;
+  const dualMemo = dualEnabled ? extractDualMemo(body) : "";
   const layer = buildSpinDSLayer(userText, TURBO_GAME_RULES);
-  const prepared = injectLv30Layer(messages, layer.text);
+  if (dualEnabled) layer.text = layer.text + "\n\n" + buildDualThinkingLayer();
+  const cleanMessages = stripDualMessageFields(messages);
+  let prepared = injectLv30Layer(cleanMessages, layer.text);
+  if (dualEnabled && dualMemo) prepared = injectDualMemo(prepared, dualMemo);
+  /* dual_thinking / dual_memo と reasoning_memo フィールドは上流へ送らない（Groq 等は未知の項目を 400 で拒否する） */
+  const upstreamBody: Record<string, unknown> & { model: string; messages: unknown[] } = {
+    ...body,
+    messages: cleanMessages,
+  };
+  delete upstreamBody.dual_thinking;
+  delete upstreamBody.dual_memo;
   const wantsStream = body.stream === true;
   const accept = wantsStream ? "text/event-stream" : "application/json";
   const codeTask = layer.kind !== "daily";
@@ -3739,7 +4175,7 @@ async function handleHighBChat(
 
   /* 停止中（クールダウン）なら上流を叩かずにそのまま逃がす。キー未設定でも逃がせる。 */
   const primary = key ? highbRoute() : null;
-  const outcome = await runFailover(request, env, body, accept, primary, {
+  const outcome = await runFailover(request, env, upstreamBody, accept, primary, {
     messages: prepared,
     timeoutMs: LV30_HEADER_TIMEOUT_MS,
     reasoningEffort,
@@ -3760,6 +4196,7 @@ async function handleHighBChat(
     "X-QwenFree-HighB": "gemini:" + HIGHB_GEMINI_MODEL,
     "X-QwenFree-HighB-Shelf": layer.kind,
   };
+  if (dualEnabled) extra["X-QwenFree-Dual-Thinking"] = "1";
   /* 思考ループ・本文空のときの 1 回限定リトライ（同じ逃がし先のまま reasoning_effort を low に落とす） */
   const retryRoute = outcome.served;
   let retryAttempted = false;
@@ -3767,7 +4204,7 @@ async function handleHighBChat(
     if (retryAttempted || !retryRoute) return null;
     retryAttempted = true;
     try {
-      const attempt = await forwardChat(request, env, retryRoute, { ...body, reasoning_effort: "low" }, accept, {
+      const attempt = await forwardChat(request, env, retryRoute, { ...upstreamBody, reasoning_effort: "low" }, accept, {
         messages: prepared,
         timeoutMs: LV30_HEADER_TIMEOUT_MS,
         reasoningEffort: "low",
@@ -3787,7 +4224,7 @@ async function handleHighBChat(
       return null;
     }
   };
-  return await relayHighBCleaned(outcome.res, cors, servedHeaders(outcome, HIGHB_MODEL, extra), wantsStream, retryToLow);
+  return await relayHighBCleaned(outcome.res, cors, servedHeaders(outcome, HIGHB_MODEL, extra), wantsStream, retryToLow, { dualThinking: dualEnabled });
 }
 
 /**

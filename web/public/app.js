@@ -146,6 +146,8 @@
     /* v6.10: マルチ比較（オンで 2〜3モデルへ同時送信）と、その比較対象 */
     cmpOn: false,
     cmpModels: [],
+    /* v6.10: デュアル思考（highB-v1 の2枠UI＋中継再注入。デフォルト ON） */
+    dualThinking: true,
   };
 
   let S = Object.assign({}, defaults);
@@ -196,6 +198,8 @@
     .filter((m) => typeof m === "string" && m !== AUTO_MODEL && /^[A-Za-z0-9._:/@+-]{2,120}$/.test(m))
     .filter((m, i, a) => a.indexOf(m) === i)
     .slice(0, CMP_MAX);
+  /* v6.10: デュアル思考は未保存（旧版から更新）なら ON */
+  S.dualThinking = S.dualThinking !== false;
   if (isDefaultUrl()) S.favorites = S.favorites.filter((m) => !LEGACY_MODEL.test(m));
   if (!["", "openai", "custom"].includes(S.mediaProvider)) S.mediaProvider = "";
   for (const k of ["mediaImageUrl", "mediaVideoUrl"]) {
@@ -906,7 +910,11 @@
     }
     for (const m of t.messages) {
       if (m.role === "user") addUserBubble(m.content);
-      else addAssistantBubble(m.content);
+      else {
+        /* v6.10: デュアル思考の重要メモが保存された回答は、読み込み後も 2 枠で見直せる */
+        if (typeof m.reasoning_memo === "string" && m.reasoning_memo.trim()) addSavedThinkTile(m);
+        addAssistantBubble(m.content);
+      }
     }
     follow = true;
     scrollToBottom();
@@ -1801,9 +1809,18 @@
     },
   };
 
-  function createThinkTile(topic) {
+  /**
+   * 思考タイル。
+   * - 通常（1枠）: 従来どおり「思考の過程」だけを折りたたみ表示する。
+   * - デュアル思考（2枠）: 「思考メイン」と「重要メモ」を 2 枠で表示する。
+   *   opts.dual が true のときストリーミング中から 2 枠で出し、メモが空のまま完了したら 1 枠へ戻す。
+   * - opts.saved（履歴の再表示）: 保存済みの思考メインと重要メモを静的な 2 枠として描く。
+   */
+  function createThinkTile(topic, opts) {
+    const o = opts || {};
+    const saved = o.saved === true;
     const wrap = document.createElement("div");
-    wrap.className = "think live";
+    wrap.className = "think" + (saved ? " done" : " live") + (o.dual ? " dual" : "");
     wrap.innerHTML =
       '<div class="think-inner">' +
         '<div class="think-head">' +
@@ -1811,21 +1828,45 @@
           '<span class="icon-log" aria-label="参照している情報"></span>' +
           '<button type="button" class="chev" aria-label="思考の詳細を開閉" title="詳細" hidden>⇓</button>' +
         '</div>' +
-        '<div class="think-body"><div></div></div>' +
+        '<div class="think-body">' +
+          '<div class="think-slots" hidden>' +
+            '<section class="think-slot think-slot-main">' +
+              '<div class="think-slot-head">思考メイン</div>' +
+              '<div class="think-slot-body"><div class="think-main-md"></div></div>' +
+            '</section>' +
+            '<section class="think-slot think-slot-memo">' +
+              '<div class="think-slot-head">重要メモ</div>' +
+              '<div class="think-slot-body"><div class="think-memo-text"></div></div>' +
+            '</section>' +
+          '</div>' +
+          '<div class="think-single"><div></div></div>' +
+        '</div>' +
       '</div>';
-    appendToChat(wrap);
+    if (o.before && o.before.parentNode) o.before.parentNode.insertBefore(wrap, o.before);
+    else appendToChat(wrap);
     const label = wrap.querySelector(".think-label");
     const iconLog = wrap.querySelector(".icon-log");
     const chev = wrap.querySelector(".chev");
     const body = wrap.querySelector(".think-body");
-    const textEl = wrap.querySelector(".think-body > div");
+    const slotsEl = wrap.querySelector(".think-slots");
+    const singleEl = wrap.querySelector(".think-single");
+    const singleTextEl = wrap.querySelector(".think-single > div");
+    const mainMdEl = wrap.querySelector(".think-main-md");
+    const memoTextEl = wrap.querySelector(".think-memo-text");
     let thinkFollow = true;
     let phase = "think";
     let dots = 2;
     let timer = null;
-    let finished = false;
+    let finished = saved;
     let manual = false;
-    let raw = "";
+    let raw = saved ? String(o.main || "") : "";
+    let memoRaw = saved ? String(o.memo || "") : "";
+    let dualActive = !!o.dual;
+    const applyMode = () => {
+      slotsEl.hidden = !dualActive;
+      singleEl.hidden = dualActive;
+      wrap.classList.toggle("dual", dualActive);
+    };
     body.addEventListener("scroll", () => {
       thinkFollow = body.scrollHeight - body.scrollTop - body.clientHeight <= 24;
     });
@@ -1854,9 +1895,30 @@
     };
     chev.addEventListener("click", (e) => { e.stopPropagation(); toggle(); });
     wrap.querySelector(".think-head").addEventListener("click", toggle);
-    startDots();
+    const renderMain = (streaming) => {
+      const html = raw ? renderMarkdown(raw, streaming, { asCode: true }) : "";
+      if (dualActive) mainMdEl.innerHTML = html;
+      else singleTextEl.innerHTML = html;
+    };
+    const renderMemo = () => {
+      memoTextEl.textContent = memoRaw;
+    };
+    if (saved) {
+      chev.hidden = false;
+      dualActive = !!memoRaw.trim() || !!o.dual;
+      applyMode();
+      renderMain(false);
+      renderMemo();
+      label.textContent = dualActive
+        ? (o.seconds ? "思考の過程（2枠・" + o.seconds + "秒）" : "思考の過程（2枠）")
+        : (o.seconds ? "思考の過程（" + o.seconds + "秒）" : "思考の過程");
+    } else {
+      applyMode();
+      startDots();
+    }
     const seenIcons = new Set();
     return {
+      el: wrap,
       addIcon(kind, title) {
         const def = CONTEXT_ICONS[kind];
         if (!def) return;
@@ -1880,7 +1942,18 @@
         if (finished) return;
         raw += chunk;
         chev.hidden = false;
-        textEl.innerHTML = renderMarkdown(raw, true, { asCode: true });
+        renderMain(true);
+        if (thinkFollow) body.scrollTop = body.scrollHeight;
+      },
+      appendMemo(chunk) {
+        if (finished || !chunk) return;
+        memoRaw += chunk;
+        chev.hidden = false;
+        if (memoRaw.trim() && !dualActive) {
+          dualActive = true;
+          applyMode();
+        }
+        renderMemo();
         if (thinkFollow) body.scrollTop = body.scrollHeight;
       },
       finish(seconds, stopped) {
@@ -1888,16 +1961,37 @@
         stopDots();
         wrap.classList.remove("live");
         wrap.classList.add("done");
-        if (raw) textEl.innerHTML = renderMarkdown(raw, false, { asCode: true });
+        /* メモが空のままなら従来の 1 枠表示に戻す（メモがあるときだけ 2 枠） */
+        if (!memoRaw.trim()) dualActive = false;
+        applyMode();
+        renderMain(false);
+        if (dualActive) renderMemo();
         label.textContent = stopped
           ? "停止しました"
-          : raw
-            ? "思考の過程（" + seconds + "秒）"
-            : topic + " 完了（" + seconds + "秒）";
+          : dualActive
+            ? "思考の過程（2枠・" + seconds + "秒）"
+            : raw
+              ? "思考の過程（" + seconds + "秒）"
+              : topic + " 完了（" + seconds + "秒）";
         if (!manual) wrap.classList.remove("open");
       },
       remove() { stopDots(); wrap.remove(); },
     };
+  }
+
+  /** 保存された assistant メッセージの思考（2枠）を履歴に再表示する */
+  function addSavedThinkTile(m, beforeEl) {
+    const main = typeof m.reasoning_content === "string" ? m.reasoning_content : "";
+    const memo = typeof m.reasoning_memo === "string" ? m.reasoning_memo : "";
+    if (!memo.trim() && !main.trim()) return null;
+    return createThinkTile("", {
+      saved: true,
+      dual: !!memo.trim(),
+      main,
+      memo,
+      seconds: Number(m.reasoning_secs) || 0,
+      before: beforeEl || null,
+    });
   }
 
   /* ---------------------------------------------------------------- API */
@@ -2326,6 +2420,19 @@
     }
   }
 
+  /** 直近の assistant に保存された重要メモ（最新のもの、600字以内）を中継の再注入用に返す */
+  function latestDualMemo() {
+    const t = currentThread();
+    if (!t || !Array.isArray(t.messages)) return "";
+    for (let i = t.messages.length - 1; i >= 0; i -= 1) {
+      const m = t.messages[i];
+      if (!m || m.role !== "assistant") continue;
+      const memo = typeof m.reasoning_memo === "string" ? m.reasoning_memo.trim() : "";
+      if (memo) return memo.slice(0, 600);
+    }
+    return "";
+  }
+
   async function streamChatRaw(opts) {
     if (!baseUrl()) throw new ApiError("接続先URLが未設定です（設定 → 接続先URL）", 0);
     const { messages, think, onThink, onContent, signal, disableThinking } = opts;
@@ -2376,6 +2483,14 @@
          none は Gemini が受け付けないため low に寄せる。 */
       if (isHighBModel(modelId)) {
         body.reasoning_effort = { none: "low", low: "low", mid: "medium", high: "high" }[S.thinkLevel] || "low";
+        /* v6.10: デュアル思考（2枠）のオン/オフと、前ターンの重要メモ（600字以内）を送る。
+           オフ時は dual_thinking: false だけを送り、層も再注入も行わせない（従来どおりの1枠）。 */
+        const dualOn = S.dualThinking !== false && !disableThinking;
+        body.dual_thinking = dualOn;
+        if (dualOn) {
+          const memo = typeof opts.dualMemo === "string" ? opts.dualMemo : latestDualMemo();
+          if (memo) body.dual_memo = memo.slice(0, 600);
+        }
       }
       res = await fetch(openaiBase() + "/chat/completions", {
         method: "POST",
@@ -2423,8 +2538,9 @@
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
-    const emit = (thinkChunk, contentChunk) => {
+    const emit = (thinkChunk, contentChunk, memoChunk) => {
       if (thinkChunk && think && onThink) onThink(thinkChunk);
+      if (memoChunk && think && opts.onMemo) opts.onMemo(memoChunk);
       if (contentChunk && onContent) onContent(contentChunk);
     };
     const handleLine = (line) => {
@@ -2440,13 +2556,13 @@
         const delta = ((d.choices || [])[0] || {}).delta || {};
         let content = delta.content || "";
         if (Array.isArray(content)) content = content.map((p) => (p && p.text) || "").join("");
-        emit(delta.reasoning_content || delta.reasoning || "", content);
+        emit(delta.reasoning_content || delta.reasoning || "", content, delta.reasoning_memo || "");
       } else {
         let d;
         try { d = JSON.parse(line); } catch (e) { return; }
         if (d.error) throw new Error(typeof d.error === "string" ? d.error : "上流エラー");
         const m = d.message || {};
-        emit(m.thinking || "", m.content || "");
+        emit(m.thinking || "", m.content || "", m.reasoning_memo || "");
       }
     };
     while (true) {
@@ -4339,7 +4455,9 @@
       if (S.cmpOn && !roomMode) {
         addNoticeBubble("比較するモデルが " + cmpModels.length + " つしか選ばれていません。コンポーザーの「比較」から2〜3モデルを選んでください（今回は選択中のモデルで答えます）。");
       }
-      tile = createThinkTile(topicFrom(text || (atts[0] && atts[0].name) || "添付"));
+      /* v6.10: highB-v1 でデュアル思考が ON のときは、生成中から 2 枠（思考メイン＋重要メモ）で表示する */
+      const dualTile = isHighBModel(modelList[0] || primaryModel) && S.dualThinking !== false;
+      tile = createThinkTile(topicFrom(text || (atts[0] && atts[0].name) || "添付"), { dual: dualTile });
       tile.addIcon("model", autoModel ? "自動 · " + primaryModel : modelLabel(primaryModel));
       if (searchBlock) tile.addIcon("search", "検索: " + searchQuery);
       if (weatherHit) tile.addIcon("weather", "天気" + (wPlace ? ": " + wPlace : ""));
@@ -4471,10 +4589,21 @@
     }
 
     let thinkText = "";
+    let memoText = "";
     let contentText = "";
     let rawContent = "";
     let bubble = null;
     let servedMeta = null;
+    /** 会話履歴に保存する assistant メッセージ（重要メモがあるときは 2 枠の再表示用に思考も保存） */
+    const buildAssistantRecord = (secs) => {
+      const rec = { role: "assistant", content: contentText, at: Date.now() };
+      if (memoText.trim()) {
+        rec.reasoning_memo = memoText.slice(0, 2000);
+        rec.reasoning_content = thinkText.slice(0, 4000);
+        rec.reasoning_secs = secs;
+      }
+      return rec;
+    };
     const stopHeartbeat = () => {
       if (presenceHeartbeat) { clearInterval(presenceHeartbeat); presenceHeartbeat = null; }
     };
@@ -4511,6 +4640,10 @@
                 broadcastGeneration(myGenState.status, myGenState.thinking, myGenState.text);
               }
             },
+            onMemo: (m) => {
+              memoText += m;
+              tile.appendMemo(m);
+            },
             onContent: (c) => {
               rawContent += c;
               tile.setPhase("create");
@@ -4543,7 +4676,8 @@
           if (aborted || !retriable || !untouched || attempt === modelList.length - 1) throw inner;
         }
       }
-      tile.finish(Math.max(1, Math.round((Date.now() - t0) / 1000)), false);
+      const secs = Math.max(1, Math.round((Date.now() - t0) / 1000));
+      tile.finish(secs, false);
       stopHeartbeat();
       if (roomMode) {
         myGenerating = false;
@@ -4556,7 +4690,7 @@
           ? "（回答の本文が空でした。思考だけでトークンを使い切った可能性があります。もう一度送るか、別のモデルを試してください）"
           : "（回答が空でした）");
       } else {
-        thread.messages.push({ role: "assistant", content: contentText, at: Date.now() });
+        thread.messages.push(buildAssistantRecord(secs));
         if (thread.messages.length > MAX_THREAD_MESSAGES) {
           thread.messages = thread.messages.slice(-MAX_THREAD_MESSAGES);
         }
@@ -4602,7 +4736,7 @@
       }
       if (aborted) {
         if (contentText) {
-          thread.messages.push({ role: "assistant", content: contentText, at: Date.now() });
+          thread.messages.push(buildAssistantRecord(Math.max(1, Math.round((Date.now() - t0) / 1000))));
           thread.updatedAt = Date.now();
           saveThreads();
           renderThreadList();
@@ -6627,6 +6761,22 @@
         : "モデル: " + (S.model || "未選択"));
     $("op-thinklevel").classList.toggle("on", S.thinkLevel !== "none");
     $("op-thinklevel-state").textContent = thinkLevelLabel();
+    /* v6.10: デュアル思考トグルは highB-v1 選択時だけ出す（既定 ON） */
+    const dualBtn = $("op-dual");
+    if (dualBtn) {
+      const highB = isHighBModel(S.model);
+      const dualOn = S.dualThinking !== false;
+      dualBtn.hidden = !highB;
+      dualBtn.classList.toggle("on", highB && dualOn);
+      dualBtn.setAttribute("aria-pressed", highB && dualOn ? "true" : "false");
+      $("op-dual-state").textContent = dualOn ? "ON" : "OFF";
+      dualBtn.setAttribute("aria-label", "デュアル思考: " + (dualOn ? "オン" : "オフ"));
+      dualBtn.title = highB
+        ? (dualOn
+          ? "デュアル思考オン（思考メイン＋重要メモの2枠。前ターンの重要メモを引き継ぎます）"
+          : "デュアル思考オフ（従来の1枠の思考）")
+        : "デュアル思考は highB-v1 のとき使えます";
+    }
     for (const b of $("op-think-choices").children) {
       b.classList.toggle("on", b.dataset.level === S.thinkLevel);
     }
@@ -6856,7 +7006,7 @@
     }
     const note = document.createElement("div");
     note.className = "op-note";
-    note.textContent = "「proto-type」を付けたモデルは、スキル（/game-forge など）を使えます。highB-v1 は中継が Gemini Helium ベースに図書館 v2（日常会話・UI・開発・ゲームの棚）＋チャンク思考＋最小骨格 Few-shot を自動で適用します。Lv30 は図書館 v2 を、Lv50 はそれにチャンク思考（思考内の短縮ラベル）を、Lv50+α はさらに思考内コードの複写・連結（[[S1]]…[[/S1]] → [[1]] 展開）を自動で適用します。OpenRouter の無料モデルは「openrouter/」で始まり、同じモデルは 1 つにまとめて別プロバイダへ自動で逃がします。";
+    note.textContent = "「proto-type」を付けたモデルは、スキル（/game-forge など）を使えます。highB-v1 は中継が Gemini Helium ベースに図書館 v2（日常会話・UI・開発・ゲームの棚）＋チャンク思考＋最小骨格 Few-shot を自動で適用します。highB-v1 のデュアル思考（2枠：思考メイン＋重要メモ）は既定でオンで、コンポーザーの「デュアル」ボタンで切り替えます。Lv30 は図書館 v2 を、Lv50 はそれにチャンク思考（思考内の短縮ラベル）を、Lv50+α はさらに思考内コードの複写・連結（[[S1]]…[[/S1]] → [[1]] 展開）を自動で適用します。OpenRouter の無料モデルは「openrouter/」で始まり、同じモデルは 1 つにまとめて別プロバイダへ自動で逃がします。";
     /* v6.10: 会社ごとの一覧が先に見えるよう、説明の注記は一覧の後ろに置く */
     panel.appendChild(box);
     panel.appendChild(note);
@@ -7059,6 +7209,18 @@
     const sum = document.createElement("summary");
     sum.textContent = "思考を見る";
     const thinkBody = document.createElement("div");
+    const thinkMain = document.createElement("div");
+    thinkMain.className = "cmp-think-main";
+    const memoHead = document.createElement("div");
+    memoHead.className = "cmp-think-memo-head";
+    memoHead.textContent = "重要メモ";
+    memoHead.hidden = true;
+    const thinkMemo = document.createElement("div");
+    thinkMemo.className = "cmp-think-memo";
+    thinkMemo.hidden = true;
+    thinkBody.appendChild(thinkMain);
+    thinkBody.appendChild(memoHead);
+    thinkBody.appendChild(thinkMemo);
     think.appendChild(sum);
     think.appendChild(thinkBody);
     el.appendChild(think);
@@ -7091,7 +7253,7 @@
     el.appendChild(foot);
     grid.appendChild(el);
 
-    return { el, model, name, time, think, thinkBody, body, adopt, copy, retry, raw: "", thinkRaw: "", text: "", done: false };
+    return { el, model, name, time, think, thinkBody, thinkMain, memoHead, thinkMemo, body, adopt, copy, retry, raw: "", thinkRaw: "", memoRaw: "", text: "", done: false };
   }
 
   /** 1枚のカードへストリームで書き込む（完了で採用を有効化、失敗は案内と再試行） */
@@ -7106,6 +7268,7 @@
     const t0 = Date.now();
     card.raw = "";
     card.thinkRaw = "";
+    card.memoRaw = "";
     card.text = "";
     card.done = false;
     card.el.classList.remove("err");
@@ -7114,7 +7277,10 @@
     card.retry.hidden = true;
     card.think.hidden = true;
     card.think.open = false;
-    card.thinkBody.textContent = "";
+    card.thinkMain.textContent = "";
+    card.memoHead.hidden = true;
+    card.thinkMemo.hidden = true;
+    card.thinkMemo.textContent = "";
     card.body.innerHTML = '<div class="generating-placeholder">考えています…</div>';
     card.time.textContent = "0.0秒";
     const tick = setInterval(() => {
@@ -7131,8 +7297,15 @@
         onThink: (t) => {
           card.thinkRaw += t;
           card.think.hidden = false;
-          card.thinkBody.textContent = card.thinkRaw.slice(-2000);
+          card.thinkMain.textContent = card.thinkRaw.slice(-2000);
           card.time.textContent = ((Date.now() - t0) / 1000).toFixed(1) + "秒 · 思考中";
+        },
+        onMemo: (m) => {
+          card.memoRaw += m;
+          card.think.hidden = false;
+          card.memoHead.hidden = false;
+          card.thinkMemo.hidden = false;
+          card.thinkMemo.textContent = card.memoRaw;
         },
         onContent: (c) => {
           card.raw += c;
@@ -7192,9 +7365,17 @@
     note.className = "adopt-note";
     note.textContent = "採用: " + modelDisplayName(card.model);
     row.appendChild(note);
+
+    const rec = { role: "assistant", content: text, at: Date.now() };
+    if (card.memoRaw && card.memoRaw.trim()) {
+      rec.reasoning_memo = card.memoRaw.slice(0, 2000);
+      rec.reasoning_content = String(card.thinkRaw || "").slice(0, 4000);
+    }
+    /* 採用した回答が 2 枠の重要メモを持つときは、採用後の表示でも 2 枠を出す */
+    if (rec.reasoning_memo) addSavedThinkTile(rec, wrap);
     wrap.replaceWith(row);
 
-    thread.messages.push({ role: "assistant", content: text, at: Date.now() });
+    thread.messages.push(rec);
     if (thread.messages.length > MAX_THREAD_MESSAGES) {
       thread.messages = thread.messages.slice(-MAX_THREAD_MESSAGES);
     }
@@ -7712,6 +7893,13 @@
     const wasOpen = panel.classList.contains("open");
     closeOpPanels("op-think-panel");
     panel.classList.toggle("open", !wasOpen);
+  });
+  /* v6.10: デュアル思考（2枠）のオン/オフ。highB-v1 のときだけ表示される */
+  $("op-dual").addEventListener("click", () => {
+    S.dualThinking = !(S.dualThinking !== false);
+    saveSettings();
+    syncOps();
+    inputEl.focus();
   });
   $("voice-btn").addEventListener("click", () => {
     const panel = $("op-voice-panel");
