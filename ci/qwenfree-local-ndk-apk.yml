@@ -1,0 +1,287 @@
+name: QwenFree Local NDK APK
+
+# QwenFree ~Local 完全 Termux レス化（llama.cpp を Android arm64-v8a 用に NDK ビルドして APK に内蔵）の
+# 手動ビルドワークフロー。
+#
+# 置き場所: Natlium/qwenfree の .github/workflows/qwenfree-local-ndk-apk.yml
+# 実行方法: GitHub の Actions タブ →「QwenFree Local NDK APK」→ Run workflow
+#
+# ソースの場所:
+#   1) main ブランチ内の local-ndk/（または qwenfree-local/ / local/）に qwenfree-local 一式がある場合 → それを使用
+#   2) 無ければブランチ local-ndk を浅く追加チェックアウトして使用
+#   （どちらも無ければ分かりやすいエラーで停止）
+#
+# 固定 llmapi: llama.cpp b13638 = commit cbe12fcefd4a7380bc3fafce8b91f6309e0f79f4
+#   qwenfree_llama_jni.cpp は b13638 の拡張バッチ API（llama_batch_ext_* / llama_process）に合わせている。
+
+on:
+  workflow_dispatch:
+    inputs:
+      llama_cpp_ref:
+        description: "llama.cpp のタグまたは commit（既定: b13638 / 変更は自己責任）"
+        required: false
+        default: "b13638"
+      create_release:
+        description: "ビルド成功後に Release local-ndk-v* を作成する"
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: "Release タグ（空なら local-ndk-YYYYMMDD-HHMMSS。local-ndk- で始まる必要あり）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: qwenfree-local-ndk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  LLAMA_CPP_DEFAULT_REF: "b13638"
+  LLAMA_CPP_EXPECTED_COMMIT: "cbe12fcefd4a7380bc3fafce8b91f6309e0f79f4"
+  NDK_VERSION: "27.2.12479018"
+  CMAKE_VERSION: "3.22.1"
+  BUILD_TOOLS_VERSION: "35.0.0"
+  PLATFORM_VERSION: "android-35"
+
+jobs:
+  build-ndk-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (workflow + optional source)
+        uses: actions/checkout@v4
+
+      - name: Detect bundled qwenfree-local source
+        id: src
+        shell: bash
+        run: |
+          set -eu
+          SRC=""
+          for c in local-ndk qwenfree-local local; do
+            if [ -f "$c/android/build.sh" ] && [ -f "$c/android/native/CMakeLists.txt" ]; then
+              SRC="$c"
+              break
+            fi
+          done
+          if [ -n "$SRC" ]; then
+            echo "need_branch=false" >> "$GITHUB_OUTPUT"
+            echo "dir=$SRC" >> "$GITHUB_OUTPUT"
+            echo "main ブランチ内の $SRC/ をソースとして使います"
+          else
+            echo "need_branch=true" >> "$GITHUB_OUTPUT"
+            echo "main 内にソースが無いため local-ndk ブランチを試します"
+          fi
+
+      - name: Checkout local-ndk branch (fallback source)
+        if: steps.src.outputs.need_branch == 'true'
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: local-ndk
+          path: local-ndk-src
+
+      - name: Resolve qwenfree-local source directory
+        shell: bash
+        run: |
+          set -eu
+          if [ "${{ steps.src.outputs.need_branch }}" = "true" ]; then
+            SRC="$GITHUB_WORKSPACE/local-ndk-src"
+          else
+            SRC="$GITHUB_WORKSPACE/${{ steps.src.outputs.dir }}"
+          fi
+          if [ ! -f "$SRC/android/build.sh" ] || [ ! -f "$SRC/android/native/CMakeLists.txt" ]; then
+            echo "::error::qwenfree-local のソースが見つかりません。main の local-ndk/（または qwenfree-local/）に qwenfree-local 一式を置くか、local-ndk ブランチを作成してください。"
+            exit 1
+          fi
+          echo "LOCAL_SRC=$SRC" >> "$GITHUB_ENV"
+          echo "LOCAL_SRC=$SRC"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK / NDK / CMake
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platforms;android-35 build-tools;35.0.0 ndk;27.2.12479018 cmake;3.22.1"
+
+      - name: Verify Android SDK / NDK / CMake / Ninja
+        shell: bash
+        run: |
+          set -eu
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          if [ ! -d "$SDK_ROOT/ndk/${NDK_VERSION}" ] || [ ! -f "$SDK_ROOT/cmake/${CMAKE_VERSION}/bin/cmake" ] || [ ! -d "$SDK_ROOT/platforms/${PLATFORM_VERSION}" ] || [ ! -d "$SDK_ROOT/build-tools/${BUILD_TOOLS_VERSION}" ]; then
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+            sdkmanager "platforms;${PLATFORM_VERSION}" "build-tools;${BUILD_TOOLS_VERSION}" "ndk;${NDK_VERSION}" "cmake;${CMAKE_VERSION}"
+          fi
+          test -f "$SDK_ROOT/platforms/${PLATFORM_VERSION}/android.jar"
+          test -x "$SDK_ROOT/build-tools/${BUILD_TOOLS_VERSION}/aapt2"
+          test -f "$SDK_ROOT/ndk/${NDK_VERSION}/build/cmake/android.toolchain.cmake"
+          NDK_PATH="$SDK_ROOT/ndk/${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_PATH" >> "$GITHUB_ENV"
+          echo "$SDK_ROOT/cmake/${CMAKE_VERSION}/bin" >> "$GITHUB_PATH"
+          "$SDK_ROOT/cmake/${CMAKE_VERSION}/bin/cmake" --version
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y ninja-build
+          fi
+          ninja --version
+          echo "NDK=$NDK_PATH"
+
+      - name: Run qwenfree-local unit tests
+        shell: bash
+        run: |
+          set -eu
+          cd "$LOCAL_SRC"
+          if command -v node >/dev/null 2>&1; then
+            node --test tests/local.test.mjs
+          else
+            echo "node が見つからないためユニットテストはスキップします"
+          fi
+
+      - name: Clone llama.cpp (pinned b13638)
+        shell: bash
+        env:
+          LLAMA_REF_INPUT: ${{ inputs.llama_cpp_ref }}
+        run: |
+          set -eu
+          REF="${LLAMA_REF_INPUT:-$LLAMA_CPP_DEFAULT_REF}"
+          case "$REF" in
+            *..*|"") echo "::error::llama_cpp_ref が不正です: $REF"; exit 1 ;;
+          esac
+          if ! printf '%s' "$REF" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+            echo "::error::llama_cpp_ref に使えない文字が含まれています"; exit 1
+          fi
+          git clone --depth 1 --branch "$REF" https://github.com/ggml-org/llama.cpp.git "$RUNNER_TEMP/llama.cpp"
+          SHA="$(git -C "$RUNNER_TEMP/llama.cpp" rev-parse HEAD)"
+          echo "llama.cpp ref=$REF commit=$SHA"
+          if [ "$REF" = "$LLAMA_CPP_DEFAULT_REF" ] && [ "$SHA" != "$LLAMA_CPP_EXPECTED_COMMIT" ]; then
+            echo "::error::llama.cpp $LLAMA_CPP_DEFAULT_REF の commit が想定 ($LLAMA_CPP_EXPECTED_COMMIT) と一致しません: $SHA"
+            exit 1
+          fi
+          echo "LLAMA_CPP_REF_USED=$REF" >> "$GITHUB_ENV"
+          echo "LLAMA_CPP_COMMIT_USED=$SHA" >> "$GITHUB_ENV"
+
+      - name: Build libqwenfree_llama.so (arm64-v8a)
+        shell: bash
+        run: |
+          set -eu
+          cmake -S "$LOCAL_SRC/android/native" -B "$RUNNER_TEMP/native-build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" \
+            -DCMAKE_C_FLAGS_RELEASE="-O3 -DNDEBUG" \
+            -DLLAMA_CPP_DIR="$RUNNER_TEMP/llama.cpp"
+          cmake --build "$RUNNER_TEMP/native-build" --target qwenfree_llama -j"$(nproc)"
+          SO="$RUNNER_TEMP/native-build/native-lib/libqwenfree_llama.so"
+          test -f "$SO"
+          ls -lh "$SO"
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$READELF" -h "$SO" | grep -E "Class:|Machine:"
+          "$READELF" -h "$SO" | grep -q "AArch64"
+          if "$READELF" -d "$SO" | grep -q "libc++_shared"; then
+            echo "::error::libqwenfree_llama.so が libc++_shared.so に依存しています（ANDROID_STL=c++_static にしてください）"
+            exit 1
+          fi
+          echo "--- NEEDED ---"
+          "$READELF" -d "$SO" | grep NEEDED || true
+          # JNI エントリがエクスポートされていること
+          SYMS="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          "$SYMS" -D --defined-only "$SO" | grep -q "Java_jp_ashisu_qwenfreelocal_LlamaNativeBridge_nativeGenerate"
+          "$SYMS" -D --defined-only "$SO" | grep -q "Java_jp_ashisu_qwenfreelocal_LlamaNativeBridge_nativeLoadModel"
+          echo "NATIVE_SO=$SO" >> "$GITHUB_ENV"
+
+      - name: Prepare signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+        run: |
+          set -eu
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASS:-}" ]; then
+            if printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/qwenfree-local.keystore" 2>/dev/null; then
+              echo "リポジトリのシークレットのキーストアで署名します"
+              echo "KEYSTORE=$RUNNER_TEMP/qwenfree-local.keystore" >> "$GITHUB_ENV"
+              echo "KEYSTORE_PASS=$ANDROID_KEYSTORE_PASS" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "::warning::ANDROID_KEYSTORE_BASE64 を復号できませんでした。ビルド用キーストアを新規作成します（既存アプリへは上書きインストール不可）"
+          else
+            echo "シークレット未設定のため、ビルド用のキーストアを新規作成します（既存アプリへは上書きインストール不可）"
+          fi
+          keytool -genkeypair -v \
+            -keystore "$RUNNER_TEMP/qwenfree-local-build.keystore" \
+            -storetype PKCS12 -alias qwenfree -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass qwenfree-local-build -keypass qwenfree-local-build \
+            -dname "CN=QwenFree Local Build, OU=Android, O=QwenFree, L=Tokyo, C=JP"
+          echo "KEYSTORE=$RUNNER_TEMP/qwenfree-local-build.keystore" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASS=qwenfree-local-build" >> "$GITHUB_ENV"
+
+      - name: Build APK with bundled libqwenfree_llama.so
+        shell: bash
+        run: |
+          set -eu
+          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}"
+          export NATIVE_LIB="$NATIVE_SO"
+          bash "$LOCAL_SRC/android/build.sh"
+          APK="$LOCAL_SRC/android/QwenFree.apk"
+          test -f "$APK"
+          echo "APK=$APK" >> "$GITHUB_ENV"
+          BT="$ANDROID_SDK_ROOT/build-tools/${BUILD_TOOLS_VERSION}"
+          echo "--- APK native lib ---"
+          unzip -l "$APK" | grep "lib/arm64-v8a/libqwenfree_llama.so"
+          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/zipalign" -c -P 16 4 "$APK"
+          "$BT/aapt2" dump badging "$APK" | head -12
+          ls -lh "$APK"
+
+      - name: Stage APK for artifact / release
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/QwenFree-Local.apk"
+          ls -lh "$GITHUB_WORKSPACE/dist/QwenFree-Local.apk"
+          sha256sum "$GITHUB_WORKSPACE/dist/QwenFree-Local.apk" | tee "$GITHUB_WORKSPACE/dist/QwenFree-Local.apk.sha256"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QwenFree-Local-ndk-apk
+          path: |
+            dist/QwenFree-Local.apk
+            dist/QwenFree-Local.apk.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create optional Release (local-ndk-*)
+        if: ${{ inputs.create_release }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          set -eu
+          TAG="${RELEASE_TAG_INPUT:-local-ndk-$(date -u +%Y%m%d-%H%M%S)}"
+          if ! printf '%s' "$TAG" | grep -Eq '^local-ndk-[A-Za-z0-9._-]+$'; then
+            echo "::error::release_tag は local-ndk- で始まる英数字・. _ - のみにしてください: $TAG"
+            exit 1
+          fi
+          gh release create "$TAG" \
+            "$GITHUB_WORKSPACE/dist/QwenFree-Local.apk" \
+            "$GITHUB_WORKSPACE/dist/QwenFree-Local.apk.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "QwenFree ~Local NDK ($TAG)" \
+            --notes "QwenFree ~Local の完全 Termux レス版（llama.cpp ${LLAMA_CPP_REF_USED} / ${LLAMA_CPP_COMMIT_USED} を arm64-v8a で内蔵、NDK ${NDK_VERSION}）。署名が異なる場合は旧版をアンインストールしてから入れてください。" \
+            --latest=false

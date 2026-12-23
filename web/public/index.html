@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="color-scheme" content="dark" />
+<meta name="description" content="QwenFree ~Local — 外部の llama-server（127.0.0.1:8080）につないで使うローカル LLM クライアント。AI図書館・デュアル思考・無検閲モデル導入ガイドを内蔵。" />
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2032%2032%27%3E%3Crect%20width%3D%2732%27%20height%3D%2732%27%20rx%3D%272%27%20fill%3D%27%23000000%27%2F%3E%3Ccircle%20cx%3D%2716%27%20cy%3D%2716%27%20r%3D%277%27%20fill%3D%27none%27%20stroke%3D%27%2393a5e8%27%20stroke-width%3D%272.5%27%2F%3E%3C%2Fsvg%3E" />
+<link rel="stylesheet" href="/style.css" />
+<title>QwenFree ~Local</title>
+</head>
+<body>
+<div class="app" id="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">Qwen<span class="free">Free</span> <span class="local-tag">~Local</span></span>
+    </div>
+    <div class="status" id="status" role="status">
+      <span class="dot" aria-hidden="true"></span><span id="status-text">未接続</span>
+    </div>
+    <nav class="top-actions" aria-label="操作">
+      <button type="button" class="icon-btn icon" id="history-btn" aria-label="会話履歴" title="会話履歴">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10" /></svg>
+      </button>
+      <button type="button" class="icon-btn icon" id="new-btn" aria-label="新しい会話" title="新しい会話">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14" /></svg>
+      </button>
+      <button type="button" class="icon-btn icon" id="clear-btn" aria-label="消去" title="会話を消去">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16" /><path d="M10 11v6M14 11v6" /><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" /><path d="M9 7V4h6v3" /></svg>
+      </button>
+      <button type="button" class="icon-btn icon" id="room-btn" aria-label="部屋" title="マルチユーザーチャット（部屋）" hidden>
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="7.5" r="3.2" /><path d="M3.5 19v-1.4a4.5 4.5 0 0 1 4.5-4.5h2a4.5 4.5 0 0 1 4.5 4.5V19" /><path d="M16.5 11.4a2.9 2.9 0 1 0-1.2-5.5" /><path d="M20.5 19v-1.2a3.8 3.8 0 0 0-2.7-3.6" /></svg>
+        <span class="icon-badge" id="room-btn-label" hidden></span>
+      </button>
+      <button type="button" class="icon-btn icon" id="settings-btn" aria-label="設定" title="設定">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.1" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H2.8a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34H9.1a1.7 1.7 0 0 0 1.03-1.56V2.8a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V9.1a1.7 1.7 0 0 0 1.56 1.03h.09a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.56 1.03z" /></svg>
+      </button>
+    </nav>
+  </header>
+
+  <div class="room-notice" id="room-notice" hidden></div>
+  <div class="timer-bar" id="timer-bar" hidden aria-label="タイマー">
+    <div class="timer-rows" id="timer-rows"></div>
+  </div>
+  <div class="pair-banner" id="pair-banner" hidden>
+    <span class="pair-banner-text">設定を引き継げます。Web で発行したペアリングコードを入れてください。</span>
+    <span class="pair-banner-actions">
+      <button type="button" class="btn small" id="pair-banner-open">コードを入力</button>
+      <button type="button" class="btn small" id="pair-banner-close">閉じる</button>
+    </span>
+  </div>
+
+  <main class="chat" id="chat">
+    <section class="hero" id="hero">
+      <div class="greeting greeting-loading" id="greeting" lang="ja" aria-live="polite">起動中…</div>
+    </section>
+  </main>
+
+  <div class="typing" id="typing-indicator" hidden></div>
+  <section class="room-game" id="room-game-panel" aria-label="ルームゲーム" hidden>
+    <div class="rg-head">
+      <span class="rg-title" id="rg-title">ルームゲーム</span>
+      <span class="rg-meta" id="rg-meta"></span>
+      <span class="rg-actions">
+        <button type="button" class="btn small" id="rg-expand">全画面</button>
+        <button type="button" class="btn small" id="rg-end">終了</button>
+        <button type="button" class="btn small" id="rg-close">閉じる</button>
+      </span>
+    </div>
+    <iframe id="room-game-frame" class="rg-frame" src="about:blank" sandbox="allow-scripts" title="ルームゲーム"></iframe>
+  </section>
+  <div class="game-share-banner" id="room-game-share" hidden>
+    <span class="game-share-text" id="room-game-share-text"></span>
+    <span class="game-share-actions">
+      <button type="button" class="btn small" id="room-game-share-open">開く</button>
+      <button type="button" class="btn small" id="room-game-share-close">閉じる</button>
+    </span>
+  </div>
+  <div class="room-game-bar" id="room-game-bar" hidden>
+    <button type="button" class="btn" id="room-game-reopen">
+      <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 8h9a4.5 4.5 0 0 1 4.4 3.6l.7 4a3 3 0 0 1-5.2 2.5L14.6 16H9.4l-1.8 2.1a3 3 0 0 1-5.2-2.5l.7-4A4.5 4.5 0 0 1 7.5 8z" /><path d="M8.6 12.6h2.2M9.7 11.5v2.2" /></svg><span id="room-game-reopen-label">ゲームを開く</span>
+    </button>
+  </div>
+  <div class="room-bar" id="room-bar" hidden>
+    <button type="button" class="btn" id="send-user-only">USERのみ</button>
+    <button type="button" class="btn primary" id="send-to-ai">AIに送信</button>
+  </div>
+
+  <div class="composer-mist" id="composer-mist" aria-hidden="true"></div>
+  <div class="gen-dock" id="gen-dock" hidden>
+    <button type="button" class="dock-head" id="gen-dock-toggle" aria-expanded="false" aria-controls="gen-dock-body">
+      <span class="dock-dot" aria-hidden="true"></span>
+      <span class="dock-label rainbow-text" id="gen-dock-label">AIが生成中</span>
+      <svg class="dock-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+    </button>
+    <div class="dock-body" id="gen-dock-body"><div class="dock-text" id="gen-dock-text"></div></div>
+  </div>
+
+  <div class="composer" id="composer">
+    <div class="composer-box">
+      <div class="attach-preview" id="attach-preview"></div>
+      <div class="op-panel" id="op-model-panel"></div>
+      <div class="op-panel" id="op-skill-panel"></div>
+      <div class="op-panel" id="op-cmp-panel"></div>
+      <div class="op-panel" id="op-think-panel">
+        <div class="op-choices" id="op-think-choices"></div>
+      </div>
+      <div class="op-panel" id="op-voice-panel"></div>
+      <label class="sr-only" for="input">メッセージ</label>
+      <textarea id="input" rows="1" placeholder="メッセージを入力（Shift + Enter で改行）" autocomplete="off"></textarea>
+      <div class="composer-bar">
+        <button type="button" class="op-btn square" id="attach-btn" aria-label="添付" title="画像・動画・ファイルを添付">+</button>
+        <button type="button" class="op-btn model-tile" id="op-model" aria-label="モデル" title="モデル"><span class="op-state" id="op-model-state">自動</span></button>
+        <button type="button" class="op-btn cmp-toggle" id="op-cmp" aria-label="マルチ比較" aria-pressed="false" title="マルチ比較（2〜3モデルに同時に聞いて見比べる）">
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5v16.5" /><path d="M8.5 20h7" /><path d="M4 7h16" /><path d="M4 7l-2.2 4.6a2.6 2.6 0 0 0 4.4 0L4 7z" /><path d="M20 7l-2.2 4.6a2.6 2.6 0 0 0 4.4 0L20 7z" /></svg><span class="cmp-label">比較</span><span class="op-state" id="op-cmp-state">2</span>
+        </button>
+        <button type="button" class="op-btn" id="op-thinklevel">思考:<span class="op-state" id="op-thinklevel-state">中</span></button>
+        <button type="button" class="op-btn dual-toggle" id="op-dual" aria-label="デュアル思考" aria-pressed="true" title="デュアル思考" hidden>
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="7" height="15" rx="1.5" /><rect x="13.5" y="4.5" width="7" height="15" rx="1.5" /><path d="M6 9h2M6 12h2M6 15h2M16 9h2M16 12h2M16 15h2" /></svg><span class="dual-label">デュアル</span><span class="op-state" id="op-dual-state">ON</span>
+        </button>
+        <button type="button" class="op-btn library-toggle" id="op-library" aria-label="AI図書館" aria-pressed="true" title="AI図書館">
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H10v15H5.5A1.5 1.5 0 0 1 4 17.5z"/><path d="M10 4h4.5A1.5 1.5 0 0 1 16 5.5v14h-6z"/><path d="M16 4h2.5A1.5 1.5 0 0 1 20 5.5v12a1.5 1.5 0 0 1-1.5 1.5H16"/></svg><span class="library-label">図書館</span><span class="op-state" id="op-library-state">ON</span>
+        </button>
+        <button type="button" class="op-btn search-toggle" id="search-btn" aria-label="検索" aria-pressed="false" title="検索を許可する（オンで検索結果を参考に回答）" hidden>
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.4" /><path d="M16 16l4.6 4.6" /></svg><span class="search-label">検索</span>
+        </button>
+        <button type="button" class="op-btn precision-toggle" id="op-precision" aria-label="究極精度" aria-pressed="false" title="究極精度（いくつかの質問に答えるだけで、いちばん好みのものを見つけます）">
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.4" /><circle cx="12" cy="12" r="3.2" /><path d="M12 1.4v3.2M12 19.4v3.2M1.4 12h3.2M19.4 12h3.2" /></svg><span class="precision-label">究極精度</span>
+        </button>
+        <button type="button" class="op-btn skill-toggle" id="op-skill" aria-label="スキル" aria-pressed="false" title="スキル（proto-type モデルで使えます）" hidden>
+          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 3.4l2.5 4.8 5.3.8-3.8 3.7.9 5.3-4.9-2.6-4.9 2.6.9-5.3L4.2 9l5.3-.8z" /></svg><span class="skill-label">スキル</span><span class="op-state" id="op-skill-state">自動</span>
+        </button>
+        <input type="file" id="file-input" multiple accept="image/*,video/*,.txt,.md,.json,.csv,.log,text/*" hidden />
+      </div>
+    </div>
+    <button type="button" class="op-btn" id="voice-btn" aria-label="音声" title="音声">
+      <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2.6" width="6" height="11" rx="3" /><path d="M5.4 11a6.6 6.6 0 0 0 13.2 0" /><path d="M12 17.6V21M9 21h6" /></svg>
+    </button>
+    <button type="button" class="stop-btn" id="stop" aria-label="停止" title="生成を停止" hidden>
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" stroke="#000" stroke-width="2.2" stroke-linejoin="miter"/></svg>
+    </button>
+    <button type="button" class="send" id="send" aria-label="送信" title="送信">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 12h15M13 5l7 7-7 7" stroke="#000" stroke-width="2.4" stroke-linecap="square" stroke-linejoin="miter"/></svg>
+    </button>
+  </div>
+</div>
+
+<div class="backdrop" id="history-backdrop" hidden></div>
+<aside class="drawer" id="history-drawer" aria-label="会話履歴" hidden>
+  <div class="drawer-head">
+    <h2>履歴</h2>
+    <div class="drawer-actions">
+      <button type="button" class="btn small" id="history-new">新規</button>
+      <button type="button" class="btn small" id="history-close">閉じる</button>
+    </div>
+  </div>
+  <p class="drawer-note">この端末に保存された会話です。新しい順に並びます。</p>
+  <div class="thread-list" id="thread-list"></div>
+</aside>
+
+<div class="backdrop" id="settings-backdrop" hidden></div>
+<section class="sheet" id="settings-panel" aria-label="設定" hidden>
+  <div class="sheet-head">
+    <h2>設定</h2>
+    <button type="button" class="btn small" id="settings-close">閉じる</button>
+  </div>
+  <div class="sheet-body">
+    <h3 class="sec">接続（ローカル llama-server）</h3>
+    <div class="field">
+      <span class="field-label">ローカル llama-server プリセット</span>
+      <button type="button" class="btn primary wide" id="preset-llama">
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="7" rx="1.6"/><rect x="4" y="13" width="16" height="7" rx="1.6"/><path d="M7.5 7.5h.01M7.5 16.5h.01M11 7.5h5M11 16.5h5"/></svg>
+        <span id="preset-llama-label">ローカル llama-server を設定（127.0.0.1:8080）</span>
+      </button>
+      <p class="note" id="preset-llama-status" role="status"></p>
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-url">接続先URL<span class="hint">既定: http://127.0.0.1:8080/v1（編集可）</span></label>
+      <input type="text" id="s-url" placeholder="http://127.0.0.1:8080/v1" autocomplete="url" spellcheck="false" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-apiformat">API形式</label>
+      <select id="s-apiformat">
+        <option value="openai">OpenAI互換（llama-server 等）</option>
+        <option value="ollama">Ollama</option>
+      </select>
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-apikey">APIキー<span class="hint">空でOK（llama-server などのローカル接続は不要）</span></label>
+      <input type="password" id="s-apikey" autocomplete="off" placeholder="必要なときだけ入力（ローカルは空欄）" />
+    </div>
+    <div class="field">
+      <span class="field-label">モデル</span>
+      <div class="row2">
+        <select id="s-model">
+          <option value="auto">自動選択（auto）</option>
+        </select>
+        <button type="button" class="btn" id="refresh-models">一覧取得</button>
+      </div>
+      <p class="s-model-current" id="s-model-current">選択中: 自動選択（auto）</p>
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-model-text">モデル名（手入力）<span class="hint">既定: local-model（編集可）</span></label>
+      <input type="text" id="s-model-text" placeholder="local-model" spellcheck="false" autocomplete="off" />
+    </div>
+
+    <details class="local-guide" id="llama-guide" open>
+      <summary>起動コマンドと導入ガイド（Termux / PC）</summary>
+      <div class="local-guide-body">
+        <p class="note">外部アプリ（Android は Termux、PC はターミナル）で <code>llama-server</code> を起動してから、このアプリで「ローカル llama-server を設定」を押します。サーバーは API キー無しで接続できます。</p>
+        <div class="guide-block">
+          <div class="guide-head"><span class="guide-title">Termux（Android）</span><button type="button" class="btn small guide-copy" id="guide-copy-termux">コピー</button></div>
+          <pre class="guide-code" id="guide-cmd-termux"></pre>
+        </div>
+        <div class="guide-block">
+          <div class="guide-head"><span class="guide-title">PC（ターミナル）</span><button type="button" class="btn small guide-copy" id="guide-copy-pc">コピー</button></div>
+          <pre class="guide-code" id="guide-cmd-pc"></pre>
+        </div>
+        <p class="note" id="guide-note"></p>
+        <div class="guide-block guide-termux-connect" id="termux-connect-block">
+          <div class="guide-head"><span class="guide-title">初回2ステップ: 裏ワンタップ導入（Termux連携）を有効にする</span></div>
+          <ol class="termux-steps">
+            <li class="termux-step">
+              <div class="guide-head"><span class="guide-title"><span class="termux-step-no">1</span>Termux に1回だけ貼るコマンド（外部アプリからの実行を許可）</span><button type="button" class="btn small guide-copy" id="guide-copy-termux-external">コピー</button></div>
+              <pre class="guide-code" id="guide-cmd-termux-external"></pre>
+            </li>
+            <li class="termux-step">
+              <div class="guide-head"><span class="guide-title"><span class="termux-step-no">2</span>アプリ権限で「Termux環境でコマンドを実行」を許可</span><button type="button" class="btn small" id="termux-open-permissions">アプリ権限を開く</button></div>
+              <p class="note" id="termux-connect-note"></p>
+            </li>
+          </ol>
+          <p class="result" id="termux-connect-status" role="status"></p>
+        </div>
+        <div class="guide-block guide-termux-setup" id="termux-setup-block">
+          <div class="guide-head"><span class="guide-title">1回貼るだけ Termux セットアップ＆1タップ起動スクリプト</span><button type="button" class="btn small guide-copy" id="guide-copy-termux-setup">コピー</button></div>
+          <pre class="guide-code" id="guide-cmd-termux-setup"></pre>
+          <p class="note" id="guide-termux-setup-note"></p>
+        </div>
+      </div>
+    </details>
+
+    <h3 class="sec" id="lineup-sec">モデルラインナップ（1.5B〜6B 無検閲 abliterated / Heretic GGUF 精鋭7本）</h3>
+    <p class="note">無検閲（abliterated / Heretic）の精鋭 7 本だけを厳選（Hugging Face API で実在確認済み）。Galaxy S23（RAM 8 GB）の目安: 1.5B / 1.7B は超軽量・最速、E2B・3B は実用バランス、4B は主力おすすめ、6B は上限クラスで低量子化＋短めコンテキスト（<code>-c 2048</code>）推奨。「起動コマンドをコピー」で <code>llama-server -hf …</code> をコピーし、外部で起動してから使います。</p>
+    <div class="local-model-list" id="llama-models"></div>
+    <p class="result" id="llama-models-status" role="status"></p>
+    <div class="field">
+      <span class="field-label">お気に入りモデル</span>
+      <div class="fav-chips" id="fav-chips"></div>
+      <p class="note">★はコンポーザーのモデル一覧（入力欄のモデル名）で登録・解除できます。お気に入りは一覧の先頭に並びます。</p>
+    </div>
+    <button type="button" class="btn primary wide" id="test-btn">接続テスト</button>
+    <p class="result" id="test-result"></p>
+
+    <div id="pair-cloud" hidden>
+    <h3 class="sec" id="pair-sec">端末ペアリング</h3>
+    <p class="note" hidden>この端末の接続先・APIキー・口調・生成設定・メモリを、8文字のコードで別の端末（APK）にそのまま引き継げます。</p>
+    <p class="pair-apk" id="pair-apk-note" hidden>APK版の設定がまだ入っていません。Web（または別の端末）で「ペアリングコードを発行」して、下の欄に入力すると一度に引き継げます。</p>
+    <div class="field">
+      <label class="field-label" for="pair-code-input">ペアリングコードで引き継ぐ</label>
+      <div class="row2">
+        <input type="text" id="pair-code-input" class="pair-code-input" maxlength="12" placeholder="8文字のコード" autocapitalize="characters" autocomplete="off" spellcheck="false" inputmode="text" />
+        <button type="button" class="btn primary" id="pair-claim">読み込む</button>
+      </div>
+      <p class="pair-status" id="pair-claim-status" role="status"></p>
+    </div>
+    <div class="pair-issue">
+      <div class="switch-row">
+        <span>メモリも一緒に渡す</span>
+        <label class="switch"><input type="checkbox" id="pair-include-memory" checked /><span class="track" aria-hidden="true"></span></label>
+      </div>
+      <button type="button" class="btn wide" id="pair-create">ペアリングコードを発行</button>
+      <p class="pair-status" id="pair-issue-status" role="status"></p>
+      <div class="pair-code-box" id="pair-code-box" hidden>
+        <div class="pair-code" id="pair-code" aria-live="polite"></div>
+        <p class="pair-expiry" id="pair-expiry"></p>
+        <div class="row2">
+          <button type="button" class="btn" id="pair-copy">コードをコピー</button>
+          <button type="button" class="btn" id="pair-discard">閉じる</button>
+        </div>
+      </div>
+      <p class="note" id="pair-issue-note">有効期限は5分で、1回だけ使えます。設定はこの端末の中で暗号化してから預けるので、中継サーバーはコードも設定の中身も読めません。それでも、コードを知っている人はこの端末の設定（APIキーを含む）を受け取れるので、人に見せないでください。</p>
+    </div>
+    </div>
+
+    <h3 class="sec">生成</h3>
+    <div class="switch-row">
+      <span>最適なパフォーマンス</span>
+      <label class="switch"><input type="checkbox" id="s-opt-perf" /><span class="track" aria-hidden="true"></span></label>
+    </div>
+    <p class="note">モデルの種類（推論・大型・小型）に合わせてプロンプトとパラメータを自動最適化し、消費トークンを抑えつつ回答のキレを高めます。</p>
+    <div class="field">
+      <span class="field-label">思考レベル</span>
+      <div class="seg" id="s-think-seg">
+        <button type="button" class="seg-btn" data-level="none">なし</button>
+        <button type="button" class="seg-btn" data-level="low">低</button>
+        <button type="button" class="seg-btn" data-level="mid">中</button>
+        <button type="button" class="seg-btn" data-level="high">高</button>
+      </div>
+    </div>
+    <div class="switch-row">
+      <span>重要度判別（軽い用件は短く考える）</span>
+      <label class="switch"><input type="checkbox" id="s-autojudge" /><span class="track" aria-hidden="true"></span></label>
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-ctx">コンテキスト数 <span class="val" id="v-ctx"></span></label>
+      <input type="range" id="s-ctx" min="1024" max="65536" step="512" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-temp">temperature <span class="val" id="v-temp"></span></label>
+      <input type="range" id="s-temp" min="0" max="2" step="0.05" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-topp">top_p <span class="val" id="v-topp"></span></label>
+      <input type="range" id="s-topp" min="0" max="1" step="0.01" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-predict">最大生成トークン <span class="val" id="v-predict"></span><span class="hint">無制限 = 32768 トークンまで送信します（上流が多すぎると中継が上限に合わせて自動で下げます。例: 16384 → 8192 → 4096）</span></label>
+      <input type="range" id="s-predict" min="0" max="32768" step="512" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-repeat">repeat_penalty <span class="val" id="v-repeat"></span></label>
+      <input type="range" id="s-repeat" min="1" max="1.5" step="0.01" />
+    </div>
+    <button type="button" class="btn wide" id="reset-tuning">生成の調整をリセット</button>
+
+    <h3 class="sec" id="skills-sec">スキル・メモリ（proto-type）</h3>
+    <p class="note">モデルで「proto-type」を選ぶと、ここに入っているスキルが使えます。スキル名を /game-forge のように付けるか、内容に合えば自動で本文が読み込まれます。無印のモデルでは何も読み込まれません。</p>
+    <div class="skill-list" id="skill-list"></div>
+    <div class="row2">
+      <button type="button" class="btn" id="skill-add">スキルを追加</button>
+      <button type="button" class="btn" id="skill-restore">初期スキルを戻す</button>
+    </div>
+    <p class="result" id="skill-status"></p>
+
+    <h4 class="sub" id="catmem-sec">カテゴリ別メモリ</h4>
+    <p class="note">用途別のメモリ棚（ゲーム・UI・日常会話・開発）。proto-type のとき、話の内容に合う棚のメモリだけをAIに渡します（日常会話にゲームの棚は読み込まない）。</p>
+    <div class="seg" id="shelf-tabs"></div>
+    <div class="switch-row">
+      <span id="shelf-switch-label">この棚を読み込む</span>
+      <label class="switch"><input type="checkbox" id="shelf-enabled" /><span class="track" aria-hidden="true"></span></label>
+    </div>
+    <div class="mem-list" id="shelf-list"></div>
+    <div class="row2">
+      <input type="text" id="shelf-input" placeholder="この棚に覚えさせること" autocomplete="off" />
+      <button type="button" class="btn" id="shelf-add">追加</button>
+    </div>
+    <p class="note" id="shelf-note"></p>
+
+    <h3 class="sec">口調</h3>
+    <div class="field">
+      <label class="field-label" for="s-tone">AIの口調</label>
+      <select id="s-tone">
+        <option value="standard">標準</option>
+        <option value="polite">丁寧</option>
+        <option value="frank">フランク</option>
+        <option value="kansai">関西弁</option>
+        <option value="butler">執事</option>
+        <option value="gal">ギャル</option>
+        <option value="professor">博士</option>
+        <option value="custom">カスタム</option>
+      </select>
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-tone-custom">カスタム口調（カスタム選択時）</label>
+      <input type="text" id="s-tone-custom" placeholder="例: 落ち着いた編集者のように話す" autocomplete="off" />
+    </div>
+
+    <h3 class="sec">音声</h3>
+    <div class="field">
+      <span class="field-label">読み上げボイス</span>
+      <div class="row2">
+        <select id="s-voice"></select>
+        <button type="button" class="btn" id="voice-preview">試聴</button>
+      </div>
+    </div>
+    <div class="switch-row">
+      <span>回答を自動で読み上げる</span>
+      <label class="switch"><input type="checkbox" id="s-readaloud" /><span class="track" aria-hidden="true"></span></label>
+    </div>
+    <p class="note">ブラウザでは音声入力は無効にしているため読み上げのみ使えます（Android 版は「音声で入力」も使えます）。</p>
+
+    <h3 class="sec">メディア生成（画像・動画）</h3>
+    <p class="note">画像・動画を生成する API をここに設定します。未設定のあいだは、チャットで頼まれても案内だけを表示します（生成は呼びません）。チャットで「画像を作って」「動画にして」と頼むと、生成カードが出ます。</p>
+    <div class="field">
+      <label class="field-label" for="s-media-provider">生成 API</label>
+      <select id="s-media-provider">
+        <option value="">未設定（案内のみ）</option>
+        <option value="openai">OpenAI 互換（images/generations）</option>
+        <option value="custom">カスタム（下の URL にそのまま POST）</option>
+      </select>
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-image-url">画像生成 API の URL</label>
+      <input type="url" id="s-media-image-url" placeholder="https://api.openai.com/v1/images/generations" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-image-model">画像モデル<span class="hint">空なら送信しません</span></label>
+      <input type="text" id="s-media-image-model" placeholder="gpt-image-1" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-video-url">動画生成 API の URL</label>
+      <input type="url" id="s-media-video-url" placeholder="https://example.com/v1/videos/generations" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-video-model">動画モデル<span class="hint">空なら送信しません</span></label>
+      <input type="text" id="s-media-video-model" placeholder="veo-3" spellcheck="false" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="s-media-key">APIキー<span class="hint">この端末にだけ保存します</span></label>
+      <input type="password" id="s-media-key" autocomplete="off" placeholder="API キー（必要な場合）" />
+    </div>
+
+    <h3 class="sec">メモリ</h3>
+    <p class="note">会話をまたいで覚えておくこと。AIが「覚えて」と言われたときだけ自動保存し、それ以外は確認してから保存します。</p>
+    <div class="mem-list" id="memory-list"></div>
+    <div class="row2">
+      <input type="text" id="memory-input" placeholder="覚えさせたいこと" autocomplete="off" />
+      <button type="button" class="btn" id="memory-add">追加</button>
+    </div>
+    <button type="button" class="btn wide" id="memory-clear">メモリを全て消す</button>
+
+    <h3 class="sec" id="updater-sec">アプリ更新（GitHub Releases）</h3>
+    <div class="updater-box">
+      <p class="note">このアプリ <strong id="updater-current">v6.10.3-local</strong> の新しい版を GitHub Releases（Natlium/qwenfree の local-v*）から確認します。APK は同じ署名鍵なので上書きインストールできます。</p>
+      <button type="button" class="btn primary wide" id="updater-check">
+        <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4v5h-5" /></svg>
+        <span id="updater-check-label">更新を確認</span>
+      </button>
+      <p class="result" id="updater-status" role="status"></p>
+      <div class="updater-detail" id="updater-detail" hidden></div>
+    </div>
+
+    <h3 class="sec">このアプリ</h3>
+    <p class="note">QwenFree ~Local v<span id="app-version"></span> — 外部 llama-server につなぐローカル LLM クライアント（AI図書館・デュアル思考・モデル導入ガイド内蔵）。<br /><span id="app-url"></span></p>
+    <button type="button" class="btn wide" id="feedback-open" hidden>フィードバックを送る</button>
+    <button type="button" class="btn primary wide" id="settings-close-bottom">閉じる</button>
+  </div>
+</section>
+
+<div class="backdrop" id="room-backdrop" hidden></div><section class="modal" id="room-modal" aria-label="マルチユーザーチャット" hidden>
+  <div class="modal-head">
+    <h2>マルチユーザーチャット</h2>
+    <button type="button" class="btn small" id="room-close">閉じる</button>
+  </div>
+  <div class="field">
+    <label class="field-label" for="room-name">名前</label>
+    <input type="text" id="room-name" maxlength="24" placeholder="名前を決める" autocomplete="nickname" />
+  </div>
+  <button type="button" class="btn primary wide" id="room-create">部屋を作る（コード自動生成）</button>
+  <div class="field">
+    <label class="field-label" for="room-code">ルームコードで入室</label>
+    <div class="row2">
+      <input type="text" id="room-code" placeholder="ルームコード" spellcheck="false" autocapitalize="characters" autocomplete="off" />
+      <button type="button" class="btn" id="room-join">入室</button>
+    </div>
+  </div>
+  <div class="room-current" id="room-current" hidden>
+    <p class="muted small">入室中</p>
+    <div class="row2">
+      <code id="room-code-display" class="room-code"></code>
+      <button type="button" class="btn" id="room-copy">コピー</button>
+      <button type="button" class="btn" id="room-leave">退出</button>
+    </div>
+    <div class="invite-row">
+      <span class="field-label">招待URL</span>
+      <div class="row2">
+        <code id="room-invite" class="room-invite" aria-label="招待URL"></code>
+        <button type="button" class="btn" id="room-invite-copy">URLをコピー</button>
+      </div>
+      <p class="invite-note">このURLを開くと、コードを入れずにこの部屋へ入れます。</p>
+    </div>
+  </div>
+  <details class="room-memory">
+    <summary>この部屋のメモリ（知識）</summary>
+    <div class="mem-list" id="room-memory-list"></div>
+    <div class="row2">
+      <input type="text" id="room-memory-input" placeholder="この部屋に覚えさせること" autocomplete="off" />
+      <button type="button" class="btn" id="room-memory-add">追加</button>
+    </div>
+  </details>
+  <p class="muted small" id="room-status"></p>
+  <p class="muted small">チャットはいつもの画面で行います。「@AI」を付けるとAIが答えます。</p>
+</section>
+
+<div class="backdrop" id="feedback-backdrop" hidden></div>
+<section class="modal feedback-modal" id="feedback-modal" aria-label="フィードバック" hidden>
+  <div class="modal-head">
+    <h2>フィードバック</h2>
+    <button type="button" class="btn small" id="feedback-close">閉じる</button>
+  </div>
+  <div class="field">
+    <span class="field-label">種類</span>
+    <div class="seg" id="feedback-kinds"></div>
+  </div>
+  <div class="field">
+    <label class="field-label" for="feedback-body">内容</label>
+    <textarea id="feedback-body" class="feedback-body" rows="4" maxlength="4000" placeholder="不具合の内容や、こうしてほしいという要望を書いてください"></textarea>
+  </div>
+  <p class="feedback-detail" id="feedback-detail"></p>
+  <div class="switch-row">
+    <span>直前のモデル・エラー・画面状態を添付</span>
+    <label class="switch"><input type="checkbox" id="feedback-context" /><span class="track" aria-hidden="true"></span></label>
+  </div>
+  <button type="button" class="btn primary wide" id="feedback-send">送信</button>
+  <p class="feedback-status" id="feedback-status"></p>
+  <p class="muted small">送信先は QwenFree の中継サーバーです。名前や住所などの個人情報は書かないでください。</p>
+</section>
+
+<div class="backdrop" id="skill-backdrop" hidden></div>
+<section class="modal" id="skill-editor" aria-label="スキルの編集" hidden>
+  <div class="modal-head">
+    <h2 id="skill-editor-title">スキルを編集</h2>
+    <button type="button" class="btn small" id="skill-close">閉じる</button>
+  </div>
+  <div class="field">
+    <label class="field-label" for="sk-id">名前（/名前 で呼び出します）</label>
+    <input type="text" id="sk-id" placeholder="my-skill" spellcheck="false" autocomplete="off" />
+  </div>
+  <div class="field">
+    <label class="field-label" for="sk-name">表示名</label>
+    <input type="text" id="sk-name" placeholder="My Skill" autocomplete="off" />
+  </div>
+  <div class="field">
+    <label class="field-label" for="sk-desc">1行説明（カタログに出ます）</label>
+    <input type="text" id="sk-desc" placeholder="何をするスキルか（1行）" autocomplete="off" />
+  </div>
+  <div class="field">
+    <label class="field-label" for="sk-body">SKILL.md の本文</label>
+    <textarea id="sk-body" class="skill-body" rows="12" spellcheck="false" placeholder="# 手順&#10;1. ..."></textarea>
+  </div>
+  <p class="note">本文には手順・出力形式・禁止事項を書きます。SKILL.md（--- で囲んだ name/description）をそのまま貼っても、こちらで読み取って外します。</p>
+  <button type="button" class="btn primary wide" id="sk-save">保存</button>
+  <p class="result" id="sk-status"></p>
+</section>
+
+<script src="/skills.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

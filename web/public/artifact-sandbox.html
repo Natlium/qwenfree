@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark light" />
+<!-- v6.7: 単一HTML版は blob URL でこの文書を開くため HTTP ヘッダーの CSP が付かない。
+     配信版の SANDBOX_CSP と同じ意図（インラインだけ許可・ネットワーク禁止・
+     外部URLの画像やメディアも禁止）を、文書自身のメタタグでも担保する。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none';" />
+<title>Artifact</title>
+<style>
+html,body{margin:0;height:100%;color:#7a7a7a;font:12px/1.6 system-ui,sans-serif}
+.boot{margin:0;padding:14px 16px;letter-spacing:.04em}
+</style>
+<script>
+/* アーティファクトの実行サンドボックス。
+   親ページ（QwenFree）から postMessage で受け取った HTML を
+   document.write でこの文書に描き込む。iframe は sandbox="allow-scripts" で
+   読み込まれるため不透明オリジンになり、親の DOM・Cookie・ストレージには触れない。
+   このページ自体は外部ネットワークを使わない（connect-src 'none'）。 */
+(function () {
+  "use strict";
+
+  /* ------------------------------------------------------------ QwenRoom
+     ルームで遊ぶゲーム用のブリッジ。アーティファクトの HTML が動き出す前に
+     window.QwenRoom を用意しておく（document.open() は document を差し替えるが、
+     Window オブジェクトとそのグローバルは残るので、書き込み後も参照できる）。
+     すべての要求は親ウィンドウに postMessage で投げ、親だけが中継 API
+     (/room/:code/game) に届ける。ここから外部へは直接つながらない。 */
+  /* 描き込む前の状態を画面に出す（真っ白なだけだと、待っているのか壊れているのか分からない） */
+  function note(text) {
+    window.__qstage = text;
+    var el = document.getElementById("boot");
+    if (el) el.textContent = text;
+  }
+  window.__qnote = note;
+
+  var PROTO = "qwenroom";
+  var reqSeq = 0;
+  var pending = Object.create(null);
+  var readyDone = false;
+  var readyResolve = null;
+  var ready = new Promise(function (res) { readyResolve = res; });
+  var ctx = { inRoom: false, me: "", roomCode: "" };
+  var latest = { state: undefined, stateVersion: 0, hasState: false, members: [], lastSeq: 0 };
+  var updateCbs = [];
+  var msgCbs = [];
+  var memberCbs = [];
+
+  function readyNow() {
+    if (!readyDone) { readyDone = true; readyResolve(true); }
+  }
+
+  function fire(list, args) {
+    for (var i = 0; i < list.length; i++) {
+      try { list[i].apply(null, args); } catch (e) { /* ゲーム側の例外はゲームの責任 */ }
+    }
+  }
+
+  function request(call, args, timeoutMs) {
+    return new Promise(function (resolve, reject) {
+      var id = "q" + (++reqSeq);
+      var timer = setTimeout(function () {
+        delete pending[id];
+        reject(new Error("QwenRoom: 応答がありません（" + call + "）"));
+      }, timeoutMs || 8000);
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
+      try {
+        window.parent.postMessage({ type: PROTO, id: id, call: call, args: args || [] }, "*");
+      } catch (e) {
+        clearTimeout(timer);
+        delete pending[id];
+        reject(e);
+      }
+    });
+  }
+
+  function meta() {
+    return { version: latest.stateVersion, roomCode: ctx.roomCode, me: ctx.me };
+  }
+
+  function handle(msg) {
+    if (!msg || typeof msg !== "object") return;
+    var i;
+
+    if (msg.type === "qwenroom:reply" && typeof msg.id === "string") {
+      var p = pending[msg.id];
+      if (!p) return;
+      delete pending[msg.id];
+      clearTimeout(p.timer);
+      if (msg.ok) p.resolve(msg.result);
+      else p.reject(new Error(typeof msg.error === "string" ? msg.error : "QwenRoom: 失敗しました"));
+      return;
+    }
+
+    if (msg.type === "qwenroom:hello") {
+      ctx.inRoom = msg.inRoom === true;
+      ctx.me = typeof msg.me === "string" ? msg.me : "";
+      ctx.roomCode = typeof msg.roomCode === "string" ? msg.roomCode : "";
+      latest.stateVersion = Number(msg.stateVersion) || 0;
+      latest.hasState = msg.hasState === true;
+      latest.state = msg.state;
+      latest.lastSeq = Number(msg.lastSeq) || 0;
+      latest.members = Array.isArray(msg.members) ? msg.members.slice(0, 64) : [];
+      readyNow();
+      note(ctx.inRoom ? "ルームに接続しました" : "準備しています");
+      if (latest.hasState) {
+        for (i = 0; i < updateCbs.length; i++) fire([updateCbs[i]], [latest.state, meta()]);
+      }
+      fire(memberCbs, [latest.members.slice()]);
+      return;
+    }
+
+    if (msg.type === "qwenroom:update") {
+      latest.state = msg.state;
+      latest.hasState = true;
+      latest.stateVersion = Number(msg.stateVersion) || 0;
+      fire(updateCbs, [latest.state, meta()]);
+      return;
+    }
+
+    if (msg.type === "qwenroom:message") {
+      fire(msgCbs, [msg.payload, typeof msg.from === "string" ? msg.from : "", Number(msg.seq) || 0]);
+      return;
+    }
+
+    if (msg.type === "qwenroom:members") {
+      latest.members = Array.isArray(msg.members) ? msg.members.slice(0, 64) : [];
+      fire(memberCbs, [latest.members.slice()]);
+    }
+  }
+
+  var api = {
+    members: function () {
+      return ready.then(function () {
+        return request("members", []).then(function (r) {
+          return Array.isArray(r) ? r.map(String) : [];
+        });
+      });
+    },
+    getState: function () {
+      return ready.then(function () { return request("getState", []); });
+    },
+    setState: function (state) {
+      return ready.then(function () { return request("setState", [state], 12000); });
+    },
+    send: function (payload) {
+      return ready.then(function () {
+        return request("send", [payload], 12000).then(function () { return undefined; });
+      });
+    },
+    onUpdate: function (cb) {
+      if (typeof cb === "function") {
+        updateCbs.push(cb);
+        if (latest.hasState) fire([cb], [latest.state, meta()]);
+      }
+      return api;
+    },
+    onMessage: function (cb) {
+      if (typeof cb === "function") msgCbs.push(cb);
+      return api;
+    },
+    onMembers: function (cb) {
+      if (typeof cb === "function") {
+        memberCbs.push(cb);
+        fire([cb], [latest.members.slice()]);
+      }
+      return api;
+    }
+  };
+  try {
+    Object.defineProperty(api, "inRoom", { get: function () { return ctx.inRoom; }, enumerable: true });
+    Object.defineProperty(api, "me", { get: function () { return ctx.me; }, enumerable: true });
+    Object.defineProperty(api, "roomCode", { get: function () { return ctx.roomCode; }, enumerable: true });
+  } catch (e) { /* 定義できなくても致命的ではない */ }
+  window.QwenRoom = api;
+
+  /* document.open() は window のイベントリスナーも外してしまうブラウザがあるため、
+     アーティファクトを書き込んだあとに bind() で付け直す（bound で二重登録を防ぐ）。 */
+  var bound = false;
+  function onRoomMessage(event) {
+    if (event.source !== window.parent) return;
+    handle(event.data);
+  }
+  function bind() {
+    if (bound) return;
+    bound = true;
+    window.addEventListener("message", onRoomMessage);
+  }
+  bind();
+
+  /* 親に「準備できた」を知らせ、ルームの文脈を受け取る。
+     親がいない（保存したHTMLを直接開いた等）ときは 3 秒で諦めて inRoom=false にする。 */
+  request("hello", [], 3000).then(null, function () {
+    readyNow();
+  });
+  setTimeout(function () { readyNow(); }, 3200);
+
+  /* ------------------------------------------------- 実行環境の補助
+     不透明オリジン（sandbox="allow-scripts" で allow-same-origin なし）では
+     localStorage / sessionStorage に触れただけで SecurityError になる。
+     生成されたゲームはセーブのために当たり前に使うので、メモリ上の代替を差し込む
+     （この iframe が生きている間だけ保存される）。 */
+  function memoryStorage() {
+    var data = Object.create(null);
+    return {
+      get length() { return Object.keys(data).length; },
+      key: function (i) { var k = Object.keys(data)[i | 0]; return k === undefined ? null : k; },
+      getItem: function (k) { k = String(k); return Object.prototype.hasOwnProperty.call(data, k) ? data[k] : null; },
+      setItem: function (k, v) { data[String(k)] = String(v); },
+      removeItem: function (k) { delete data[String(k)]; },
+      clear: function () { data = Object.create(null); }
+    };
+  }
+
+  function installStorage(name) {
+    try {
+      var s = window[name];
+      if (s) { s.setItem("__q_probe", "1"); s.removeItem("__q_probe"); return; }
+    } catch (e) { /* ここに来るのが不透明オリジン */ }
+    var api = memoryStorage();
+    try { Object.defineProperty(window, name, { value: api, configurable: true, writable: true }); }
+    catch (e2) {
+      try { window[name] = api; } catch (e3) {
+        try { Object.defineProperty(Object.getPrototypeOf(window), name, { value: api, configurable: true, writable: true }); } catch (e4) {}
+      }
+    }
+  }
+
+  /* ------------------------------------------------- 実行時エラーの表示
+     生成コードのスクリプトが途中で落ちると、画面は真白か途中のままになる。
+     何が起きたか分からないと直しようがないので、最初の1件だけ画面下に出す。 */
+  var barEl = null;
+  function showBar(text, tone) {
+    try {
+      if (!document.body) return;
+      if (barEl) { try { barEl.remove(); } catch (e) {} }
+      var bar = document.createElement("div");
+      bar.setAttribute("role", "alert");
+      bar.textContent = text;
+      bar.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:2147483647;" +
+        "margin:0;padding:9px 36px 9px 12px;font:12px/1.55 system-ui,-apple-system,sans-serif;" +
+        "white-space:pre-wrap;word-break:break-word;" +
+        (tone === "warn"
+          ? "background:#1b2430;color:#cfe1ff;border-top:1px solid #3b557c;"
+          : "background:#2a1215;color:#ffd7d7;border-top:1px solid #7a2a2a;");
+      var close = document.createElement("button");
+      close.type = "button";
+      close.textContent = "\u00d7";
+      close.setAttribute("aria-label", "閉じる");
+      close.style.cssText = "position:absolute;top:4px;right:6px;background:none;border:0;" +
+        "color:inherit;font-size:17px;line-height:1;padding:2px 6px;cursor:pointer;";
+      close.addEventListener("click", function () { try { bar.remove(); } catch (e) {} });
+      bar.appendChild(close);
+      document.body.appendChild(bar);
+      barEl = bar;
+      if (tone === "warn") setTimeout(function () { try { bar.remove(); } catch (e) {} }, 9000);
+    } catch (e) { /* 表示できなくても実行には影響しない */ }
+  }
+
+  var guardBound = false;
+  function bindGuards() {
+    if (guardBound) return;
+    guardBound = true;
+    window.addEventListener("error", function (ev) {
+      var msg = (ev && (ev.message || (ev.error && ev.error.message))) || "";
+      if (!msg) return;
+      showBar("スクリプトのエラー: " + msg + (ev && ev.lineno ? "（" + ev.lineno + "行目）" : "") + "\n（アプリの外では起きない制限が原因のことがあります）", "error");
+    });
+    window.addEventListener("unhandledrejection", function (ev) {
+      var r = ev && ev.reason;
+      showBar("スクリプトのエラー: " + ((r && (r.message || r)) || "Promise の失敗"), "error");
+    });
+  }
+
+  /* 外部のファイル（CDN・フォント・画像）はこのサンドボックスでは読み込めない。
+     スクリプトが読めなかった場合は見た目が崩れるだけでなく動作もしないので、理由を出す。 */
+  function reportBlockedScripts() {
+    try {
+      var list = document.querySelectorAll("script[src]");
+      if (!list.length) return;
+      var first = String(list[0].getAttribute("src") || "");
+      showBar("外部スクリプトは読み込めません（オフライン実行）: " + first, "warn");
+    } catch (e) {}
+  }
+
+  installStorage("localStorage");
+  installStorage("sessionStorage");
+  bindGuards();
+
+  /* ------------------------------------------------- アーティファクト描画 */
+  var rendered = false;
+  window.addEventListener("message", function (event) {
+    var data = event.data;
+    if (!data || data.type !== "qwenfree-artifact" || typeof data.code !== "string") return;
+    if (rendered) return;
+    rendered = true;
+    note("描き込んでいます");
+    document.open();
+    document.write(data.code);
+    document.close();
+    // document.open() の後も QwenRoom とメッセージ受信を確実に生き返らせる
+    if (!window.QwenRoom) window.QwenRoom = api;
+    bound = false;
+    bind();
+    // 生成コードが実行される前に、ストレージとエラー表示を用意し直す
+    installStorage("localStorage");
+    installStorage("sessionStorage");
+    guardBound = false;
+    bindGuards();
+    setTimeout(reportBlockedScripts, 60);
+  });
+
+  // 親が取りこぼした場合に備えて、準備できたことも知らせる
+  try {
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "qwenfree-artifact-ready" }, "*");
+    }
+  } catch (e) { /* 親に届かなくても描画には影響しない */ }
+})();
+</script>
+</head>
+<body>
+<p id="boot" class="boot">準備しています</p>
+<script>
+(function () {
+  var el = document.getElementById("boot");
+  if (el && window.__qstage) el.textContent = window.__qstage;
+  else if (el && !window.QwenRoom) el.textContent = "この画面はアプリから開いてください";
+})();
+</script>
+</body>
+</html>

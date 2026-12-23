@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="jp.ashisu.qwenfreelocal"
+    android:versionCode="4"
+    android:versionName="6.10.3-local">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- v6.10.3: Termux の RUN_COMMAND（バックグラウンド実行）でモデルの裏ダウンロード＆起動を行うため -->
+    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
+    <!-- Android 11+ のパッケージ可視性: Termux (com.termux) のインストール確認・起動に必要 -->
+    <queries>
+        <package android:name="com.termux" />
+    </queries>
+    <!-- QwenFree ~Local: 端末内の llama-server（http://127.0.0.1:8080/v1）へ HTTP で接続するため
+         cleartext 通信を許可する。 -->
+    <application android:label="QwenFree ~Local"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:usesCleartextTraffic="true">
+        <activity android:name=".MainActivity" android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".GenerationService" android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <!-- v6.10.3: Termux の実行結果を受け取る専用レシーバー。外部アプリから直接送れないよう
+             exported=false（結果用の PendingIntent はこのアプリが作成し、トークン検証も行う）。 -->
+        <receiver android:name=".TermuxResultReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="jp.ashisu.qwenfreelocal.TERMUX_RESULT" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

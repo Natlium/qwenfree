@@ -1,0 +1,11 @@
+{
+  "name": "qwenfree-local",
+  "version": "6.10.3-local",
+  "private": true,
+  "description": "QwenFree ~Local — 外部 llama-server（127.0.0.1:8080）向けローカル LLM クライアント",
+  "type": "module",
+  "scripts": {
+    "build:single": "node tools/build-single.mjs",
+    "test": "node --test tests/local.test.mjs"
+  }
+}
