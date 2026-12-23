@@ -115,7 +115,9 @@ jobs:
           set -eu
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}"
           export ANDROID_SDK_ROOT="$SDK_ROOT"
+          export ANDROID_HOME="$SDK_ROOT"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           if [ ! -d "$SDK_ROOT/ndk/${NDK_VERSION}" ] || [ ! -f "$SDK_ROOT/cmake/${CMAKE_VERSION}/bin/cmake" ] || [ ! -d "$SDK_ROOT/platforms/${PLATFORM_VERSION}" ] || [ ! -d "$SDK_ROOT/build-tools/${BUILD_TOOLS_VERSION}" ]; then
             yes | sdkmanager --licenses >/dev/null 2>&1 || true
             sdkmanager "platforms;${PLATFORM_VERSION}" "build-tools;${BUILD_TOOLS_VERSION}" "ndk;${NDK_VERSION}" "cmake;${CMAKE_VERSION}"
@@ -232,6 +234,7 @@ jobs:
         run: |
           set -eu
           export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}"
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
           export NATIVE_LIB="$NATIVE_SO"
           bash "$LOCAL_SRC/android/build.sh"
           APK="$LOCAL_SRC/android/QwenFree.apk"
